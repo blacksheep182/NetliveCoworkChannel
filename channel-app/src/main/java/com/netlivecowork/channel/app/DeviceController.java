@@ -32,8 +32,7 @@ final class DeviceController {
         try{return ResponseEntity.ok(work.get());}catch(RuntimeException e){
             Throwable error=e;while(error instanceof java.util.concurrent.CompletionException&&error.getCause()!=null)error=error.getCause();
             ChannelErrorCode code=error instanceof ChannelContractException c?c.code():ChannelErrorCode.UNAVAILABLE;
-            int status=switch(code){case AUTH_REQUIRED->401;case PERMISSION_DENIED->403;case REQUEST_CONFLICT->409;case INVALID_ARGUMENT->400;default->503;};
-            return ResponseEntity.status(status).body(Json.obj().set("error",Json.obj().put("code",code.name()).put("message",error instanceof ChannelContractException?error.getMessage():"Device operation could not be confirmed")));
+            return ResponseEntity.status(ChannelExceptionHandler.statusFor(code)).body(Json.obj().set("error",Json.obj().put("code",code.name()).put("message",error instanceof ChannelContractException?error.getMessage():"Device operation could not be confirmed")));
         }
     }
 }

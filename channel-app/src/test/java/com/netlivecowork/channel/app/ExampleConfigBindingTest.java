@@ -52,6 +52,27 @@ class ExampleConfigBindingTest {
         assertEquals("channel-callback", sink.callbackAuthBindingRef());
         assertEquals(0, sink.expectedRevision());
         assertEquals("sink-register-1", sink.requestKey());
+        assertEquals(1, properties.entries().size());
+        assertEquals("web", properties.entries().get(0).adapterType());
+    }
+
+    @Test
+    void connectorExampleFileBindsWithoutRemovedAdapters() throws Exception {
+        Path example = Path.of("..", "application-connector-example.yml").toAbsolutePath().normalize();
+        assertTrue(Files.exists(example), "application-connector-example.yml must exist at the repo root");
+
+        StandardEnvironment environment = new StandardEnvironment();
+        for (var source : new org.springframework.boot.env.YamlPropertySourceLoader().load("connector-example",
+                new org.springframework.core.io.FileSystemResource(example))) {
+            environment.getPropertySources().addFirst(source);
+        }
+
+        ChannelProperties properties = Binder.get(environment)
+            .bind("channel", ChannelProperties.class).get();
+
+        assertEquals(1, properties.services().size());
+        assertEquals(1, properties.entries().size());
+        assertEquals("web", properties.entries().get(0).adapterType());
     }
 
 }

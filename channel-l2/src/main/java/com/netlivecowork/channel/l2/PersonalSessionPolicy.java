@@ -7,89 +7,86 @@ import java.util.*;
 /** Additional personal exposure restriction. It cannot create owner/Grant authority. */
 final class PersonalSessionPolicy {
     private final Db db;
-    PersonalSessionPolicy(Db db) {
-        this.db=db;
-        db.ddl("""
-          CREATE TABLE IF NOT EXISTS l2_personal_session_access(
-            tenant_ref TEXT NOT NULL,workspace_ref TEXT NOT NULL,principal_ref TEXT NOT NULL,
-            revision INTEGER NOT NULL,target_refs TEXT NOT NULL,
-            PRIMARY KEY(tenant_ref,workspace_ref,principal_ref))
-          ""","""
-          CREATE TABLE IF NOT EXISTS l2_personal_session_denials(
-            tenant_ref TEXT NOT NULL,workspace_ref TEXT NOT NULL,principal_ref TEXT NOT NULL,
-            target_ref TEXT NOT NULL,generation INTEGER NOT NULL,
-            PRIMARY KEY(tenant_ref,workspace_ref,principal_ref,target_ref))
-          ""","""
-          CREATE TABLE IF NOT EXISTS l2_personal_session_requests(
-            request_key TEXT PRIMARY KEY,request_digest TEXT NOT NULL,snapshot TEXT NOT NULL)
-          ""","""
-          CREATE TABLE IF NOT EXISTS l2_personal_creation_access(
-            tenant_ref TEXT NOT NULL,workspace_ref TEXT NOT NULL,principal_ref TEXT NOT NULL,
-            creation_refs TEXT NOT NULL,PRIMARY KEY(tenant_ref,workspace_ref,principal_ref))
-          """);
-    }
-    record State(long revision,List<String> targets) {}
-    State state(String tenant,String workspace,String principal) {
-        return db.queryOne("SELECT revision,target_refs FROM l2_personal_session_access WHERE tenant_ref=? AND workspace_ref=? AND principal_ref=?",
-            r->{ List<String> refs=new ArrayList<>();Json.read(r.getString(2)).forEach(n->refs.add(n.asText()));return new State(r.getLong(1),List.copyOf(refs));},tenant,workspace,principal);
-    }
-    void seed(String tenant,String workspace,String principal,List<String> targets) {
-        db.update("INSERT OR IGNORE INTO l2_personal_session_access VALUES(?,?,?,0,?)",tenant,workspace,principal,Json.write(Json.mapper().valueToTree(targets)));
-    }
-    boolean allows(String tenant,String workspace,String principal,String target) {
-        State s=state(tenant,workspace,principal);return s==null || s.targets().contains(target);
-    }
-    boolean explicitlyAllows(String tenant,String workspace,String principal,String target) {
-        State state=state(tenant,workspace,principal);
-        return state!=null && state.targets().contains(target);
-    }
-    List<String> creationRefs(String tenant,String workspace,String principal) {
-        List<String> refs=db.queryOne("SELECT creation_refs FROM l2_personal_creation_access WHERE tenant_ref=? AND workspace_ref=? AND principal_ref=?",
-            r -> {var result=new ArrayList<String>();Json.read(r.getString(1)).forEach(value->result.add(value.asText()));return result;},tenant,workspace,principal);
-        return refs==null?List.of():List.copyOf(refs);
-    }
-    void saveCreationRefs(String tenant,String workspace,String principal,List<String> refs) {
-        Set<String> changed=new HashSet<>(creationRefs(tenant,workspace,principal));
-        for(String ref:refs)if(!changed.add(ref))changed.remove(ref);
-        for(String ref:changed)
-            db.update("""
-                INSERT INTO l2_personal_session_denials VALUES(?,?,?,?,1)
-                ON CONFLICT(tenant_ref,workspace_ref,principal_ref,target_ref) DO UPDATE SET generation=generation+1
-                """,tenant,workspace,principal,"workspace:"+ref);
-        db.update("""
-            INSERT INTO l2_personal_creation_access VALUES(?,?,?,?)
-            ON CONFLICT(tenant_ref,workspace_ref,principal_ref) DO UPDATE SET creation_refs=excluded.creation_refs
-            """,tenant,workspace,principal,Json.write(Json.mapper().valueToTree(refs)));
-    }
-    long creationGeneration(String tenant,String workspace,String principal,String ref) {
-        return generation(tenant,workspace,principal,"workspace:"+ref);
-    }
-    long generation(String tenant,String workspace,String principal,String target) {
-        Long g=db.queryOne("SELECT generation FROM l2_personal_session_denials WHERE tenant_ref=? AND workspace_ref=? AND principal_ref=? AND target_ref=?",
-            r->r.getLong(1),tenant,workspace,principal,target);return g==null?0:g;
-    }
-    void replace(String tenant,String workspace,String principal,State before,List<String> selected) {
-        replace(tenant,workspace,principal,before,selected,false);
-    }
-    private void replace(String tenant,String workspace,String principal,State before,List<String> selected,boolean automatic) {
-        Set<String> changedTargets=new HashSet<>(before.targets());
-        for(String target:selected)if(!changedTargets.add(target))changedTargets.remove(target);
-        for(String target:changedTargets) if(!automatic || before.targets().contains(target)) db.update("""
-            INSERT INTO l2_personal_session_denials VALUES(?,?,?,?,1)
-            ON CONFLICT(tenant_ref,workspace_ref,principal_ref,target_ref) DO UPDATE SET generation=generation+1
-            """,tenant,workspace,principal,target);
-        int changed=db.update("UPDATE l2_personal_session_access SET revision=revision+1,target_refs=? WHERE tenant_ref=? AND workspace_ref=? AND principal_ref=? AND revision=?",
-            Json.write(Json.mapper().valueToTree(selected)),tenant,workspace,principal,before.revision());
-        if(changed!=1) throw new com.netlivecowork.channel.contract.ChannelContractException(
-            com.netlivecowork.channel.contract.ChannelErrorCode.GRANT_REVISION_CONFLICT,"Access configuration changed; reload before saving");
+    PersonalSessionPolicy(Db db) { this.db = db; }
+    record State(long revision, List<String> targets) {}
+    private static String scope(String tenant, String workspace) { return tenant + "\u0000" + workspace; }
+
+    State state(String tenant, String workspace, String principal) {
+        return db.queryOne("SELECT num_val, payload FROM l2_kv_store WHERE kind='ACCESS' AND k1=? AND k2=? AND k3='' AND payload IS NOT NULL",
+            r -> { List<String> refs = new ArrayList<>(); Json.read(r.getString(2)).forEach(n -> refs.add(n.asText())); return new State(r.getLong(1), List.copyOf(refs)); },
+            scope(tenant, workspace), principal);
     }
 
-    void addCreated(String tenant,String workspace,String principal,String target) {
-        seed(tenant,workspace,principal,List.of());
-        var state=state(tenant,workspace,principal);
-        if(!state.targets().contains(target)) {
-            var selected=new ArrayList<>(state.targets());selected.add(target);Collections.sort(selected);
-            replace(tenant,workspace,principal,state,selected,true);
+    void seed(String tenant, String workspace, String principal, List<String> targets) {
+        String json = Json.write(Json.mapper().valueToTree(targets));
+        db.update("""
+            INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('ACCESS',?,?,'',0,'[]',?,NULL)
+            ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET payload=COALESCE(payload,excluded.payload)
+            """, scope(tenant, workspace), principal, json);
+    }
+
+    boolean allows(String tenant, String workspace, String principal, String target) {
+        State s = state(tenant, workspace, principal); return s == null || s.targets().contains(target);
+    }
+
+    boolean explicitlyAllows(String tenant, String workspace, String principal, String target) {
+        State s = state(tenant, workspace, principal); return s != null && s.targets().contains(target);
+    }
+
+    List<String> creationRefs(String tenant, String workspace, String principal) {
+        List<String> refs = db.queryOne("SELECT meta FROM l2_kv_store WHERE kind='ACCESS' AND k1=? AND k2=? AND k3='' AND meta IS NOT NULL",
+            r -> { var result = new ArrayList<String>(); Json.read(r.getString(1)).forEach(v -> result.add(v.asText())); return result; },
+            scope(tenant, workspace), principal);
+        return refs == null ? List.of() : List.copyOf(refs);
+    }
+
+    void saveCreationRefs(String tenant, String workspace, String principal, List<String> refs) {
+        Set<String> changed = new HashSet<>(creationRefs(tenant, workspace, principal));
+        for (String ref : refs) if (!changed.add(ref)) changed.remove(ref);
+        for (String ref : changed) bumpDenial(tenant, workspace, principal, "workspace:" + ref);
+        db.update("""
+            INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('ACCESS',?,?,'',0,?,NULL,NULL)
+            ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET meta=excluded.meta
+            """, scope(tenant, workspace), principal, Json.write(Json.mapper().valueToTree(refs)));
+    }
+
+    long creationGeneration(String tenant, String workspace, String principal, String ref) {
+        return generation(tenant, workspace, principal, "workspace:" + ref);
+    }
+
+    long generation(String tenant, String workspace, String principal, String target) {
+        Long g = db.queryOne("SELECT num_val FROM l2_kv_store WHERE kind='DENIAL' AND k1=? AND k2=? AND k3=?",
+            r -> r.getLong(1), scope(tenant, workspace), principal, target);
+        return g == null ? 0 : g;
+    }
+
+    private void bumpDenial(String tenant, String workspace, String principal, String target) {
+        db.update("""
+            INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('DENIAL',?,?,?,1,NULL,NULL,NULL)
+            ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET num_val=num_val+1
+            """, scope(tenant, workspace), principal, target);
+    }
+
+    void replace(String tenant, String workspace, String principal, State before, List<String> selected) {
+        replace(tenant, workspace, principal, before, selected, false);
+    }
+
+    private void replace(String tenant, String workspace, String principal, State before, List<String> selected, boolean automatic) {
+        Set<String> changedTargets = new HashSet<>(before.targets());
+        for (String target : selected) if (!changedTargets.add(target)) changedTargets.remove(target);
+        for (String target : changedTargets) if (!automatic || before.targets().contains(target)) bumpDenial(tenant, workspace, principal, target);
+        int changed = db.update("UPDATE l2_kv_store SET num_val=num_val+1,payload=? WHERE kind='ACCESS' AND k1=? AND k2=? AND k3='' AND num_val=?",
+            Json.write(Json.mapper().valueToTree(selected)), scope(tenant, workspace), principal, before.revision());
+        if (changed != 1) throw new com.netlivecowork.channel.contract.ChannelContractException(
+            com.netlivecowork.channel.contract.ChannelErrorCode.GRANT_REVISION_CONFLICT, "Access configuration changed; reload before saving");
+    }
+
+    void addCreated(String tenant, String workspace, String principal, String target) {
+        seed(tenant, workspace, principal, List.of());
+        var state = state(tenant, workspace, principal);
+        if (!state.targets().contains(target)) {
+            var selected = new ArrayList<>(state.targets()); selected.add(target); Collections.sort(selected);
+            replace(tenant, workspace, principal, state, selected, true);
         }
     }
 }

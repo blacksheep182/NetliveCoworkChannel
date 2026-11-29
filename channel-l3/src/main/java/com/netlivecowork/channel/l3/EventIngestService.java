@@ -5,44 +5,41 @@ import com.netlivecowork.channel.contract.ChannelContractException;
 import com.netlivecowork.channel.contract.ChannelError;
 import com.netlivecowork.channel.contract.ChannelErrorCode;
 import com.netlivecowork.channel.contract.EventSource;
+import com.netlivecowork.channel.contract.IntakeAck;
 import com.netlivecowork.channel.contract.VerifiedBackendEvent;
 import com.netlivecowork.channel.contract.json.Json;
 import com.netlivecowork.channel.contract.json.PacketJson;
+import com.netlivecowork.channel.contract.port.ApplicationIntakePort;
 import com.netlivecowork.channel.infra.Db;
 import com.netlivecowork.channel.infra.Digests;
 import com.netlivecowork.channel.infra.Ids;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.time.Clock;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
- * 后端事件接入（l3-backend.md §4.1～4.2）。
- *
- * <p>只信已登记的接收端与服务身份，不信回调自报身份（INV-29）；resourceRef 由服务 + 会话 +
- * 资源代次组成，覆盖原始事件 ID 的完整命名空间；operationRef 只从原派发记录解析，无依据时留空，
- * 绝不虚构（INV-30）。只有事件与可恢复转交记录提交后才确认 Agent（INV-31）。
+ * 后端事件接入（l3-backend.md §4.1～4.2）：单进程模式下校验通过后在单事务内直接交由 L2 接管并确认（INV-29～31）。
  */
 public final class EventIngestService {
 
     private final BackendRegistry registry;
     private final Db db;
+    private final L3Settings settings;
     private final DispatchStore dispatches;
-    private final EventStore events;
+    private final ApplicationIntakePort intake;
     private final Map<String, Sink> sinks = new ConcurrentHashMap<>();
 
-    EventIngestService(Db db, Clock clock, L3Settings settings, BackendRegistry registry,
-                       DispatchStore dispatches) {
+    EventIngestService(Db db, L3Settings settings, BackendRegistry registry,
+                       DispatchStore dispatches, ApplicationIntakePort intake) {
         this.db = db;
+        this.settings = settings;
         this.registry = registry;
-        db.ddl("""
-            CREATE TABLE IF NOT EXISTS event_sink_registrations(
-              sink_ref TEXT PRIMARY KEY, service_ref TEXT NOT NULL, revision INTEGER NOT NULL)
-            """);
-        db.ddl("CREATE TABLE IF NOT EXISTS backend_creation_events(request_key TEXT PRIMARY KEY,service_ref TEXT NOT NULL,target_ref TEXT NOT NULL,operation_ref TEXT NOT NULL,sink_ref TEXT NOT NULL,sink_revision INTEGER NOT NULL,resource_epoch INTEGER NOT NULL)");
         this.dispatches = dispatches;
-        this.events = new EventStore(db, clock, settings);
+        this.intake = intake;
     }
 
     /**
@@ -99,6 +96,17 @@ public final class EventIngestService {
     public boolean serves(String sinkRef, String serviceRef) {
         Sink sink = sinks.get(sinkRef);
         return sink != null && sink.serviceRef().equals(serviceRef);
+    }
+
+    public IngestResult authenticateSink(String sinkRef, String presentedToken) {
+        Sink sink = sinkRef == null ? null : sinks.get(sinkRef);
+        if (sink == null) {
+            return IngestResult.rejected(ChannelErrorCode.AUTH_REQUIRED.error("event sink is not registered"));
+        }
+        if (!matches(sink.tokenDigest(), presentedToken)) {
+            return IngestResult.rejected(ChannelErrorCode.AUTH_REQUIRED.error("event sink credential mismatch"));
+        }
+        return null;
     }
 
     /**
@@ -163,16 +171,17 @@ public final class EventIngestService {
         }
         String requestKey = event.correlation() == null ? null : event.correlation().requestKey();
         String operationRef = dispatches.operationRefForRequest(sink.serviceRef(), target.sessionId(), requestKey);
-        if(operationRef==null)operationRef=db.queryOne("SELECT operation_ref FROM backend_creation_events WHERE request_key=? AND service_ref=? AND target_ref=? AND resource_epoch=? AND sink_ref=?",
-            r->r.getString(1),requestKey,sink.serviceRef(),target.targetRef(),target.resourceEpoch(),sinkRef);
+        if (operationRef == null) operationRef = db.queryOne("SELECT operation_ref FROM backend_session_creations WHERE request_key=? AND service_ref=? AND target_ref=? AND resource_epoch=? AND sink_ref=?",
+            r -> r.getString(1), requestKey, sink.serviceRef(), target.targetRef(), target.resourceEpoch(), sinkRef);
         if (revision > 0 && revision < sink.revision()) {
             // A trusted path repair keeps the original receiver and request binding.
             // Past versions are admitted only for that exact durable dispatch, never
             // merely because the caller knows a service token or a session ID.
             Dispatch original = dispatches.load(operationRef);
-            Long originalRevision = db.queryOne("SELECT sink_revision FROM backend_request_bindings WHERE operation_ref=? AND sink_ref=?",
-                rs -> rs.getLong(1),operationRef,sinkRef);
-            Long creationRevision=db.queryOne("SELECT sink_revision FROM backend_creation_events WHERE operation_ref=? AND sink_ref=? AND target_ref=? AND resource_epoch=?",r->r.getLong(1),operationRef,sinkRef,target.targetRef(),epoch);
+            Long originalRevision = db.queryOne("SELECT sink_revision FROM dispatches WHERE operation_ref=? AND sink_ref=?",
+                rs -> rs.getLong(1), operationRef, sinkRef);
+            Long creationRevision = db.queryOne("SELECT sink_revision FROM backend_session_creations WHERE operation_ref=? AND sink_ref=? AND target_ref=? AND resource_epoch=?",
+                r -> r.getLong(1), operationRef, sinkRef, target.targetRef(), epoch);
             if (creationRevision==null && (original == null || original.resourceEpoch() != epoch
                 || originalRevision == null || originalRevision != revision
                 || (original.phase() != Dispatch.Phase.SENT_UNKNOWN && original.phase() != Dispatch.Phase.AGENT_ACCEPTED)) || creationRevision!=null && creationRevision!=revision) {
@@ -185,40 +194,41 @@ public final class EventIngestService {
         VerifiedBackendEvent verified = new VerifiedBackendEvent(backendEventRef,
             new EventSource(resourceRef, event.eventId()), operationRef, target.targetRef(), null,
             event.eventType(), event.occurredAt(), event.order(), event.payload(), observation);
-        String receiptKey = observation == null ? event.eventId()
-            : "observation-" + Digests.sha256(event.eventId() + "\u0000" + observation.ref() + "\u0000" + observation.revision());
-        String receiptRef = observation == null ? backendEventRef : receiptKey;
-        EventStore.InsertResult result = events.insert(new EventStore.EventDraft(receiptRef, resourceRef,
-            receiptKey, target.targetRef(), operationRef, requestKey, event.eventType().wire(),
-            event.occurredAt(), epoch > 0 || revision > 0 ? ProtocolJson.digest(Json.read(bodyJson)) : contentDigest(event), Json.write(PacketJson.enc(verified))));
-        return switch (result) {
-            case ACCEPTED, DUPLICATE -> IngestResult.accepted(event.eventId());
-            case CONFLICT -> IngestResult.rejected(ChannelErrorCode.REQUEST_CONFLICT.error(
-                "the same source event id was already received with different content"));
-        };
+        if (intake == null) {
+            return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("application intake is not configured"));
+        }
+        return db.tx(connection -> {
+            try {
+                IntakeAck ack = intake.receiveEvent(verified).toCompletableFuture()
+                    .get(Math.max(1_000L, settings.httpTimeoutMs()), TimeUnit.MILLISECONDS);
+                if (ack != null && ack.accepted()) {
+                    return IngestResult.accepted(event.eventId());
+                }
+                return IngestResult.rejected(ack != null && ack.error() != null
+                    ? ack.error()
+                    : ChannelErrorCode.UNAVAILABLE.error("application intake did not accept event"));
+            } catch (TimeoutException e) {
+                return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("application intake acknowledgement timed out"));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("event intake was interrupted"));
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                String message = cause == null || cause.getMessage() == null ? "application intake failed" : cause.getMessage();
+                return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error(message));
+            }
+        });
     }
 
-    VerifiedBackendEvent acceptSnapshot(TargetRegistration target,com.netlivecowork.channel.contract.AgentEvent event,String raw) {
-        if(!target.enabled() || !target.sessionId().equals(event.resource().sessionId()))
-            throw new com.netlivecowork.channel.contract.ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Interaction snapshot resource mismatch");
-        String request=event.correlation()==null?null:event.correlation().requestKey();
-        String operation=dispatches.operationRefForRequest(target.serviceRef(),target.sessionId(),request);
-        var id=Ids.next("backend-event");
-        var verified=new VerifiedBackendEvent(id,new EventSource(target.resourceRef(),event.eventId()),operation,target.targetRef(),null,
-            event.eventType(),event.occurredAt(),event.order(),event.payload());
-        var result=events.insert(new EventStore.EventDraft(id,target.resourceRef(),event.eventId(),target.targetRef(),operation,request,
-            event.eventType().wire(),event.occurredAt(),ProtocolJson.digest(Json.read(raw)),Json.write(PacketJson.enc(verified))));
-        if(result==EventStore.InsertResult.CONFLICT)throw new com.netlivecowork.channel.contract.ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT,"Interaction source conflict");
-        return db.queryOne("SELECT verified_json FROM backend_events WHERE resource_ref=? AND source_event_id=?",
-            r->PacketJson.decVerifiedEvent(r.getString(1)),target.resourceRef(),event.eventId());
-    }
-
-    EventStore store() {
-        return events;
-    }
-
-    private static String contentDigest(AgentEvent event) {
-        return Digests.sha256(Json.write(PacketJson.enc(event)));
+    VerifiedBackendEvent acceptSnapshot(TargetRegistration target, com.netlivecowork.channel.contract.AgentEvent event, String raw) {
+        if (!target.enabled() || !target.sessionId().equals(event.resource().sessionId())) {
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Interaction snapshot resource mismatch");
+        }
+        String request = event.correlation() == null ? null : event.correlation().requestKey();
+        String operation = dispatches.operationRefForRequest(target.serviceRef(), target.sessionId(), request);
+        String backendEventRef = "backend-event-" + Digests.sha256(target.resourceRef() + "\u0000" + event.eventId()).substring(0, 32);
+        return new VerifiedBackendEvent(backendEventRef, new EventSource(target.resourceRef(), event.eventId()),
+            operation, target.targetRef(), null, event.eventType(), event.occurredAt(), event.order(), event.payload());
     }
 
     /** 常量时间比较摘要，不比较明文凭证。 */

@@ -23,55 +23,7 @@ public final class BackendRegistry {
     public BackendRegistry(Db db, Clock clock) {
         this.db = db;
         this.clock = clock;
-        db.ddl(
-            """
-            CREATE TABLE IF NOT EXISTS backend_services(
-              service_ref TEXT PRIMARY KEY,
-              tenant_ref TEXT NOT NULL,
-              workspace_ref TEXT NOT NULL,
-              label TEXT NOT NULL,
-              base_url TEXT NOT NULL,
-              access_type TEXT NOT NULL,
-              credential_ref TEXT,
-              enabled INTEGER NOT NULL,
-              updated_at TEXT NOT NULL)
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS targets(
-              target_ref TEXT PRIMARY KEY,
-              tenant_ref TEXT NOT NULL,
-              workspace_ref TEXT NOT NULL,
-              owner_principal_ref TEXT,
-              service_ref TEXT NOT NULL,
-              session_id TEXT NOT NULL,
-              resource_epoch INTEGER NOT NULL,
-              label TEXT NOT NULL,
-              agent_ref TEXT,
-              capabilities TEXT NOT NULL,
-              availability TEXT NOT NULL,
-              binding_revision INTEGER NOT NULL,
-              enabled INTEGER NOT NULL,
-              updated_at TEXT NOT NULL,
-              UNIQUE(service_ref, session_id, resource_epoch))
-            """,
-            """
-            CREATE TABLE IF NOT EXISTS files(
-              file_ref TEXT PRIMARY KEY,
-              target_ref TEXT NOT NULL,
-              service_ref TEXT NOT NULL,
-              session_id TEXT NOT NULL,
-              backend_file_id TEXT NOT NULL,
-              name TEXT NOT NULL,
-              media_type TEXT NOT NULL,
-              size_bytes INTEGER NOT NULL,
-              created_at TEXT NOT NULL)
-            """);
-        migrateDeviceRef();
-    }
-
-    private void migrateDeviceRef() {
-        if (db.queryOne("SELECT name FROM pragma_table_info('backend_services') WHERE name='device_ref'", rs->rs.getString(1))==null)
-            db.ddl("ALTER TABLE backend_services ADD COLUMN device_ref TEXT");
+        L3Schema.apply(db);
     }
 
     java.util.List<BackendService> allDeviceServices(String deviceRef) {
@@ -86,7 +38,6 @@ public final class BackendRegistry {
     // ---- services ---------------------------------------------------------------------
 
     public void upsertService(BackendService service) {
-        migrateDeviceRef();
         db.update("""
             INSERT INTO backend_services(service_ref, tenant_ref, workspace_ref, label, base_url, access_type,
                                          credential_ref, enabled, updated_at, device_ref)
@@ -102,7 +53,6 @@ public final class BackendRegistry {
     }
 
     public BackendService service(String serviceRef) {
-        migrateDeviceRef();
         if (serviceRef == null || serviceRef.isBlank()) {
             return null;
         }

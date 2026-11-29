@@ -1,6 +1,6 @@
 # NetliveCowork Channel
 
-独立的 Java Channel 服务，将 Web、微信和测试 Adapter 接入 CoWork 宿主。服务负责请求去重、授权后的逻辑目标选择、后端派发、事件回传和可靠收件。
+独立的 Java Channel 服务，将 Web 和测试 Adapter 接入 CoWork 宿主。服务负责请求去重、授权后的逻辑目标选择、后端派发、事件回传和可靠收件。
 
 相关仓库：
 
@@ -12,7 +12,7 @@
 ```text
 Chat :17928 / Console :17929
         ↓ /web/*（各自的同源代理）
-L1 Web / Weixin / Fake → L2 请求、授权、会话导航、outbox / inbox
+L1 Web / Fake → L2 请求、授权、会话导航、outbox / inbox
                               ↓ BackendAccessPort
                          L3 后端访问、设备连接、事件接收
                               ↓ HTTP 或设备主动 WSS
@@ -25,7 +25,7 @@ L1 Web / Weixin / Fake → L2 请求、授权、会话导航、outbox / inbox
 | --- | --- |
 | `channel-contract` | 公共 DTO、协议和层间端口 |
 | `channel-infra` | SQLite、加密与共享基础设施 |
-| `channel-l1` | Web、微信和 Fake 协议适配 |
+| `channel-l1` | Web 和 Fake 协议适配 |
 | `channel-l2` | 授权、导航、请求账本、关联、可靠投递和持久 inbox |
 | `channel-l3` | 宿主登记、认证派发、事件回传、设备连接 |
 | `channel-app` | Spring Boot 装配和 HTTP/WebSocket 入口 |
@@ -190,7 +190,7 @@ Invoke-RestMethod -Method Post -Headers $headers -ContentType application/json `
   -Uri http://127.0.0.1:17927/api/v1/channel/entries/fake-local/test/inbound -Body $body
 ```
 
-依次以新 requestId 提交 `/use 1` 和普通文本，查询管理端投递观测确认状态。该入口复用 L1→L2→L3 请求流程，不直接调用 Runtime。真实微信 Adapter 则使用示例 `weixin-main`，通过 `/entries/{entry}/auth` 扫码及 `/auth/{authRef}` 查询；未做真实微信账号验收。
+依次以新 requestId 提交 `/use 1` 和普通文本，查询管理端投递观测确认状态。该入口复用 L1→L2→L3 请求流程，不直接调用 Runtime。
 
 ## 6. 无公网入口的桌面宿主
 

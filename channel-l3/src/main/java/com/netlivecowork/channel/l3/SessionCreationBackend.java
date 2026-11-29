@@ -16,8 +16,6 @@ final class SessionCreationBackend {
     SessionCreationBackend(Db db,Clock clock,BackendTransport client,BackendIdentityResolver identities,
                            BackendRegistry registry,BackendProtocol protocol,String sink) {
         this.db=db;this.clock=clock;this.client=client;this.identities=identities;this.registry=registry;this.protocol=protocol;this.sink=sink;
-        db.ddl("CREATE TABLE IF NOT EXISTS backend_creation_events(request_key TEXT PRIMARY KEY,service_ref TEXT NOT NULL,target_ref TEXT NOT NULL,operation_ref TEXT NOT NULL,sink_ref TEXT NOT NULL,sink_revision INTEGER NOT NULL,resource_epoch INTEGER NOT NULL)");
-        db.ddl("CREATE TABLE IF NOT EXISTS backend_session_creations(request_key TEXT PRIMARY KEY,service_ref TEXT NOT NULL,workspace_id TEXT NOT NULL,workspace_ref TEXT NOT NULL,digest TEXT NOT NULL)");
     }
     private record Workspace(BackendService service,String id,SessionWorkspace summary) {}
     private Map<String,String> headers(BackendService service,TrustedCall call) {
@@ -88,7 +86,7 @@ final class SessionCreationBackend {
         boolean send=false;
         if(original==null) {
             if(lookupOnly)throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,"No backend dispatch is confirmed; do not resend the creation request");
-            send=db.update("INSERT OR IGNORE INTO backend_session_creations VALUES(?,?,?,?,?)",key,chosen.service().serviceRef(),chosen.id(),workspace,digest)==1;
+            send=db.update("INSERT OR IGNORE INTO backend_session_creations(request_key,service_ref,workspace_id,workspace_ref,digest) VALUES(?,?,?,?,?)",key,chosen.service().serviceRef(),chosen.id(),workspace,digest)==1;
         }
         var pinned=db.queryOne("SELECT service_ref,workspace_id,workspace_ref,digest FROM backend_session_creations WHERE request_key=?",r->List.of(r.getString(1),r.getString(2),r.getString(3),r.getString(4)),key);
         if(pinned==null || !pinned.equals(List.of(chosen.service().serviceRef(),chosen.id(),workspace,digest)))
@@ -115,7 +113,8 @@ final class SessionCreationBackend {
         var ownership=protocol.facts(chosen.service(),registration);
         if(!call.principalRef().equals(ownership.ownerPrincipalRef()))throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Created session owner does not match the actual caller");
         registry.upsertTarget(registration);
-        db.update("INSERT OR IGNORE INTO backend_creation_events VALUES(?,?,?,?,?,?,?)",key,chosen.service().serviceRef(),target,request,sink,sinkRevision,epoch);
+        db.update("UPDATE backend_session_creations SET target_ref=COALESCE(target_ref,?), operation_ref=COALESCE(operation_ref,?), sink_ref=COALESCE(sink_ref,?), sink_revision=COALESCE(sink_revision,?), resource_epoch=COALESCE(resource_epoch,?) WHERE request_key=?",
+            target, request, sink, sinkRevision, epoch, key);
         var observed=client.exchange(chosen.service(),"POST",BackendProtocol.PREFIX+"/session-creations/"+key+"/observe",
             Json.write(Json.obj().put("event_sink_ref",sink)),headers(chosen.service(),call));
         if(!observed.success() || !"committed".equals(Json.read(observed.body()).path("status").asText()))

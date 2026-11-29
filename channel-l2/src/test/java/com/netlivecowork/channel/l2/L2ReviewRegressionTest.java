@@ -49,6 +49,9 @@ class L2ReviewRegressionTest {
 
     private void bind(TestModule test, String subjectKey, String callerRef) {
         test.module.management().bindIdentity(TestModule.ENTRY, "USER", subjectKey, callerRef);
+        if ("caller-a".equals(callerRef) && !"caller-a".equals(test.module.directory().targetOwner("target-1"))) {
+            test.verifiedOwner("caller-a");
+        }
     }
 
     private IngressResolution resolve(TestModule test, String subjectKey) {
@@ -77,6 +80,9 @@ class L2ReviewRegressionTest {
             new CommandPayload.InputSubmit(new com.netlivecowork.channel.contract.ChannelMessage(
                 "msg-" + operationRef, List.of(new ContentPart.Text("p1", "排队中的旧工作")), null),
                 ChannelOperation.Interpretation.LITERAL));
+        if (!callerRef.equals(test.module.directory().targetOwner("target-1"))) {
+            test.verifiedOwner(callerRef);
+        }
         test.module.grants().capture(command);
         test.module.requests().saveInbox(new RequestRepository.InboxRow(
             "dedupe-" + operationRef, TestModule.TENANT, TestModule.WORKSPACE, TestModule.ENTRY, 1L, callerRef,
@@ -512,6 +518,9 @@ class L2ReviewRegressionTest {
             Instant.parse("2026-10-27T00:00:00Z"), Correlation.of("flow-" + operationRef),
             new PacketContext(TestModule.TENANT, TestModule.WORKSPACE, "target-1", operationRef, taskRef),
             new Producer(Layer.L2, "test"), Actor.of("caller-a"), payload);
+        if (!"caller-a".equals(test.module.directory().targetOwner("target-1"))) {
+            test.verifiedOwner("caller-a");
+        }
         test.module.grants().capture(command);
         test.module.requests().saveInbox(new RequestRepository.InboxRow(
             "dedupe-" + operationRef, TestModule.TENANT, TestModule.WORKSPACE, TestModule.ENTRY, 1L, "caller-a",

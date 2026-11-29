@@ -27,15 +27,6 @@ final class HostSubscriptionDeliveries {
         this.directory = directory;
         this.backend = backend;
         this.grants = grants;
-        db.ddl("""
-            CREATE TABLE IF NOT EXISTS l2_host_subscription_bases(
-              delivery_id TEXT NOT NULL, service_ref TEXT NOT NULL, sink_ref TEXT NOT NULL,
-              subscription_ref TEXT NOT NULL, revision INTEGER NOT NULL, event_id TEXT NOT NULL,
-              entry_ref TEXT NOT NULL, destination_ref TEXT NOT NULL, destination_revision INTEGER NOT NULL,
-              caller_ref TEXT NOT NULL, target_ref TEXT NOT NULL, permission_ref TEXT NOT NULL,
-              generation INTEGER NOT NULL, target_generation INTEGER NOT NULL,
-              PRIMARY KEY(delivery_id, subscription_ref, revision))
-            """);
     }
 
     Basis authorize(VerifiedBackendEvent event) {
@@ -74,19 +65,16 @@ final class HostSubscriptionDeliveries {
 
     void remember(String delivery, Basis basis) {
         db.update("""
-            INSERT OR IGNORE INTO l2_host_subscription_bases VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """, delivery, basis.serviceRef(), basis.sinkRef(), basis.subscriptionRef(), basis.revision(),
-            basis.eventId(), basis.entryRef(), basis.destinationRef(), basis.destinationRevision(), basis.callerRef(),
-            basis.targetRef(), basis.permissionRef(), basis.generation(), basis.targetGeneration());
+            INSERT OR IGNORE INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
+            VALUES('HOST_SUB', ?, ?, ?, 0, ?, ?, NULL)
+            """, delivery, basis.subscriptionRef(), Long.toString(basis.revision()),
+            basis.callerRef(), Json.write(Json.toNode(basis)));
     }
 
     private List<Basis> bases(String delivery, String recipient) {
         return db.query("""
-            SELECT * FROM l2_host_subscription_bases WHERE delivery_id=? AND caller_ref=?
-            """, r -> new Basis(r.getString("service_ref"), r.getString("sink_ref"), r.getString("subscription_ref"),
-            r.getLong("revision"), r.getString("event_id"), r.getString("entry_ref"), r.getString("destination_ref"),
-            r.getLong("destination_revision"), r.getString("caller_ref"), r.getString("target_ref"),
-            r.getString("permission_ref"), r.getLong("generation"), r.getLong("target_generation")), delivery, recipient);
+            SELECT payload FROM l2_kv_store WHERE kind='HOST_SUB' AND k1=? AND meta=?
+            """, r -> Json.fromNode(Json.read(r.getString(1)), Basis.class), delivery, recipient);
     }
 
     boolean hasBasis(String delivery, String recipient) {

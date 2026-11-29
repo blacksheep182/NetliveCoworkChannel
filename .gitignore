@@ -13,3 +13,6 @@ application-local.yml
 
 # Machine-local UI audit output.
 premium-audit.json
+
+# Short socket/temp directory used by isolated local verification.
+/work/tmp/

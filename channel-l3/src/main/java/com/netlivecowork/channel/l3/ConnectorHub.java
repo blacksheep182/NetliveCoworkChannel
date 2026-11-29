@@ -16,11 +16,17 @@ public final class ConnectorHub implements BackendTransport, AutoCloseable {
         private final String device,token;
         private final long generation;
         private final Wire wire;
+        private final Object sendLock = new Object();
         private final ConcurrentMap<String,CompletableFuture<JsonNode>> pending=new ConcurrentHashMap<>();
         private final AtomicBoolean ended=new AtomicBoolean();
         private volatile long seen;
         private Connection(String device,String token,long generation,Wire wire){
             this.device=device;this.token=token;this.generation=generation;this.wire=wire;seen=clock.millis();
+        }
+        void send(String text) throws IOException {
+            synchronized (sendLock) {
+                wire.send(text);
+            }
         }
         public String deviceRef(){return device;}
         public long generation(){return generation;}
@@ -46,7 +52,7 @@ public final class ConnectorHub implements BackendTransport, AutoCloseable {
         String device=devices.authenticate(token);long generation=devices.connect(token);
         var connection=new Connection(device,token,generation,wire);
         Connection prior=online.put(device,connection);if(prior!=null)drop(prior);
-        try {wire.send(Json.write(Json.obj().put("type","welcome").put("protocol","connector-v1")
+        try {connection.send(Json.write(Json.obj().put("type","welcome").put("protocol","connector-v1")
             .put("generation",generation).put("heartbeatMs",HEARTBEAT_MS)));}
         catch(IOException e){drop(connection);throw e;}
         return connection;
@@ -73,7 +79,7 @@ public final class ConnectorHub implements BackendTransport, AutoCloseable {
                 throw new IllegalArgumentException("Connection generation mismatch");
             String type=Json.text(frame,"type");c.seen=clock.millis();
             switch(type){
-                case "ping" -> {Json.onlyFields(frame,"type","generation");c.wire.send(Json.write(Json.obj().put("type","pong").put("generation",c.generation)));}
+                case "ping" -> {Json.onlyFields(frame,"type","generation");c.send(Json.write(Json.obj().put("type","pong").put("generation",c.generation)));}
                 case "response" -> {
                     Json.onlyFields(frame,"type","id","generation","status","headers","body","bodyBase64");
                     if(!frame.path("status").isIntegralNumber()||frame.path("status").asInt()<100||frame.path("status").asInt()>599)
@@ -100,7 +106,7 @@ public final class ConnectorHub implements BackendTransport, AutoCloseable {
         int status=result.accepted()?200:switch(result.error().errorCode()){case UNAVAILABLE,INTERNAL_ERROR->503;case REQUEST_CONFLICT->409;case AUTH_REQUIRED->401;case INVALID_ARGUMENT->400;default->403;};
         var body=Json.obj();if(result.accepted())body.put("event_id",result.eventId()).put("status","accepted");
         else body.set("error",Json.obj().put("code",result.error().code()).put("message",result.error().message()));
-        c.wire.send(Json.write(Json.obj().put("type","event_ack").put("id",Json.text(frame,"id"))
+        c.send(Json.write(Json.obj().put("type","event_ack").put("id",Json.text(frame,"id"))
             .put("generation",c.generation).put("status",status).set("body",body)));
     }
     private static long positive(JsonNode n,String key){String s=Json.text(n,key);if(!s.matches("[0-9]{1,15}"))throw new IllegalArgumentException("Invalid event binding");long v=Long.parseLong(s);if(v<1)throw new IllegalArgumentException("Invalid event binding");return v;}
@@ -124,7 +130,7 @@ public final class ConnectorHub implements BackendTransport, AutoCloseable {
             frame.set("headers",forwarded);
             if(!current(c))throw new IOException("Device connection changed");
             String wire=Json.write(frame);if(wire.length()>MAX_FRAME_BYTES)throw new IOException("Frame exceeds limit");
-            c.wire.send(wire);
+            c.send(wire);
             return future.get(binary?Math.max(30_000,settings.httpTimeoutMs()):settings.httpTimeoutMs(),TimeUnit.MILLISECONDS);
         }catch(ExecutionException|TimeoutException error){throw new IOException("Device response was not confirmed",error);}
         finally{c.pending.remove(id,future);}

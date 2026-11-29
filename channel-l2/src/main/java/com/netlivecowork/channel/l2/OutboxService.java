@@ -48,8 +48,6 @@ public final class OutboxService {
     private final DeliveryRepository deliveries;
     private final AdapterDeliveryAccess adapters;
     private final GrantService grants;
-    private GroupWorkspaceGrantService groupGrants;
-    void bindGroupGrants(GroupWorkspaceGrantService groupGrants) { this.groupGrants=groupGrants; }
     private DurableInboxService inbox;
     void bindInbox(DurableInboxService inbox) { this.inbox=inbox; }
 
@@ -172,9 +170,8 @@ public final class OutboxService {
         // Complete relation must retain the original operation basis; new grants cannot revive it.
         boolean disclosure;
         try {
-            disclosure=destination.callerRef()!=null
-                ? grants.beginDelivery(row.deliveryId(), destination.callerRef(), entry.entryRef())
-                : groupGrants!=null && groupGrants.currentDelivery(row.deliveryId(),grants);
+            disclosure = destination.callerRef() != null
+                && grants.beginDelivery(row.deliveryId(), destination.callerRef(), entry.entryRef());
         } catch (com.netlivecowork.channel.contract.ChannelContractException unavailable) {
             transientFailure(row, owner, attemptNumber, unavailable.getMessage());
             return true;

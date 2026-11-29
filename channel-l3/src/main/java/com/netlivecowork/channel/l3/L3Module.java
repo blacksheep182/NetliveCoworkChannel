@@ -27,7 +27,6 @@ public final class L3Module implements AutoCloseable {
     private final BackendRegistry registry;
     private final EventIngestService events;
     private final BackendAccessService access;
-    private final ForwardPump pump;
     private final InteractionStore interactions;
     private final ExecutorService executor;
 
@@ -48,22 +47,21 @@ public final class L3Module implements AutoCloseable {
     public L3Module(Db db,Clock clock,L3Settings settings,ApplicationIntakePort intake,
                     ServiceCredentialResolver credentials,BackendIdentityResolver identities,DeviceSecrets secrets) {
         Objects.requireNonNull(db, "db");
+        L3Schema.apply(db);
         this.registry = new BackendRegistry(db, Objects.requireNonNull(clock, "clock"));
         L3Settings resolvedSettings = settings == null ? L3Settings.defaults() : settings;
         this.executor = Executors.newVirtualThreadPerTaskExecutor();
         this.dispatches = new DispatchStore(db, clock);
         this.interactions = new InteractionStore(db, clock, registry);
-        SessionWatchStore watches = new SessionWatchStore(db, clock);
-        this.events = new EventIngestService(db, clock, resolvedSettings, registry, dispatches);
+        this.events = new EventIngestService(db, resolvedSettings, registry, dispatches, intake);
         this.devices = new DeviceRegistry(db,clock,registry,secrets);
         this.connectors = new ConnectorHub(devices,registry,events,credentials,clock,resolvedSettings);
         BackendTransport client = new RoutedBackendTransport(new PythonBackendClient(resolvedSettings, credentials),connectors);
         this.protocol = new BackendProtocol(client, identities, clock, db);
         this.access = new BackendAccessService(db, clock, resolvedSettings, registry, dispatches, interactions,
-            watches, client, executor, protocol);
+            client, executor, protocol);
         this.access.bindInteractionEvents(this.events);
         this.access.bindDevices(this.devices,this.connectors);
-        this.pump = new ForwardPump(events.store(), intake, resolvedSettings);
     }
 
     public com.fasterxml.jackson.databind.JsonNode registerRemoteSink(String serviceRef, String sinkRef,
@@ -96,14 +94,14 @@ public final class L3Module implements AutoCloseable {
         return events;
     }
 
-    /** 后台回传泵的一次 tick；返回本次确认送达的事件数。 */
+    /** 周期维护连接器心跳与超时状态。事件已改为单事务直写 L2，无需独立回传泵。 */
     public int forwardOnce(int limit) {
         connectors.tick();
-        return pump.forwardOnce(limit);
+        return 0;
     }
 
     public void start() {
-        pump.start();
+        // Single-process direct L3->L2 intake requires no background forward pump thread.
     }
 
     /** 登记 L2 签发的 fileRef 到不透明后端文件关联（INV-42）；读取经 {@code access().readFile}。 */
@@ -123,7 +121,6 @@ public final class L3Module implements AutoCloseable {
     @Override
     public void close() {
         connectors.close();
-        pump.close();
         executor.shutdownNow();
     }
 }

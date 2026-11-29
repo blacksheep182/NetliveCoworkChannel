@@ -2,7 +2,10 @@ package com.netlivecowork.channel.l2;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.netlivecowork.channel.contract.ChannelContractException;
+import com.netlivecowork.channel.contract.ChannelDelivery;
 import com.netlivecowork.channel.contract.ChannelErrorCode;
+import com.netlivecowork.channel.contract.ContentPart;
+import com.netlivecowork.channel.contract.EventPayload;
 import com.netlivecowork.channel.contract.ChannelOperation;
 import com.netlivecowork.channel.contract.ChannelResponse;
 import com.netlivecowork.channel.contract.IngressRequest;
@@ -54,14 +57,12 @@ public final class HostFacilities {
     private final UserSessionAccessService sessionAccess;
     private final SessionHistoryService history;
     private final DurableInboxService inbox;
-    private final OwnerWeixinBindingService ownerWeixinBindings;
 
     public HostFacilities(Clock clock, AdmissionService admission, EventSink events, EntryRepository entries,
                           DirectoryRepository directory, DeliveryRepository deliveries,
                           BackendAccessPort backend, SecretBox secretBox,
                           InboundDispositionFactory dispositions, UserSessionAccessService sessionAccess,
-                          SessionHistoryService history, DurableInboxService inbox,
-                          OwnerWeixinBindingService ownerWeixinBindings) {
+                          SessionHistoryService history, DurableInboxService inbox) {
         this.clock = clock;
         this.admission = admission;
         this.events = events;
@@ -74,14 +75,14 @@ public final class HostFacilities {
         this.sessionAccess = sessionAccess;
         this.history = history;
         this.inbox = inbox;
-        this.ownerWeixinBindings = ownerWeixinBindings;
     }
 
     public AdapterHost hostFor(EntryConfig entry, String adapterVersion) {
         long hostGeneration = generation(entry.entryRef());
-        return new AdapterHost(ingress(entry, hostGeneration), eventSink(entry), secretAccess(entry),
-            protocolState(entry, adapterVersion, hostGeneration), destinationResolver(entry), fileAccess(entry),
-            dispositions.forEntry(entry.entryRef(), entry.accountBindingEpoch()), inboxPort(entry,hostGeneration));
+        return new AdapterHost(ingress(entry, hostGeneration), eventSink(entry), secretAccess(entry, hostGeneration),
+            protocolState(entry, adapterVersion, hostGeneration), destinationResolver(entry, hostGeneration),
+            fileAccess(entry, hostGeneration),
+            dispositions.forEntry(entry.entryRef(), entry.accountBindingEpoch()), inboxPort(entry, hostGeneration));
     }
 
     private com.netlivecowork.channel.contract.port.DurableInboxPort inboxPort(EntryConfig entry,long generation) {
@@ -114,7 +115,7 @@ public final class HostFacilities {
 
     /** Restricted credential access used by management-side connection tests. */
     public SecretAccess secretsFor(EntryConfig entry) {
-        return secretAccess(entry);
+        return secretAccess(entry, null);
     }
 
     public Clock clock() {
@@ -144,14 +145,6 @@ public final class HostFacilities {
                 return guard(() -> {
                     requireHostCurrent(entry, hostGeneration);
                     return admission.lookup(entry, admissionRef, requestId);
-                });
-            }
-
-            @Override
-            public CompletionStage<Boolean> completeOwnerWeixinBinding(VerifiedIngress input, String token) {
-                return guard(() -> {
-                    requireHostCurrent(entry, hostGeneration);
-                    return ownerWeixinBindings.complete(entry, input, token);
                 });
             }
 
@@ -194,11 +187,14 @@ public final class HostFacilities {
         };
     }
 
-    private SecretAccess secretAccess(EntryConfig entry) {
+    private SecretAccess secretAccess(EntryConfig entry, Long hostGeneration) {
         return new SecretAccess() {
             @Override
             public CompletionStage<SecretValue> read(String name) {
                 return CompletableFuture.supplyAsync(() -> {
+                    if (hostGeneration != null) {
+                        requireHostCurrent(entry, hostGeneration);
+                    }
                     EntryRepository.SecretRow row = entries.secretByPurpose(entry.entryRef(), name);
                     if (row == null) {
                         throw new ChannelContractException(ChannelErrorCode.AUTH_REQUIRED,
@@ -212,6 +208,9 @@ public final class HostFacilities {
             @Override
             public CompletionStage<Void> replace(String name, long expectedRevision, String value) {
                 return CompletableFuture.runAsync(() -> {
+                    if (hostGeneration != null) {
+                        requireHostCurrent(entry, hostGeneration);
+                    }
                     requireKeyBox();
                     EntryRepository.SecretRow existing = entries.secretByPurpose(entry.entryRef(), name);
                     long currentRevision = existing == null ? 0L : existing.revision();
@@ -264,8 +263,9 @@ public final class HostFacilities {
         };
     }
 
-    private DestinationResolver destinationResolver(EntryConfig entry) {
+    private DestinationResolver destinationResolver(EntryConfig entry, long hostGeneration) {
         return (destinationRef, expectedRevision) -> CompletableFuture.supplyAsync(() -> {
+            requireHostCurrent(entry, hostGeneration);
             DirectoryRepository.DestinationRow row = directory.destination(destinationRef);
             if (row == null || !row.entryRef().equals(entry.entryRef())) {
                 throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
@@ -279,16 +279,30 @@ public final class HostFacilities {
         });
     }
 
-    private FileAccess fileAccess(EntryConfig entry) {
+    private FileAccess fileAccess(EntryConfig entry, long hostGeneration) {
         return (fileRef, deliveryId) -> CompletableFuture.supplyAsync(() -> {
+            requireHostCurrent(entry, hostGeneration);
             DeliveryRepository.DeliveryRow delivery = deliveries.delivery(deliveryId);
-            if (delivery == null || !delivery.entryRef().equals(entry.entryRef())) {
+            if (delivery == null || !delivery.entryRef().equals(entry.entryRef())
+                || !delivery.tenantRef().equals(entry.tenantRef())
+                || !delivery.workspaceRef().equals(entry.workspaceRef())) {
                 throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
                     "delivery does not belong to this entry");
+            }
+            if (!deliveries.hasActiveRelation(deliveryId)) {
+                throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
+                    "delivery relation is no longer active");
             }
             DirectoryRepository.FileRow file = directory.file(fileRef);
             if (file == null) {
                 throw new ChannelContractException(ChannelErrorCode.REQUEST_NOT_FOUND, "unknown file");
+            }
+            ChannelDelivery stored = com.netlivecowork.channel.contract.json.PacketJson.decDelivery(delivery.deliveryJson());
+            String deliveryTarget = stored.packet().context().targetRef();
+            if (deliveryTarget == null || !deliveryTarget.equals(file.targetRef())
+                || !containsFileRef(stored.packet().payload(), fileRef)) {
+                throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
+                    "file does not belong to this delivery");
             }
             try {
                 return backend.readFile(fileRef, deliveryId).toCompletableFuture().join();
@@ -297,6 +311,31 @@ public final class HostFacilities {
                     "file bytes are not available from the backend");
             }
         });
+    }
+
+    private static boolean containsFileRef(EventPayload payload, String fileRef) {
+        return switch (payload) {
+            case EventPayload.MessageReady msg -> containsFileRef(msg.message().content(), fileRef);
+            case EventPayload.TaskCompleted done -> done.fileRefs().contains(fileRef);
+            case EventPayload.TaskArtifact artifact -> artifact.fileRefs().contains(fileRef);
+            default -> false;
+        };
+    }
+
+    private static boolean containsFileRef(java.util.List<? extends ContentPart> parts, String fileRef) {
+        for (ContentPart part : parts) {
+            if (part instanceof ContentPart.FilePart f && fileRef.equals(f.fileRef())) {
+                return true;
+            }
+            if (part instanceof ContentPart.Image img && fileRef.equals(img.fileRef())) {
+                return true;
+            }
+            if (part instanceof ContentPart.MessageReference ref && ref.preview() != null
+                && containsFileRef(ref.preview().content(), fileRef)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private long generation(String entryRef) {

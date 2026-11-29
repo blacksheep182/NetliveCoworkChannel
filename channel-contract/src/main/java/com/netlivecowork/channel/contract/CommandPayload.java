@@ -8,7 +8,7 @@ import java.util.Set;
  */
 public sealed interface CommandPayload permits CommandPayload.SessionCreate, CommandPayload.InputSubmit, CommandPayload.SessionList,
     CommandPayload.SessionSelect, CommandPayload.SessionGet, CommandPayload.SessionResume, CommandPayload.TaskGet, CommandPayload.TaskCancel,
-    CommandPayload.InteractionRespond, CommandPayload.SubscriptionCreate, CommandPayload.SubscriptionRemove, CommandPayload.SelectionGet, CommandPayload.WorkspaceList, CommandPayload.WorkspaceSelect {
+    CommandPayload.InteractionRespond, CommandPayload.SelectionGet, CommandPayload.WorkspaceList, CommandPayload.WorkspaceSelect {
 
     /** messageRef 由 L2 受理时签发；已解析引用与 replyToMessageRef 复验后保留。 */
     record InputSubmit(ChannelMessage message, ChannelOperation.Interpretation interpretation)
@@ -68,26 +68,6 @@ public sealed interface CommandPayload permits CommandPayload.SessionCreate, Com
                 throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
                     "interaction.respond requires payload");
             }
-        }
-    }
-
-    /** 由 L2 执行：建立有起点和版本的持久订阅，不把平台目的地发给 Agent。 */
-    record SubscriptionCreate(SubscriptionResource resource, Set<EventType> eventTypes, String destinationRef,
-                              long destinationRevision, String resumeCursor) implements CommandPayload {
-        public SubscriptionCreate {
-            if (resource == null || eventTypes == null || eventTypes.isEmpty()) {
-                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
-                    "subscription.create requires resource and eventTypes");
-            }
-            eventTypes = Set.copyOf(eventTypes);
-            Producer.requireText(destinationRef, "subscription.create.destinationRef");
-            resumeCursor = resumeCursor == null || resumeCursor.isBlank() ? null : resumeCursor;
-        }
-    }
-
-    record SubscriptionRemove(String subscriptionRef) implements CommandPayload {
-        public SubscriptionRemove {
-            Producer.requireText(subscriptionRef, "subscription.remove.subscriptionRef");
         }
     }
 }

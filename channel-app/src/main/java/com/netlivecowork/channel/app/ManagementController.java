@@ -211,129 +211,6 @@ final class ManagementController {
         return respond(() -> entryJson(management().rebindAccount(entryRef, expectedRevision)));
     }
 
-    /** 部署级管理入口身份：由认证过滤器确立，不接受请求体自报（v2.11 §5.1.1）。 */
-    private com.netlivecowork.channel.contract.grant.GrantManagement.TrustedManagementContext grantContext() {
-        // The deployment token authenticates infrastructure administration, not a resource owner.
-        throw new com.netlivecowork.channel.contract.ChannelContractException(
-            com.netlivecowork.channel.contract.ChannelErrorCode.UNSUPPORTED_CAPABILITY,
-            "grant management requires an authenticated resource principal; deployment token is insufficient");
-    }
-
-    @PostMapping("/grants")
-    ResponseEntity<ObjectNode> createGrant(@RequestBody JsonNode body) {
-        return respond(() -> grantReply(runtime.l2().grantManagement().createGrant(grantContext(),
-            new com.netlivecowork.channel.contract.grant.GrantManagement.CreateGrantRequest(
-                Json.text(body, "requestId"), grantSpec(body.path("spec")), Json.text(body, "reason")))
-            .toCompletableFuture().join()));
-    }
-
-    @PutMapping("/grants/{grantRef}")
-    ResponseEntity<ObjectNode> replaceGrant(@PathVariable String grantRef, @RequestBody JsonNode body) {
-        return respond(() -> grantReply(runtime.l2().grantManagement().replaceGrant(grantContext(),
-            new com.netlivecowork.channel.contract.grant.GrantManagement.ReplaceGrantRequest(
-                Json.text(body, "requestId"), grantRef, body.path("expectedRevision").asLong(),
-                grantTerms(body.path("replacement")), Json.text(body, "reason")))
-            .toCompletableFuture().join()));
-    }
-
-    @PostMapping("/grants/{grantRef}/revoke")
-    ResponseEntity<ObjectNode> revokeGrant(@PathVariable String grantRef, @RequestBody JsonNode body) {
-        return respond(() -> grantReply(runtime.l2().grantManagement().revokeGrant(grantContext(),
-            new com.netlivecowork.channel.contract.grant.GrantManagement.RevokeGrantRequest(
-                Json.text(body, "requestId"), grantRef, body.path("expectedRevision").asLong(),
-                Json.text(body, "reason")))
-            .toCompletableFuture().join()));
-    }
-
-    @GetMapping("/grants/{grantRef}")
-    ResponseEntity<ObjectNode> grant(@PathVariable String grantRef) {
-        return respond(() -> grantJson(runtime.l2().grantManagement().getGrant(grantContext(), grantRef)
-            .toCompletableFuture().join()));
-    }
-
-    private com.netlivecowork.channel.contract.grant.GrantManagement.GrantTerms grantTerms(JsonNode node) {
-        java.util.List<com.netlivecowork.channel.contract.grant.GrantManagement.GrantPermission> permissions =
-            new java.util.ArrayList<>();
-        for (JsonNode item : node.path("permissions")) {
-            String action = item.path("action").asText();
-            permissions.add(switch (action) {
-                case "target.read" -> new com.netlivecowork.channel.contract.grant.GrantManagement.TargetRead();
-                case "session.select" -> new com.netlivecowork.channel.contract.grant.GrantManagement.SessionSelect();
-                case "input.submit" -> new com.netlivecowork.channel.contract.grant.GrantManagement.InputSubmit();
-                case "task.read" -> new com.netlivecowork.channel.contract.grant.GrantManagement.TaskRead();
-                case "task.cancel" -> new com.netlivecowork.channel.contract.grant.GrantManagement.TaskCancel();
-                case "interaction.respond" ->
-                    new com.netlivecowork.channel.contract.grant.GrantManagement.InteractionRespond(
-                        java.util.stream.StreamSupport.stream(item.path("responses").spliterator(), false)
-                            .map(JsonNode::asText).toList(),
-                        item.path("allowArgumentEdit").asBoolean(false));
-                case "events.observe" ->
-                    new com.netlivecowork.channel.contract.grant.GrantManagement.EventsObserve(
-                        java.util.stream.StreamSupport.stream(item.path("eventTypes").spliterator(), false)
-                            .map(entry -> com.netlivecowork.channel.contract.EventType.parse(entry.asText()))
-                            .toList());
-                default -> throw new IllegalArgumentException("unknown grant action: " + action);
-            });
-        }
-        return new com.netlivecowork.channel.contract.grant.GrantManagement.GrantTerms(permissions,
-            java.time.Instant.parse(node.path("validFrom").asText()),
-            java.time.Instant.parse(node.path("validUntil").asText()));
-    }
-
-    private com.netlivecowork.channel.contract.grant.GrantManagement.GrantSpec grantSpec(JsonNode node) {
-        return new com.netlivecowork.channel.contract.grant.GrantManagement.GrantSpec(
-            grantTerms(node.path("terms")), Json.text(node, "granteePrincipalRef"),
-            new com.netlivecowork.channel.contract.grant.GrantManagement.GrantResource(
-                Json.text(node.path("resource"), "targetRef"),
-                node.path("resource").path("resourceEpoch").asLong(),
-                node.path("resource").path("taskRef").isMissingNode() ? null
-                    : node.path("resource").path("taskRef").asText()));
-    }
-
-    private ObjectNode grantReply(
-        com.netlivecowork.channel.contract.grant.GrantManagement.GrantMutationReply reply) {
-        ObjectNode node = Json.obj();
-        if (reply instanceof com.netlivecowork.channel.contract.grant.GrantManagement.GrantMutationReply.Committed committed) {
-            node.put("kind", "committed");
-            ObjectNode result = node.putObject("result");
-            result.put("changeRef", committed.result().changeRef());
-            result.put("outcome", committed.result().outcome());
-            result.put("committedAt", committed.result().committedAt().toString());
-            result.put("followUpRequired", committed.result().followUpRequired());
-            result.set("grant", grantJson(committed.result().grant()));
-        } else if (reply instanceof com.netlivecowork.channel.contract.grant.GrantManagement.GrantMutationReply.Rejected rejected) {
-            node.put("kind", "rejected");
-            node.set("error", Json.mapper().valueToTree(rejected.error()));
-            if (rejected.currentRevision() != null) {
-                node.put("currentRevision", rejected.currentRevision());
-            }
-        } else if (reply instanceof com.netlivecowork.channel.contract.grant.GrantManagement.GrantMutationReply.Unknown unknown) {
-            node.put("kind", "unknown");
-            node.put("requestId", unknown.requestId());
-            node.set("error", Json.mapper().valueToTree(unknown.error()));
-        }
-        return node;
-    }
-    private ObjectNode grantJson(com.netlivecowork.channel.contract.grant.GrantManagement.GrantView view) {
-        ObjectNode node = Json.obj();
-        node.put("grantRef", view.grantRef());
-        node.put("revision", view.revision());
-        node.put("recordState", view.recordState());
-        node.put("granteePrincipalRef", view.spec().granteePrincipalRef());
-        node.put("targetRef", view.spec().resource().targetRef());
-        node.put("resourceEpoch", view.spec().resource().resourceEpoch());
-        node.put("createdBy", view.createdBy());
-        node.put("updatedBy", view.updatedBy());
-        node.put("createdAt", view.createdAt().toString());
-        node.put("updatedAt", view.updatedAt().toString());
-        node.put("validFrom", view.spec().terms().validFrom().toString());
-        node.put("validUntil", view.spec().terms().validUntil().toString());
-        if (view.revokedAt() != null) {
-            node.put("revokedAt", view.revokedAt().toString());
-        }
-        return node;
-    }
-
     @PostMapping("/entries/{entryRef}/test/inbound")
     ResponseEntity<ObjectNode> testInbound(@PathVariable String entryRef, @RequestBody JsonNode body) {
         return respond(() -> {
@@ -405,11 +282,36 @@ final class ManagementController {
         node.put("accountBindingEpoch", config.accountBindingEpoch());
         node.put("enabled", config.enabled());
         node.put("channelPolicyRef", config.channelPolicyRef());
-        node.set("settings", config.settings());
+        node.set("settings", redactSettings(config.settings()));
         node.set("connectionPolicy", Json.mapper().valueToTree(config.connectionPolicy()));
         ArrayNode credentialNames = node.putArray("credentialNames");
         config.credentials().keySet().forEach(credentialNames::add);
         return node;
+    }
+
+    private static JsonNode redactSettings(JsonNode settings) {
+        if (settings == null || !settings.isObject()) {
+            return settings;
+        }
+        ObjectNode copy = Json.obj();
+        settings.fields().forEachRemaining(entry -> {
+            String key = entry.getKey();
+            String lower = key.toLowerCase(java.util.Locale.ROOT);
+            JsonNode value = entry.getValue();
+            if ("users".equals(key) && value.isObject()) {
+                ObjectNode users = Json.obj();
+                value.fieldNames().forEachRemaining(user -> users.put(user, "[REDACTED]"));
+                copy.set(key, users);
+            } else if (lower.contains("token") || lower.contains("secret")
+                || lower.contains("password") || lower.contains("digest")) {
+                copy.put(key, "[REDACTED]");
+            } else if (value.isObject()) {
+                copy.set(key, redactSettings(value));
+            } else {
+                copy.set(key, value);
+            }
+        });
+        return copy;
     }
 
     private ObjectNode deliveryJson(DeliveryRepository.DeliveryRow row) {
@@ -481,14 +383,7 @@ final class ManagementController {
         try {
             return ResponseEntity.ok(work.get());
         } catch (ChannelContractException e) {
-            HttpStatus status = switch (e.code()) {
-                case REQUEST_NOT_FOUND -> HttpStatus.NOT_FOUND;
-                case PERMISSION_DENIED, ACCOUNT_MISMATCH, AUTH_REQUIRED -> HttpStatus.FORBIDDEN;
-                case REQUEST_CONFLICT, BINDING_CONFLICT, INTERACTION_STALE -> HttpStatus.CONFLICT;
-                case UNSUPPORTED_CAPABILITY, UNSUPPORTED_VERSION -> HttpStatus.NOT_IMPLEMENTED;
-                default -> HttpStatus.BAD_REQUEST;
-            };
-            return ResponseEntity.status(status).body(errorJson(e.toError()));
+            return ResponseEntity.status(ChannelExceptionHandler.statusFor(e.code())).body(errorJson(e.toError()));
         } catch (RuntimeException e) {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .body(errorJson(ChannelError.of(

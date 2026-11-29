@@ -19,12 +19,6 @@ final class SessionHistoryService {
     SessionHistoryService(Db db, Clock clock, AdapterCatalog catalog, BackendAccessPort backend,
                           GrantService grants, RequestRepository messages) {
         this.db=db;this.clock=clock;this.catalog=catalog;this.backend=backend;this.grants=grants;this.messages=messages;
-        db.ddl("""
-            CREATE TABLE IF NOT EXISTS l2_history_cursors(
-              token TEXT PRIMARY KEY,entry_ref TEXT NOT NULL,entry_epoch INTEGER NOT NULL,
-              principal TEXT NOT NULL,target TEXT NOT NULL,basis_ref TEXT NOT NULL,
-              backend_cursor TEXT NOT NULL,expires_at TEXT NOT NULL)
-            """);
     }
     record Cursor(String entry, long epoch, String principal, String target, String basis,
                   String backendCursor, Instant expiry) {}
@@ -44,9 +38,12 @@ final class SessionHistoryService {
             basis=Ids.next("hread");expiry=clock.instant().plusSeconds(1800);
             db.tx(c->{grants.captureHistory(basis,call,request.targetRef());return null;});
         } else {
-            Cursor c=db.queryOne("SELECT * FROM l2_history_cursors WHERE token=?",r->new Cursor(
-                r.getString("entry_ref"),r.getLong("entry_epoch"),r.getString("principal"),r.getString("target"),
-                r.getString("basis_ref"),r.getString("backend_cursor"),Instant.parse(r.getString("expires_at"))),request.page().cursor());
+            Cursor c=db.queryOne("SELECT payload, expires_at FROM l2_kv_store WHERE kind='HIST_CUR' AND k1=? AND k2='' AND k3=''", r->{
+                var n = Json.read(r.getString("payload"));
+                return new Cursor(n.path("entry").asText(), n.path("epoch").asLong(), n.path("principal").asText(),
+                    n.path("target").asText(), n.path("basis").asText(), n.path("cursor").asText(),
+                    Instant.parse(r.getString("expires_at")));
+            }, request.page().cursor());
             if(c==null || !c.entry().equals(entry.entryRef()) || c.epoch()!=entry.accountBindingEpoch()
                 || !c.principal().equals(call.principalRef()) || !c.target().equals(request.targetRef())
                 || !c.expiry().isAfter(clock.instant()))
@@ -81,8 +78,11 @@ final class SessionHistoryService {
             String next=null;
             if(page.nextCursor()!=null) {
                 next=Ids.next("hcursor");
-                db.update("INSERT INTO l2_history_cursors VALUES(?,?,?,?,?,?,?,?)",next,entry.entryRef(),entry.accountBindingEpoch(),
-                    call.principalRef(),request.targetRef(),originalBasis,page.nextCursor(),originalExpiry.toString());
+                String payload = Json.write(Json.obj().put("entry", entry.entryRef()).put("epoch", entry.accountBindingEpoch())
+                    .put("principal", call.principalRef()).put("target", request.targetRef())
+                    .put("basis", originalBasis).put("cursor", page.nextCursor()));
+                db.update("INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('HIST_CUR',?,'','',0,NULL,?,?)",
+                    next, payload, originalExpiry.toString());
             }
             return new SessionHistory.Page(request.targetRef(),items,next);
         }));

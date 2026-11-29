@@ -4,11 +4,15 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.netlivecowork.channel.contract.ChannelErrorCode;
 import com.netlivecowork.channel.contract.json.Json;
 import com.netlivecowork.channel.l3.IngestResult;
+import jakarta.servlet.http.HttpServletRequest;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -18,6 +22,8 @@ import org.springframework.web.bind.annotation.RestController;
  */
 @RestController
 final class L3EventController {
+
+    static final int MAX_BODY_BYTES = 1_048_576;
 
     private final ChannelRuntime runtime;
 
@@ -33,7 +39,7 @@ final class L3EventController {
                                        String revision,
                                        @RequestHeader(name = "Authorization", required = false)
                                        String authorization,
-                                       @RequestBody String body) {
+                                       HttpServletRequest request) throws IOException {
         String token = authorization != null && authorization.startsWith("Bearer ")
                 ? authorization.substring(7) : null;
         if (sinkRef == null || !sinkRef.matches("[A-Za-z0-9._~-]{1,128}")
@@ -42,10 +48,16 @@ final class L3EventController {
                 .put("code", "INVALID_REQUEST").put("message", "Callback source headers are required")
                 .put("retryable", false)));
         }
-        if (body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 1_048_576) {
-            return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(Json.obj().set("error", Json.obj()
-                .put("code", "CONTENT_TOO_LARGE").put("message", "Event exceeds configured limit")
-                .put("retryable", false)));
+        IngestResult authFailure = runtime.l3().events().authenticateSink(sinkRef, token);
+        if (authFailure != null) {
+            return errorResponse(authFailure);
+        }
+        if (request.getContentLengthLong() > MAX_BODY_BYTES) {
+            return tooLarge();
+        }
+        String body = readBounded(request.getInputStream(), MAX_BODY_BYTES);
+        if (body == null) {
+            return tooLarge();
         }
         IngestResult result = runtime.l3().events().ingest(sinkRef, token,
             Long.parseLong(epoch), Long.parseLong(revision), body);
@@ -54,6 +66,31 @@ final class L3EventController {
                 .put("event_id", result.eventId() == null ? "" : result.eventId())
                 .put("status", "accepted"));
         }
+        return errorResponse(result);
+    }
+
+    private static ResponseEntity<ObjectNode> tooLarge() {
+        return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(Json.obj().set("error", Json.obj()
+            .put("code", "CONTENT_TOO_LARGE").put("message", "Event exceeds configured limit")
+            .put("retryable", false)));
+    }
+
+    private static String readBounded(InputStream input, int maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int total = 0;
+        int read;
+        while ((read = input.read(buffer)) != -1) {
+            total += read;
+            if (total > maxBytes) {
+                return null;
+            }
+            out.write(buffer, 0, read);
+        }
+        return out.toString(StandardCharsets.UTF_8);
+    }
+
+    private static ResponseEntity<ObjectNode> errorResponse(IngestResult result) {
         ChannelErrorCode code = result.error().errorCode();
         HttpStatus status = switch (code) {
             case AUTH_REQUIRED, ACCOUNT_MISMATCH -> HttpStatus.UNAUTHORIZED;

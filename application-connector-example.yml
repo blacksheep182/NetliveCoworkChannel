@@ -86,16 +86,6 @@ channel:
 
   # 平台接入。settings 由 Adapter 自己解释；credentials 只放 secretRef，不放明文。
   entries:
-    - entry-ref: weixin-main
-      name: 微信主账号
-      adapter-type: weixin
-      config-version: 1
-      account-binding-epoch: 1
-      enabled: false
-      expected-external-account-key: null
-      settings:
-        secretFile: ./data/weixin-main.json
-      credentials: {}
     - entry-ref: web-local
       name: 手机网页入口
       adapter-type: web

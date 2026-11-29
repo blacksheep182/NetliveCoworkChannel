@@ -17,13 +17,12 @@ public final class DeliveryRepository {
     public DeliveryRepository(Db db, Clock clock) {
         this.db = db;
         this.clock = clock;
-        db.ddl("CREATE TABLE IF NOT EXISTS l2_delivery_modes(delivery_id TEXT PRIMARY KEY,handover TEXT NOT NULL)");
     }
 
-    public boolean freezeHandover(String delivery,String mode) {
-        return db.tx(c->{
-            db.update("INSERT OR IGNORE INTO l2_delivery_modes VALUES(?,?)",delivery,mode);
-            return mode.equals(db.queryOne("SELECT handover FROM l2_delivery_modes WHERE delivery_id=?",r->r.getString(1),delivery));
+    public boolean freezeHandover(String delivery, String mode) {
+        return db.tx(c -> {
+            db.update("UPDATE l2_outbox SET handover=COALESCE(handover,?) WHERE delivery_id=?", mode, delivery);
+            return mode.equals(db.queryOne("SELECT handover FROM l2_outbox WHERE delivery_id=?", r -> r.getString(1), delivery));
         });
     }
 
@@ -31,76 +30,8 @@ public final class DeliveryRepository {
     public boolean retryInboxUnknown(String id) {
         return db.update("""
             UPDATE l2_outbox SET status='RETRY',next_attempt_at=?,owner=NULL,lease_until=NULL
-            WHERE delivery_id=? AND status='UNKNOWN'
-              AND EXISTS(SELECT 1 FROM l2_delivery_modes WHERE delivery_id=? AND handover='DURABLE_INBOX')
-            """,clock.instant().toString(),id,id)==1;
-    }
-
-    // ---- subscriptions ---------------------------------------------------------------
-
-    public record SubscriptionRow(String subscriptionRef, String tenantRef, String workspaceRef,
-                                  String subscriberRef, String resourceType, String resourceRef,
-                                  List<String> eventTypes, String entryRef, String destinationRef,
-                                  long destinationRevision, String status, long generation, long revision,
-                                  String cursor, String startBoundary, String watchRef) {
-    }
-
-    public void saveSubscription(SubscriptionRow row) {
-        String now = clock.instant().toString();
-        db.update("""
-            INSERT INTO l2_subscriptions(subscription_ref, tenant_ref, workspace_ref, subscriber_ref,
-              resource_type, resource_ref, event_types, entry_ref, destination_ref, destination_revision,
-              status, generation, revision, cursor, start_boundary, watch_ref, created_at, updated_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """,
-            row.subscriptionRef(), row.tenantRef(), row.workspaceRef(), row.subscriberRef(),
-            row.resourceType(), row.resourceRef(), Json.write(Json.mapper().valueToTree(row.eventTypes())),
-            row.entryRef(), row.destinationRef(), row.destinationRevision(), row.status(), row.generation(),
-            row.revision(), row.cursor(), row.startBoundary(), row.watchRef(), now, now);
-    }
-
-    public SubscriptionRow subscription(String subscriptionRef) {
-        return db.queryOne("SELECT * FROM l2_subscriptions WHERE subscription_ref=?", this::mapSubscription,
-            subscriptionRef);
-    }
-
-    public List<SubscriptionRow> activeSubscriptions(String tenantRef, String workspaceRef) {
-        return db.query("""
-            SELECT * FROM l2_subscriptions WHERE tenant_ref=? AND workspace_ref=? AND status='ACTIVE'
-            """, this::mapSubscription, tenantRef, workspaceRef);
-    }
-
-    public List<SubscriptionRow> subscriptionsForResource(String resourceType, String resourceRef) {
-        return db.query("""
-            SELECT * FROM l2_subscriptions WHERE resource_type=? AND resource_ref=? AND status='ACTIVE'
-            """, this::mapSubscription, resourceType, resourceRef);
-    }
-
-    public void updateSubscriptionStatus(String subscriptionRef, String status, long revision, String watchRef,
-                                         String startBoundary) {
-        db.update("""
-            UPDATE l2_subscriptions SET status=?, revision=?, watch_ref=COALESCE(?, watch_ref),
-              start_boundary=COALESCE(?, start_boundary), updated_at=?
-            WHERE subscription_ref=?
-            """, status, revision, watchRef, startBoundary, clock.instant().toString(), subscriptionRef);
-    }
-
-    public void advanceSubscriptionCursor(String subscriptionRef, String cursor) {
-        db.update("UPDATE l2_subscriptions SET cursor=?, updated_at=? WHERE subscription_ref=?",
-            cursor, clock.instant().toString(), subscriptionRef);
-    }
-
-    private SubscriptionRow mapSubscription(java.sql.ResultSet rs) throws java.sql.SQLException {
-        List<String> eventTypes = new ArrayList<>();
-        for (JsonNode item : Json.read(Db.str(rs, "event_types"))) {
-            eventTypes.add(item.asText());
-        }
-        return new SubscriptionRow(Db.str(rs, "subscription_ref"), Db.str(rs, "tenant_ref"),
-            Db.str(rs, "workspace_ref"), Db.str(rs, "subscriber_ref"), Db.str(rs, "resource_type"),
-            Db.str(rs, "resource_ref"), eventTypes, Db.str(rs, "entry_ref"), Db.str(rs, "destination_ref"),
-            rs.getLong("destination_revision"), Db.str(rs, "status"), rs.getLong("generation"),
-            rs.getLong("revision"), Db.str(rs, "cursor"), Db.str(rs, "start_boundary"),
-            Db.str(rs, "watch_ref"));
+            WHERE delivery_id=? AND status='UNKNOWN' AND handover='DURABLE_INBOX'
+            """, clock.instant().toString(), id) == 1;
     }
 
     // ---- outbox ----------------------------------------------------------------------

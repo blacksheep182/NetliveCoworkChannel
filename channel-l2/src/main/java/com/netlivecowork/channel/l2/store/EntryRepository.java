@@ -216,16 +216,17 @@ public final class EntryRepository {
 
     public ProtocolStateEntry state(String entryRef, long generation, String adapterVersion, String key) {
         return db.queryOne("""
-            SELECT revision, value FROM l2_adapter_state
-            WHERE entry_ref=? AND generation=? AND adapter_version=? AND key=?
+            SELECT num_val, payload FROM l2_kv_store
+            WHERE kind='ADAPTER_ST' AND k1=? AND k2=? AND k3=?
             """,
-            rs -> new ProtocolStateEntry(rs.getLong("revision"), Json.read(Db.str(rs, "value"))),
-            entryRef, generation, adapterVersion, key);
+            rs -> new ProtocolStateEntry(rs.getLong("num_val"), Json.read(Db.str(rs, "payload"))),
+            entryRef, generation + "\u0000" + adapterVersion, key);
     }
 
     /** expectedRevision=null 表示仅允许首次写入；返回新版本。 */
     public long putState(String entryRef, long generation, String adapterVersion, String key,
                          Long expectedRevision, JsonNode value) {
+        String k2 = generation + "\u0000" + adapterVersion;
         return db.tx(connection -> {
             ProtocolStateEntry existing = state(entryRef, generation, adapterVersion, key);
             if (existing == null) {
@@ -234,11 +235,9 @@ public final class EntryRepository {
                         "protocol state does not exist: " + key);
                 }
                 db.update("""
-                    INSERT INTO l2_adapter_state(entry_ref, generation, adapter_version, key, value,
-                      revision, updated_at) VALUES(?,?,?,?,?,?,?)
-                    """,
-                    entryRef, generation, adapterVersion, key, Json.write(value), 1L,
-                    clock.instant().toString());
+                    INSERT INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
+                    VALUES('ADAPTER_ST', ?, ?, ?, 1, ?, ?, NULL)
+                    """, entryRef, k2, key, clock.instant().toString(), Json.write(value));
                 return 1L;
             }
             if (expectedRevision == null || expectedRevision != existing.revision()) {
@@ -246,11 +245,9 @@ public final class EntryRepository {
                     "protocol state revision conflict: " + key);
             }
             db.update("""
-                UPDATE l2_adapter_state SET value=?, revision=revision+1, updated_at=?
-                WHERE entry_ref=? AND generation=? AND adapter_version=? AND key=? AND revision=?
-                """,
-                Json.write(value), clock.instant().toString(), entryRef, generation, adapterVersion, key,
-                existing.revision());
+                UPDATE l2_kv_store SET payload=?, num_val=num_val+1, meta=?
+                WHERE kind='ADAPTER_ST' AND k1=? AND k2=? AND k3=? AND num_val=?
+                """, Json.write(value), clock.instant().toString(), entryRef, k2, key, existing.revision());
             return existing.revision() + 1;
         });
     }
@@ -258,10 +255,9 @@ public final class EntryRepository {
     public void removeState(String entryRef, long generation, String adapterVersion, String key,
                             long expectedRevision) {
         int rows = db.update("""
-            DELETE FROM l2_adapter_state
-            WHERE entry_ref=? AND generation=? AND adapter_version=? AND key=? AND revision=?
-            """,
-            entryRef, generation, adapterVersion, key, expectedRevision);
+            DELETE FROM l2_kv_store
+            WHERE kind='ADAPTER_ST' AND k1=? AND k2=? AND k3=? AND num_val=?
+            """, entryRef, generation + "\u0000" + adapterVersion, key, expectedRevision);
         if (rows == 0) {
             throw new ChannelContractException(ChannelErrorCode.INTERNAL_ERROR,
                 "protocol state revision conflict on remove: " + key);
@@ -274,34 +270,27 @@ public final class EntryRepository {
     }
 
     public SecretRow secret(String secretRef) {
-        return db.queryOne("SELECT secret_ref, revision, cipher, key_id FROM l2_secrets WHERE secret_ref=?",
-            rs -> new SecretRow(Db.str(rs, "secret_ref"), rs.getLong("revision"), Db.str(rs, "cipher"),
-                Db.str(rs, "key_id")), secretRef);
+        return db.queryOne("SELECT k1, num_val, payload, meta FROM l2_kv_store WHERE kind='SECRET' AND k1=?",
+            rs -> new SecretRow(Db.str(rs, "k1"), rs.getLong("num_val"), Db.str(rs, "payload"),
+                Db.str(rs, "meta")), secretRef);
     }
 
     public SecretRow secretByPurpose(String entryRef, String purpose) {
         return db.queryOne("""
-            SELECT secret_ref, revision, cipher, key_id FROM l2_secrets
-            WHERE entry_ref=? AND purpose=? ORDER BY revision DESC LIMIT 1
+            SELECT k1, num_val, payload, meta FROM l2_kv_store
+            WHERE kind='SECRET' AND k2=? AND k3=? ORDER BY num_val DESC LIMIT 1
             """,
-            rs -> new SecretRow(Db.str(rs, "secret_ref"), rs.getLong("revision"), Db.str(rs, "cipher"),
-                Db.str(rs, "key_id")), entryRef, purpose);
+            rs -> new SecretRow(Db.str(rs, "k1"), rs.getLong("num_val"), Db.str(rs, "payload"),
+                Db.str(rs, "meta")), entryRef, purpose);
     }
 
     public void saveSecret(String secretRef, String entryRef, String purpose, String cipher, long revision,
                            String keyId) {
         db.update("""
-            INSERT INTO l2_secrets(secret_ref, entry_ref, purpose, cipher, revision, key_id, updated_at)
-            VALUES(?,?,?,?,?,?,?)
-            ON CONFLICT(secret_ref) DO UPDATE SET cipher=excluded.cipher, revision=excluded.revision,
-              key_id=excluded.key_id, updated_at=excluded.updated_at
-            """,
-            secretRef, entryRef, purpose, cipher, revision, keyId, clock.instant().toString());
-    }
-
-    /** 清理旧代次的协议状态与身份映射，避免旧绑定被新账号沿用（INV-12）。 */
-    public void purgeOtherGenerations(String entryRef, long generation) {
-        db.update("DELETE FROM l2_adapter_state WHERE entry_ref=? AND generation<>?", entryRef, generation);
+            INSERT INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
+            VALUES('SECRET', ?, ?, ?, ?, ?, ?, NULL)
+            ON CONFLICT(kind, k1, k2, k3) DO UPDATE SET payload=excluded.payload, num_val=excluded.num_val, meta=excluded.meta
+            """, secretRef, entryRef, purpose, revision, keyId, cipher);
     }
 
     public List<EntryConfig> enabledEntries() {

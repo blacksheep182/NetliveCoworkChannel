@@ -21,6 +21,7 @@ public final class Db implements AutoCloseable {
     private final ReentrantLock writeLock = new ReentrantLock();
     private final ThreadLocal<Connection> current = new ThreadLocal<>();
     private final ThreadLocal<Integer> depth = ThreadLocal.withInitial(() -> 0);
+    private final ThreadLocal<Boolean> rollbackOnly = ThreadLocal.withInitial(() -> false);
     /** 内存数据库需要一个常驻连接，否则最后一个连接关闭时库会被销毁。 */
     private Connection anchor;
 
@@ -28,20 +29,42 @@ public final class Db implements AutoCloseable {
         this.url = url;
     }
 
-    /** 连接参数：WAL 允许读并发，busy_timeout 缓解短暂写锁竞争。 */
-    private static final String PRAGMAS = "busy_timeout=10000&journal_mode=WAL&foreign_keys=on&synchronous=FULL";
+    /** 连接参数：busy_timeout 缓解短暂写锁竞争，写事务默认采用 IMMEDIATE 避免读升级死锁。 */
+    private static final String PRAGMAS = "busy_timeout=10000&foreign_keys=on&synchronous=FULL&transaction_mode=IMMEDIATE";
 
-    /** 文件数据库；父目录会被创建。 */
+    /** 文件数据库；父目录会被创建，WAL 模式仅在打开时设置一次。 */
     public static Db file(java.nio.file.Path path) {
         try {
             java.nio.file.Path absolute = path.toAbsolutePath();
             if (absolute.getParent() != null) {
                 java.nio.file.Files.createDirectories(absolute.getParent());
             }
-            return new Db("jdbc:sqlite:" + absolute + "?" + PRAGMAS);
+            Db db = new Db("jdbc:sqlite:" + absolute + "?" + PRAGMAS);
+            db.enableWalOnce();
+            return db;
         } catch (java.io.IOException e) {
             throw new DbException("cannot create database directory", e);
         }
+    }
+
+    private void enableWalOnce() {
+        try (Connection connection = open(); Statement statement = connection.createStatement()) {
+            statement.execute("PRAGMA journal_mode=WAL");
+        } catch (SQLException e) {
+            throw new DbException("cannot enable WAL mode", e);
+        }
+    }
+
+    public int userVersion() {
+        Integer version = queryOne("PRAGMA user_version", rs -> rs.getInt(1));
+        return version == null ? 0 : version;
+    }
+
+    public void setUserVersion(int version) {
+        if (version < 0) {
+            throw new IllegalArgumentException("user_version must be >= 0");
+        }
+        ddl("PRAGMA user_version = " + version);
     }
 
     /** 内存数据库，仅用于测试或演示。 */
@@ -143,7 +166,11 @@ public final class Db implements AutoCloseable {
             try {
                 return work.apply(current.get());
             } catch (SQLException e) {
+                rollbackOnly.set(true);
                 throw new DbException("nested write failed", e);
+            } catch (RuntimeException | Error e) {
+                rollbackOnly.set(true);
+                throw e;
             } finally {
                 depth.set(depth.get() - 1);
             }
@@ -159,18 +186,24 @@ public final class Db implements AutoCloseable {
             }
             current.set(connection);
             depth.set(1);
+            rollbackOnly.set(false);
             try {
                 T result = work.apply(connection);
+                if (rollbackOnly.get()) {
+                    rollback(connection);
+                    throw new DbException("transaction marked rollback-only by nested failure", null);
+                }
                 connection.commit();
                 return result;
             } catch (SQLException e) {
                 rollback(connection);
                 throw new DbException("write failed", e);
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | Error e) {
                 rollback(connection);
                 throw e;
             } finally {
-                depth.set(0);
+                depth.remove();
+                rollbackOnly.remove();
                 current.remove();
             }
         } finally {

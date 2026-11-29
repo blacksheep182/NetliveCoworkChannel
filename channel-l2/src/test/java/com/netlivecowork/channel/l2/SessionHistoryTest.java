@@ -11,24 +11,11 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class SessionHistoryTest {
-    @Test void explicitHistoryGrantCanBeSerializedAndUsedWithoutExpandingOlderGrants() {
-        var t=new TestModule();var e=t.createEntry();
-        var delegated=Json.read(t.db.queryOne("SELECT delegable_terms FROM l2_targets WHERE target_ref='target-1'",r->r.getString(1)));
-        ((com.fasterxml.jackson.databind.node.ArrayNode)delegated.path("permissions")).add(Json.obj().put("action","history.read"));
-        t.db.update("UPDATE l2_targets SET delegable_terms=? WHERE target_ref='target-1'",Json.write(delegated));
-        var context=new com.netlivecowork.channel.contract.grant.GrantManagement.TrustedManagementContext(
-            TestModule.TENANT,TestModule.WORKSPACE,"fixture-owner","auth");
-        var terms=new com.netlivecowork.channel.contract.grant.GrantManagement.GrantTerms(List.of(
-            new com.netlivecowork.channel.contract.grant.GrantManagement.TargetRead(),
-            new com.netlivecowork.channel.contract.grant.GrantManagement.HistoryRead()),t.clock.instant(),t.clock.instant().plusSeconds(600));
-        var request=new com.netlivecowork.channel.contract.grant.GrantManagement.CreateGrantRequest("history-grant",
-            new com.netlivecowork.channel.contract.grant.GrantManagement.GrantSpec(terms,"history-reader",
-                new com.netlivecowork.channel.contract.grant.GrantManagement.GrantResource("target-1",1,null)),"explicit history permission");
-        assertInstanceOf(com.netlivecowork.channel.contract.grant.GrantManagement.GrantMutationReply.Committed.class,
-            t.module.grants().createGrant(context,request).toCompletableFuture().join());
-        var s=service(t,AdapterCapabilities.HistoryAccess.FULL,p->page(t,null));
-        assertEquals(1,s.query(e,call(t,"history-reader"),first(),()->{}).items().size());
-        assertThrows(ChannelContractException.class,()->s.query(e,call(t,"caller-a"),first(),()->{}));
+    @Test void verifiedOwnerCanReadHistoryWhileUnrelatedCallerIsDenied() {
+        var t = new TestModule(); var e = t.createEntry(); t.verifiedOwner("history-owner");
+        var s = service(t, AdapterCapabilities.HistoryAccess.FULL, p -> page(t, null));
+        assertEquals(1, s.query(e, call(t, "history-owner"), first(), () -> {}).items().size());
+        assertThrows(ChannelContractException.class, () -> s.query(e, call(t, "stranger"), first(), () -> {}));
     }
     private AdapterCatalog catalog(TestModule t, AdapterCapabilities.HistoryAccess access) {
         return new AdapterCatalog() {

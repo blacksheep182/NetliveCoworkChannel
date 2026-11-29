@@ -38,8 +38,6 @@ public final class BackendDispatcher {
     private final RequestRepository requests;
     private final BackendAccessPort backend;
     private final GrantService grants;
-    private GroupWorkspaceGrantService groupGrants;
-    void bindGroupGrants(GroupWorkspaceGrantService groupGrants) { this.groupGrants=groupGrants; }
     private EventIntakeService interactionIntake;
     void bindInteractionIntake(EventIntakeService intake) { this.interactionIntake=intake; }
     private final ExecutorService async = Executors.newVirtualThreadPerTaskExecutor();
@@ -172,8 +170,7 @@ public final class BackendDispatcher {
                 row.operationRef());
             return;
         }
-        if ((groupGrants!=null && !groupGrants.currentOperation(row.operationRef()))
-            || !grants.begin(row.operationRef(), () -> true)) {
+        if (!grants.begin(row.operationRef(), () -> true)) {
             requests.updateInbox(RequestRepository.OperationStatus.REJECTED,
                 Json.write(PacketJson.enc(new ChannelResponse.Rejected(row.requestId(),
                     ChannelError.of(ChannelErrorCode.PERMISSION_DENIED, "original authorization is no longer valid")))), row.operationRef());
@@ -268,8 +265,7 @@ public final class BackendDispatcher {
     public ChannelResponse dispatchQuery(EntryConfig entry, String callerRef, CommandPacket packet,
                                          String requestId) {
         String operationRef = packet.context().operationRef();
-        if ((groupGrants!=null && !groupGrants.currentOperation(operationRef))
-            || !grants.begin(operationRef, () -> requests.claimDispatch(operationRef))) {
+        if (!grants.begin(operationRef, () -> requests.claimDispatch(operationRef))) {
             RequestRepository.InboxRow current = requests.inboxByOperation(operationRef);
             return current != null && current.responseJson() != null
                 ? PacketJson.decChannelResponse(current.responseJson())
@@ -283,7 +279,7 @@ public final class BackendDispatcher {
         } catch (Exception e) {
             receipt = unknownReceipt(packet);
         }
-        if (!grants.current(operationRef) || groupGrants!=null && !groupGrants.currentOperation(operationRef)) return new ChannelResponse.Rejected(requestId,
+        if (!grants.current(operationRef)) return new ChannelResponse.Rejected(requestId,
             ChannelError.of(ChannelErrorCode.PERMISSION_DENIED, "authorization changed during query"));
         if(interactionIntake!=null && receipt.payload() instanceof ReceiptPayload.Completed completed
             && completed.result() instanceof com.netlivecowork.channel.contract.OperationResult.SessionGet get) {
@@ -299,7 +295,7 @@ public final class BackendDispatcher {
                 // Failed/unsupported recovery is absent, never an authoritative empty pending list.
             }
         }
-        if (!grants.current(operationRef) || groupGrants!=null && !groupGrants.currentOperation(operationRef))return new ChannelResponse.Rejected(requestId,ChannelErrorCode.PERMISSION_DENIED.error("Authorization changed during interaction recovery"));
+        if (!grants.current(operationRef))return new ChannelResponse.Rejected(requestId,ChannelErrorCode.PERMISSION_DENIED.error("Authorization changed during interaction recovery"));
         ChannelResponse response = switch (receipt.payload()) {
             case ReceiptPayload.Completed completed ->
                 new ChannelResponse.Completed(requestId, completed.result());

@@ -24,8 +24,6 @@ public final class L2Module implements AutoCloseable {
 
     private final com.netlivecowork.channel.contract.port.BackendAccessPort backendAccess;
     private final UserSessionAccessService sessionAccess;
-    private final OwnerWeixinBindingService ownerWeixinBindings;
-    private final GroupWorkspaceGrantService groupWorkspaceGrants;
     private final Clock managementClock;
     private final L2Settings settings;
     private final Clock clock;
@@ -40,8 +38,6 @@ public final class L2Module implements AutoCloseable {
     private final BackendDispatcher dispatcher;
     private final OutboxService outbox;
     private final EventIntakeService intake;
-    private final com.netlivecowork.channel.l2.store.RegistrationRepository registrations;
-    private final BackendRegistrationPump registrationPump;
     private final OwnershipRefreshPump ownershipRefresh;
     private final ManagementService management;
     private final SubmitService submit;
@@ -58,8 +54,6 @@ public final class L2Module implements AutoCloseable {
         L2Schema.apply(db);
         this.entries = new EntryRepository(db, clock);
         this.directory = new DirectoryRepository(db, clock);
-        this.ownerWeixinBindings = new OwnerWeixinBindingService(db, clock, entries, directory);
-        this.registrations = new com.netlivecowork.channel.l2.store.RegistrationRepository(db, clock);
         this.requests = new RequestRepository(db, clock);
         this.deliveries = new DeliveryRepository(db, clock);
         this.events = new EventRepository(db, clock);
@@ -67,11 +61,9 @@ public final class L2Module implements AutoCloseable {
         var hostSubscriptions = new HostSubscriptionDeliveries(db, directory, backend, grants);
         this.grants.bindHostSubscriptions(hostSubscriptions);
         this.dispatcher = new BackendDispatcher(settings, clock, entries, directory, requests, backend, grants);
-        this.groupWorkspaceGrants = new GroupWorkspaceGrantService(db, clock, entries, directory, dispatcher,ownerWeixinBindings);
-        this.dispatcher.bindGroupGrants(groupWorkspaceGrants);
         CommandInterpreter interpreter = new CommandInterpreter(directory, requests, grants);
         this.submit = new SubmitService(db, clock, settings, directory, requests, deliveries, interpreter,
-            dispatcher, grants, catalog, groupWorkspaceGrants, ownerWeixinBindings);
+            dispatcher, grants, catalog);
         this.admission = new AdmissionService(clock, settings, entries, directory, requests, submit);
 
         HostFacilities[] hostHolder = new HostFacilities[1];
@@ -89,17 +81,15 @@ public final class L2Module implements AutoCloseable {
             (entryRef, event) -> managerHolder[0].handleEvent(entryRef, event), entries, directory, deliveries,
             backend, secretBox, dispositionFactory, sessionAccess,
             new SessionHistoryService(db,clock,catalog,backend,grants,requests),
-            durableInbox, ownerWeixinBindings);
+            durableInbox);
         hostHolder[0] = hosts;
         this.outbox = new OutboxService(settings, clock, entries, directory, deliveries, connections, grants);
-        this.outbox.bindGroupGrants(groupWorkspaceGrants);
         this.outbox.bindInbox(durableInbox);
         this.intake = new EventIntakeService(db, clock, settings, directory, requests, events, deliveries,
-            backend, registrations);
+            backend);
         this.intake.bindCatalog(catalog);
         this.intake.bindHostSubscriptions(hostSubscriptions);
         this.dispatcher.bindInteractionIntake(this.intake);
-        this.registrationPump = new BackendRegistrationPump(registrations, backend, clock);
         this.management = new ManagementService(db, clock, settings, entries, directory, deliveries, catalog,
             connections, backend, hosts);
         this.ownershipRefresh = new OwnershipRefreshPump(directory, management, settings, clock);
@@ -114,12 +104,11 @@ public final class L2Module implements AutoCloseable {
     public com.netlivecowork.channel.contract.DeviceAccess.Ticket issueDeviceEnrollment(String requestId,String serviceRef,String deviceRef){
         if(requestId==null||!requestId.matches("[A-Za-z0-9._~-]{1,128}")||serviceRef==null||deviceRef==null)
             throw new com.netlivecowork.channel.contract.ChannelContractException(com.netlivecowork.channel.contract.ChannelErrorCode.INVALID_ARGUMENT,"A fixed enrollment request, service and device are required");
-        db.ddl("CREATE TABLE IF NOT EXISTS device_registration_authorizations(request_id TEXT PRIMARY KEY,service_ref TEXT NOT NULL,device_ref TEXT NOT NULL,created_at TEXT NOT NULL)");
         db.tx(c->{
-            var prior=db.queryOne("SELECT service_ref,device_ref FROM device_registration_authorizations WHERE request_id=?",rs->java.util.List.of(rs.getString(1),rs.getString(2)),requestId);
+            var prior=db.queryOne("SELECT meta,payload FROM l2_kv_store WHERE kind='DEV_AUTH' AND k1=? AND k2='' AND k3=''",rs->java.util.List.of(rs.getString(1),rs.getString(2)),requestId);
             if(prior!=null&&(!prior.get(0).equals(serviceRef)||!prior.get(1).equals(deviceRef)))
                 throw new com.netlivecowork.channel.contract.ChannelContractException(com.netlivecowork.channel.contract.ChannelErrorCode.REQUEST_CONFLICT,"Enrollment authorization already has different parameters");
-            db.update("INSERT OR IGNORE INTO device_registration_authorizations VALUES(?,?,?,?)",requestId,serviceRef,deviceRef,clock.instant());return null;
+            db.update("INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('DEV_AUTH',?,'','',0,?,?,NULL)",requestId,serviceRef,deviceRef);return null;
         });
         return backendAccess.issueDeviceEnrollment(new com.netlivecowork.channel.contract.DeviceAccess.Authorization(
             settings.tenantRef(),settings.workspaceRef(),requestId,serviceRef,deviceRef)).toCompletableFuture().join();
@@ -162,7 +151,7 @@ public final class L2Module implements AutoCloseable {
         return sessionAccess.accessGeneration(managerCall(m),ref,workspace);
     }
     public boolean groupSession(String target) {
-        return db.queryOne("SELECT target_ref FROM l2_group_session_origins WHERE target_ref=?",r->r.getString(1),target)!=null;
+        return false;
     }
     public com.netlivecowork.channel.contract.SessionAccess.Saved lookupSessionAccess(com.netlivecowork.channel.contract.SessionAccess.Manager m,String requestId) {return sessionAccess.lookup(managerCall(m),requestId,()->requireManager(m));}
 
@@ -234,86 +223,9 @@ public final class L2Module implements AutoCloseable {
         return sessionAccess.available(managerCall(manager), () -> requireManager(manager));
     }
 
-    public record WeixinChallenge(String token, java.time.Instant expiresAt) {}
-    public record WeixinBindingStatus(boolean bound, String weixinSubject) {}
-    public record WeixinBindingEntry(String entryRef, String name, boolean accountVerified, boolean bound) {}
-    public java.util.List<WeixinBindingEntry> ownerWeixinBindingEntries(com.netlivecowork.channel.contract.SessionAccess.Manager m) {
-        return ownerWeixinBindings.list(managerCall(m)).stream()
-            .map(item -> new WeixinBindingEntry(item.entryRef(), item.name(), item.accountVerified(), item.bound()))
-            .toList();
-    }
-    public WeixinChallenge beginOwnerWeixinBinding(com.netlivecowork.channel.contract.SessionAccess.Manager m, String entryRef) {
-        var result = ownerWeixinBindings.begin(managerCall(m), entryRef);
-        return new WeixinChallenge(result.token(), result.expiresAt());
-    }
-    public WeixinBindingStatus ownerWeixinBindingStatus(com.netlivecowork.channel.contract.SessionAccess.Manager m, String entryRef) {
-        var result = ownerWeixinBindings.status(managerCall(m), entryRef);
-        return new WeixinBindingStatus(result.bound(), result.weixinSubject());
-    }
-    public void revokeOwnerWeixinBinding(com.netlivecowork.channel.contract.SessionAccess.Manager m, String entryRef) {
-        ownerWeixinBindings.revoke(managerCall(m), entryRef);
-    }
-
-    public record QqBindingEntry(String entryRef,String name,String scopeRef,String groupId,
-                                 boolean accountVerified,boolean bound) {}
-    public java.util.List<QqBindingEntry> ownerQqBindingEntries(com.netlivecowork.channel.contract.SessionAccess.Manager m) {
-        return ownerWeixinBindings.qqEntries(managerCall(m)).stream()
-            .map(e->new QqBindingEntry(e.entryRef(),e.name(),e.scopeRef(),e.groupId(),e.accountVerified(),e.bound()))
-            .toList();
-    }
-    public WeixinChallenge beginOwnerQqBinding(com.netlivecowork.channel.contract.SessionAccess.Manager m,
-                                                String entryRef,String scopeRef) {
-        var challenge=ownerWeixinBindings.beginQq(managerCall(m),entryRef,scopeRef);
-        return new WeixinChallenge(challenge.token(),challenge.expiresAt());
-    }
-    public WeixinBindingStatus ownerQqBindingStatus(com.netlivecowork.channel.contract.SessionAccess.Manager m,
-                                                   String entryRef,String scopeRef) {
-        var status=ownerWeixinBindings.qqStatus(managerCall(m),entryRef,scopeRef);
-        return new WeixinBindingStatus(status.bound(),status.weixinSubject());
-    }
-    public void revokeOwnerQqBinding(com.netlivecowork.channel.contract.SessionAccess.Manager m,
-                                     String entryRef,String scopeRef) {
-        ownerWeixinBindings.revokeQq(managerCall(m),entryRef,scopeRef);
-    }
-
-    public record ObservedGroup(String scopeRef, String entryRef, String groupId) {}
-    public record GroupWorkspaceGrant(String grantRef, String scopeRef, String entryRef,
-                                      String sessionWorkspaceRef, String ownerRef, long revision, boolean active) {}
-    public java.util.List<ObservedGroup> observedGroups(com.netlivecowork.channel.contract.SessionAccess.Manager m) {
-        return groupWorkspaceGrants.observedGroups(managerCall(m)).stream()
-            .map(group -> new ObservedGroup(group.scopeRef(), group.entryRef(), group.groupId())).toList();
-    }
-    public java.util.List<ObservedGroup> observedWeixinGroups(com.netlivecowork.channel.contract.SessionAccess.Manager m) {
-        return observedGroups(m);
-    }
-    public java.util.List<GroupWorkspaceGrant> groupWorkspaceGrants(com.netlivecowork.channel.contract.SessionAccess.Manager m) {
-        return groupWorkspaceGrants.grants(managerCall(m)).stream().map(this::grantView).toList();
-    }
-    public java.util.List<com.netlivecowork.channel.contract.SessionWorkspace> groupCreationWorkspaces(
-        com.netlivecowork.channel.contract.SessionAccess.Manager m,String entryRef) {
-        return groupWorkspaceGrants.availableWorkspaces(managerCall(m),entryRef);
-    }
-    public GroupWorkspaceGrant openGroupWorkspace(com.netlivecowork.channel.contract.SessionAccess.Manager m,
-                                                   String entryRef, String scopeRef, String sessionWorkspaceRef) {
-        return grantView(groupWorkspaceGrants.open(managerCall(m),entryRef,scopeRef,sessionWorkspaceRef));
-    }
-    public GroupWorkspaceGrant revokeGroupWorkspace(com.netlivecowork.channel.contract.SessionAccess.Manager m,
-                                                     String grantRef, long expectedRevision) {
-        return grantView(groupWorkspaceGrants.revoke(managerCall(m),grantRef,expectedRevision));
-    }
-    private GroupWorkspaceGrant grantView(GroupWorkspaceGrantService.Grant grant) {
-        return new GroupWorkspaceGrant(grant.grantRef(),grant.scopeRef(),grant.entryRef(),
-            grant.workspaceRef(),grant.ownerRef(),grant.revision(),grant.active());
-    }
-
-    public com.netlivecowork.channel.contract.grant.GrantManagement.GrantManagementPort grantManagement() {
-        return grants;
-    }
-
     GrantService grants() {
         return grants;
     }
-    GroupWorkspaceGrantService groupGrants() { return groupWorkspaceGrants; }
 
     /** 管理展示投影：最近 N 条入站处置，不作为保留或去重依据（S70）。 */
     public java.util.List<com.netlivecowork.channel.contract.InboundDisposition> inboundDispositions(
@@ -378,11 +290,15 @@ public final class L2Module implements AutoCloseable {
         actions += dispatcher.reconcileUnknown(10);
         actions += outbox.deliverPending(settings.outboxBatch());
         actions += outbox.reconcileUnknown(10);
-        actions += registrationPump.pump(10);
         actions += ownershipRefresh.pump();
         actions += intake.reprocessPending(10);
         connections.tick();
+        String now = clock.instant().toString();
         directory.purgeExpiredAdmissions(clock.instant());
+        db.tx(c -> {
+            db.update("DELETE FROM l2_kv_store WHERE expires_at IS NOT NULL AND expires_at < ?", now);
+            return null;
+        });
         return actions;
     }
 

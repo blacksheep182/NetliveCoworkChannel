@@ -54,16 +54,10 @@ public record L3Settings(boolean filesSupported, boolean sessionWatchSupported, 
      * {@code {action}}、{@code {taskRef}}、{@code {fileId}}、{@code {watchRef}}。
      * 具体 URL 属后端协议事实，只在此集中维护（l3-backend.md §3.2、§4.6、§5.3）。
      */
-    public record Endpoints(String submit, String watch, String watchRemove, String interaction,
-                            String session, String taskCancel, String file) {
+    public record Endpoints(String submit, String file) {
 
         public Endpoints {
             submit = requireText(submit, "submit");
-            watch = requireText(watch, "watch");
-            watchRemove = requireText(watchRemove, "watchRemove");
-            interaction = requireText(interaction, "interaction");
-            session = requireText(session, "session");
-            taskCancel = requireText(taskCancel, "taskCancel");
             file = requireText(file, "file");
         }
 
@@ -77,11 +71,6 @@ public record L3Settings(boolean filesSupported, boolean sessionWatchSupported, 
         public static Endpoints defaults() {
             return new Endpoints(
                 "/api/v1/channel/v1/sessions/{sessionId}/messages",
-                "/api/v1/channel/v1/sessions/{sessionId}/watches",
-                "/api/v1/channel/v1/sessions/{sessionId}/watches/{watchRef}",
-                "/api/v1/hitl/{interactionId}/{action}",
-                "/api/v1/sessions/{sessionId}",
-                "/api/v1/channel/v1/sessions/{sessionId}/tasks/{taskRef}/cancel",
                 "/api/v1/workspace/files/{fileId}");
         }
     }

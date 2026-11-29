@@ -102,13 +102,6 @@ public final class TestHost {
 
     private final class RecordingIngress implements IngressPort {
         @Override
-        public CompletionStage<Boolean> completeOwnerWeixinBinding(VerifiedIngress input, String token) {
-            ownerBindings.add(input);
-            ownerBindingTokens.add(token);
-            return CompletableFuture.completedFuture(true);
-        }
-
-        @Override
         public CompletionStage<IngressResolution> resolve(VerifiedIngress input) {
             if (resolveFailure != null) {
                 return CompletableFuture.failedFuture(resolveFailure);

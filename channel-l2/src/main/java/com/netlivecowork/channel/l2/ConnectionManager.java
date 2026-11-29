@@ -109,7 +109,9 @@ public final class ConnectionManager implements OutboxService.AdapterDeliveryAcc
             return;
         }
         active.put(entryRef, new Active(entry, descriptor, instance, generation, attemptGeneration, 0, null));
-        verifyAccountBinding(entry, activation.externalAccountKey());
+        if (!verifyAccountBinding(entry, activation.externalAccountKey())) {
+            return;
+        }
         ConnectionPort port = instance.connection();
         if (port == null) {
             saveRuntime(entryRef, generation, EntryRepository.ConnectionState.READY, clock.instant(), 0, null);
@@ -129,7 +131,9 @@ public final class ConnectionManager implements OutboxService.AdapterDeliveryAcc
                 .get(entry.connectionPolicy().connectTimeoutMs(), TimeUnit.MILLISECONDS);
             switch (result) {
                 case ConnectResult.Connected connected -> {
-                    verifyAccountBinding(entry, connected.externalAccountKey());
+                    if (!verifyAccountBinding(entry, connected.externalAccountKey())) {
+                        return;
+                    }
                     saveRuntime(entry.entryRef(), hostGeneration, EntryRepository.ConnectionState.ONLINE,
                         clock.instant(), 0, null);
                 }
@@ -188,7 +192,7 @@ public final class ConnectionManager implements OutboxService.AdapterDeliveryAcc
 
     // ---- facts and supervision -------------------------------------------------------
 
-    public void handleEvent(String entryRef, ConnectionEvent event) {
+    public synchronized void handleEvent(String entryRef, ConnectionEvent event) {
         Active current = active.get(entryRef);
         if (current == null) {
             return;
@@ -206,14 +210,16 @@ public final class ConnectionManager implements OutboxService.AdapterDeliveryAcc
             current.generation(), current.attemptGeneration(), event.sequence(), current.lastProbe()));
         switch (event) {
             case ConnectionEvent.Connected connected -> {
-                verifyAccountBinding(current.entry(), connected.externalAccountKey());
+                if (!verifyAccountBinding(current.entry(), connected.externalAccountKey())) {
+                    return;
+                }
                 saveRuntime(entryRef, current.generation(), EntryRepository.ConnectionState.ONLINE,
                     clock.instant(), 0, null);
             }
             case ConnectionEvent.Heartbeat ignored -> saveRuntime(entryRef, current.generation(),
                 EntryRepository.ConnectionState.ONLINE, clock.instant(), 0, null);
-            case ConnectionEvent.Disconnected disconnected -> onDisconnected(current, disconnected.generation());
-            case ConnectionEvent.Error error -> onDisconnected(current, error.generation());
+            case ConnectionEvent.Disconnected disconnected -> onDisconnected(current, current.generation());
+            case ConnectionEvent.Error error -> onDisconnected(current, current.generation());
             case ConnectionEvent.AuthRequired authRequired -> saveRuntime(entryRef, current.generation(),
                 EntryRepository.ConnectionState.AUTH_REQUIRED, clock.instant(), 0, null);
         }
@@ -371,9 +377,9 @@ public final class ConnectionManager implements OutboxService.AdapterDeliveryAcc
         return new ArrayList<>(active.keySet());
     }
 
-    private void verifyAccountBinding(EntryConfig entry, String externalAccountKey) {
+    private boolean verifyAccountBinding(EntryConfig entry, String externalAccountKey) {
         if (externalAccountKey == null || externalAccountKey.isBlank()) {
-            return;
+            return true;
         }
         String expected = entries.expectedExternalAccountKey(entry.entryRef());
         if (expected != null && !expected.isBlank() && !expected.equals(externalAccountKey)) {
@@ -381,9 +387,10 @@ public final class ConnectionManager implements OutboxService.AdapterDeliveryAcc
             saveRuntime(entry.entryRef(), generation(entry.entryRef()),
                 EntryRepository.ConnectionState.BLOCKED, null, 0, null);
             log.warn("entry {} account mismatch; business is blocked", entry.entryRef());
-            return;
+            return false;
         }
         entries.recordObservedAccount(entry.entryRef(), externalAccountKey);
+        return true;
     }
 
     private void saveRuntime(String entryRef, long generation, EntryRepository.ConnectionState state,

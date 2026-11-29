@@ -72,11 +72,14 @@ public final class InboundDispositionStore implements InboundDispositionPort {
                 return DispositionResult.CONFLICT;
             }
             Instant now = clock.instant();
+            String payload = com.netlivecowork.channel.contract.json.Json.write(
+                com.netlivecowork.channel.contract.json.Json.obj()
+                    .put("code", code).put("state", "REJECTED").put("recordedAt", now.toString()));
             db.update("""
-                INSERT INTO l2_inbound_dispositions(entry_ref, account_binding_epoch, source_event_id,
-                  content_digest, code, state, recorded_at, retain_until) VALUES(?,?,?,?,?,?,?,?)
-                """, entryRef, accountBindingEpoch, sourceEventId, contentDigest, code, "REJECTED",
-                now.toString(), now.plus(RETENTION).toString());
+                INSERT INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
+                VALUES('DISPOSITION', ?, ?, ?, 0, ?, ?, ?)
+                """, entryRef, Long.toString(accountBindingEpoch), sourceEventId, contentDigest, payload,
+                now.plus(RETENTION).toString());
             return DispositionResult.RECORDED;
         });
     }
@@ -86,36 +89,41 @@ public final class InboundDispositionStore implements InboundDispositionPort {
         return CompletableFuture.runAsync(() -> {
             Instant now = clock.instant();
             String code = reason == null || reason.isBlank() ? "GAP" : "GAP:" + reason;
+            String payload = com.netlivecowork.channel.contract.json.Json.write(
+                com.netlivecowork.channel.contract.json.Json.obj()
+                    .put("code", code).put("state", "GAP").put("recordedAt", now.toString()));
             db.update("""
-                INSERT INTO l2_inbound_dispositions(entry_ref, account_binding_epoch, source_event_id,
-                  content_digest, code, state, recorded_at, retain_until) VALUES(?,?,?,?,?,'GAP',?,?)
-                ON CONFLICT(entry_ref, account_binding_epoch, source_event_id) DO UPDATE SET
-                  state='GAP', code=excluded.code, recorded_at=excluded.recorded_at,
-                  retain_until=excluded.retain_until
-                """, entryRef, accountBindingEpoch, sourceEventId, null, code, now.toString(),
+                INSERT INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
+                VALUES('DISPOSITION', ?, ?, ?, 0, NULL, ?, ?)
+                ON CONFLICT(kind, k1, k2, k3) DO UPDATE SET payload=excluded.payload, expires_at=excluded.expires_at
+                """, entryRef, Long.toString(accountBindingEpoch), sourceEventId, payload,
                 now.plus(RETENTION).toString());
         });
     }
 
     private Row row(String sourceEventId) {
         return db.queryOne("""
-            SELECT content_digest, code, recorded_at, retain_until, state
-            FROM l2_inbound_dispositions
-            WHERE entry_ref=? AND account_binding_epoch=? AND source_event_id=?
-            """, rs -> new Row(Db.str(rs, "content_digest"), Db.str(rs, "code"),
-            Instant.parse(Db.str(rs, "recorded_at")), Instant.parse(Db.str(rs, "retain_until")),
-            Db.str(rs, "state")), entryRef, accountBindingEpoch, sourceEventId);
+            SELECT meta, payload, expires_at FROM l2_kv_store
+            WHERE kind='DISPOSITION' AND k1=? AND k2=? AND k3=?
+            """, rs -> {
+            var n = com.netlivecowork.channel.contract.json.Json.read(Db.str(rs, "payload"));
+            return new Row(Db.str(rs, "meta"), n.path("code").asText(),
+                Instant.parse(n.path("recordedAt").asText()), Instant.parse(Db.str(rs, "expires_at")),
+                n.path("state").asText());
+        }, entryRef, Long.toString(accountBindingEpoch), sourceEventId);
     }
 
     /** 管理展示投影：最近 N 条，不作为保留或去重依据（S70）。 */
     public static List<InboundDisposition> recent(Db db, String entryRef, long epoch, int limit) {
         return db.query("""
-            SELECT * FROM l2_inbound_dispositions
-            WHERE entry_ref=? AND account_binding_epoch=?
-            ORDER BY recorded_at DESC LIMIT ?
-            """, rs -> new InboundDisposition(entryRef, epoch, Db.str(rs, "source_event_id"),
-            Db.str(rs, "content_digest"), Db.str(rs, "code"), Instant.parse(Db.str(rs, "recorded_at")),
-            Instant.parse(Db.str(rs, "retain_until")), false, "GAP".equals(Db.str(rs, "state"))),
-            entryRef, epoch, Math.clamp(limit, 1, 200));
+            SELECT k3, meta, payload, expires_at FROM l2_kv_store
+            WHERE kind='DISPOSITION' AND k1=? AND k2=?
+            ORDER BY expires_at DESC LIMIT ?
+            """, rs -> {
+            var n = com.netlivecowork.channel.contract.json.Json.read(Db.str(rs, "payload"));
+            return new InboundDisposition(entryRef, epoch, Db.str(rs, "k3"),
+                Db.str(rs, "meta"), n.path("code").asText(), Instant.parse(n.path("recordedAt").asText()),
+                Instant.parse(Db.str(rs, "expires_at")), false, "GAP".equals(n.path("state").asText()));
+        }, entryRef, Long.toString(epoch), Math.clamp(limit, 1, 200));
     }
 }

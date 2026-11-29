@@ -17,16 +17,6 @@ final class InteractionStore {
         this.db = db;
         this.clock = clock;
         this.registry = registry;
-        db.ddl("""
-            CREATE TABLE IF NOT EXISTS interactions(
-              interaction_ref TEXT PRIMARY KEY,
-              backend_interaction_id TEXT NOT NULL,
-              revision INTEGER NOT NULL,
-              target_ref TEXT NOT NULL,
-              service_ref TEXT NOT NULL,
-              session_id TEXT NOT NULL,
-              updated_at TEXT NOT NULL)
-            """);
     }
 
     record Mapping(String interactionRef, String backendInteractionId, long revision, String targetRef,

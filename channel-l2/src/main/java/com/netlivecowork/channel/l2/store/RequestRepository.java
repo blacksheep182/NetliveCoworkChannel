@@ -304,20 +304,22 @@ public final class RequestRepository {
 
     public ReceiptSave saveReceipt(String packetId, String operationRef, String commandPacketId,
                                    String payloadDigest, String payloadJson) {
-        StoredReceipt existing = receipt(packetId);
-        if (existing != null) {
-            boolean same = existing.operationRef().equals(operationRef)
-                && existing.commandPacketId().equals(commandPacketId)
-                && existing.payloadDigest().equals(payloadDigest);
-            // 同一 packetId 指向另一操作/另一命令/另一内容：冲突回执不得应用到当前操作。
-            return new ReceiptSave(false, existing.applied(), !same);
-        }
-        db.update("""
-            INSERT INTO l2_operation_receipts(packet_id, operation_ref, command_packet_id,
-              payload_digest, payload_json, applied, received_at) VALUES(?,?,?,?,?,0,?)
-            """, packetId, operationRef, commandPacketId, payloadDigest, payloadJson,
-            clock.instant().toString());
-        return new ReceiptSave(true, false, false);
+        return db.tx(connection -> {
+            StoredReceipt existing = receipt(packetId);
+            if (existing != null) {
+                boolean same = existing.operationRef().equals(operationRef)
+                    && existing.commandPacketId().equals(commandPacketId)
+                    && existing.payloadDigest().equals(payloadDigest);
+                // 同一 packetId 指向另一操作/另一命令/另一内容：冲突回执不得应用到当前操作。
+                return new ReceiptSave(false, existing.applied(), !same);
+            }
+            db.update("""
+                INSERT INTO l2_operation_receipts(packet_id, operation_ref, command_packet_id,
+                  payload_digest, payload_json, applied, received_at) VALUES(?,?,?,?,?,0,?)
+                """, packetId, operationRef, commandPacketId, payloadDigest, payloadJson,
+                clock.instant().toString());
+            return new ReceiptSave(true, false, false);
+        });
     }
 
     private record StoredReceipt(String packetId, String operationRef, String commandPacketId,
@@ -472,32 +474,34 @@ public final class RequestRepository {
     }
 
     public void saveAction(ActionRow action) {
+        var json = com.netlivecowork.channel.contract.json.Json.write(com.netlivecowork.channel.contract.json.Json.obj()
+            .put("revision", action.revision()).put("responseKind", action.responseKind())
+            .put("entryRef", action.entryRef()).put("scopeRef", action.scopeRef()).put("destinationRef", action.destinationRef()));
         db.update("""
-            INSERT OR IGNORE INTO l2_interaction_actions(action_ref, interaction_ref, revision, response_kind,
-              entry_ref, scope_ref, destination_ref, consumed, expires_at, created_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?)
-            """, action.actionRef(), action.interactionRef(), action.revision(), action.responseKind(),
-            action.entryRef(), action.scopeRef(), action.destinationRef(), action.consumed(),
-            action.expiresAt() == null ? null : action.expiresAt().toString(), clock.instant().toString());
+            INSERT OR IGNORE INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
+            VALUES('ITX_ACT', ?, ?, '', ?, NULL, ?, ?)
+            """, action.actionRef(), action.interactionRef(), action.consumed() ? 1 : 0, json,
+            action.expiresAt() == null ? null : action.expiresAt().toString());
     }
 
     public ActionRow action(String actionRef) {
-        return db.queryOne("SELECT * FROM l2_interaction_actions WHERE action_ref=?", rs -> new ActionRow(
-            Db.str(rs, "action_ref"), Db.str(rs, "interaction_ref"), rs.getLong("revision"),
-            Db.str(rs, "response_kind"), Db.str(rs, "entry_ref"), Db.str(rs, "scope_ref"),
-            Db.str(rs, "destination_ref"), Db.bool(rs, "consumed"), Db.instant(rs, "expires_at")), actionRef);
+        return db.queryOne("SELECT k1, k2, num_val, payload, expires_at FROM l2_kv_store WHERE kind='ITX_ACT' AND k1=? AND k3=''", rs -> {
+            var n = com.netlivecowork.channel.contract.json.Json.read(Db.str(rs, "payload"));
+            return new ActionRow(Db.str(rs, "k1"), Db.str(rs, "k2"), n.path("revision").asLong(),
+                n.path("responseKind").asText(null), n.path("entryRef").asText(null),
+                n.path("scopeRef").isTextual() ? n.path("scopeRef").asText() : null,
+                n.path("destinationRef").isTextual() ? n.path("destinationRef").asText() : null,
+                rs.getLong("num_val") != 0, Db.instant(rs, "expires_at"));
+        }, actionRef);
     }
 
     /** 原子消耗动作：并发点击只有一次成功（INV-05）。 */
     public boolean consumeAction(String actionRef) {
-        return db.update("""
-            UPDATE l2_interaction_actions SET consumed=1 WHERE action_ref=? AND consumed=0
-            """, actionRef) == 1;
+        return db.update("UPDATE l2_kv_store SET num_val=1 WHERE kind='ITX_ACT' AND k1=? AND num_val=0", actionRef) == 1;
     }
 
     public void closeActions(String interactionRef) {
-        db.update("UPDATE l2_interaction_actions SET consumed=1 WHERE interaction_ref=? AND consumed=0",
-            interactionRef);
+        db.update("UPDATE l2_kv_store SET num_val=1 WHERE kind='ITX_ACT' AND k2=? AND num_val=0", interactionRef);
     }
 
     public record ResponseRow(String responseRef, String interactionRef, String operationRef,
@@ -505,38 +509,35 @@ public final class RequestRepository {
     }
 
     public void saveResponse(ResponseRow response) {
-        String now = clock.instant().toString();
+        var json = com.netlivecowork.channel.contract.json.Json.write(com.netlivecowork.channel.contract.json.Json.obj()
+            .put("responderRef", response.responderRef()).put("promptRevision", response.promptRevision())
+            .put("responseJson", response.responseJson()).put("createdAt", clock.instant().toString()));
         db.update("""
-            INSERT INTO l2_interaction_responses(response_ref, interaction_ref, operation_ref, responder_ref,
-              prompt_revision, response_json, status, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)
-            """, response.responseRef(), response.interactionRef(), response.operationRef(),
-            response.responderRef(), response.promptRevision(), response.responseJson(), response.status(),
-            now, now);
+            INSERT INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
+            VALUES('ITX_RESP', ?, ?, ?, 0, ?, ?, NULL)
+            """, response.responseRef(), response.interactionRef(), response.operationRef(), response.status(), json);
+    }
+
+    private ResponseRow mapResponse(java.sql.ResultSet rs) throws java.sql.SQLException {
+        var n = com.netlivecowork.channel.contract.json.Json.read(Db.str(rs, "payload"));
+        return new ResponseRow(Db.str(rs, "k1"), Db.str(rs, "k2"), Db.str(rs, "k3"),
+            n.path("responderRef").asText(null), n.path("promptRevision").asLong(),
+            n.path("responseJson").asText(null), Db.str(rs, "meta"));
     }
 
     public ResponseRow response(String responseRef) {
-        return db.queryOne("SELECT * FROM l2_interaction_responses WHERE response_ref=?", rs -> new ResponseRow(
-            Db.str(rs, "response_ref"), Db.str(rs, "interaction_ref"), Db.str(rs, "operation_ref"),
-            Db.str(rs, "responder_ref"), rs.getLong("prompt_revision"), Db.str(rs, "response_json"),
-            Db.str(rs, "status")), responseRef);
+        return db.queryOne("SELECT k1,k2,k3,meta,payload FROM l2_kv_store WHERE kind='ITX_RESP' AND k1=?", this::mapResponse, responseRef);
     }
 
     public ResponseRow responseByOperation(String operationRef) {
-        return db.queryOne("SELECT * FROM l2_interaction_responses WHERE operation_ref=?", rs -> new ResponseRow(
-            Db.str(rs, "response_ref"), Db.str(rs, "interaction_ref"), Db.str(rs, "operation_ref"),
-            Db.str(rs, "responder_ref"), rs.getLong("prompt_revision"), Db.str(rs, "response_json"),
-            Db.str(rs, "status")), operationRef);
+        return db.queryOne("SELECT k1,k2,k3,meta,payload FROM l2_kv_store WHERE kind='ITX_RESP' AND k3=?", this::mapResponse, operationRef);
     }
 
     public void updateResponseStatus(String responseRef, String status) {
-        db.update("UPDATE l2_interaction_responses SET status=?, updated_at=? WHERE response_ref=?",
-            status, clock.instant().toString(), responseRef);
+        db.update("UPDATE l2_kv_store SET meta=? WHERE kind='ITX_RESP' AND k1=?", status, responseRef);
     }
 
     public List<ResponseRow> responsesForInteraction(String interactionRef) {
-        return db.query("SELECT * FROM l2_interaction_responses WHERE interaction_ref=? ORDER BY created_at",
-            rs -> new ResponseRow(Db.str(rs, "response_ref"), Db.str(rs, "interaction_ref"),
-                Db.str(rs, "operation_ref"), Db.str(rs, "responder_ref"), rs.getLong("prompt_revision"),
-                Db.str(rs, "response_json"), Db.str(rs, "status")), interactionRef);
+        return db.query("SELECT k1,k2,k3,meta,payload FROM l2_kv_store WHERE kind='ITX_RESP' AND k2=?", this::mapResponse, interactionRef);
     }
 }

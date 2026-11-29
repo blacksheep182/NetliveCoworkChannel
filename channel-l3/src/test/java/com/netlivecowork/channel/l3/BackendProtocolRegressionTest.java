@@ -22,6 +22,7 @@ class BackendProtocolRegressionTest {
     private DispatchStore dispatches;
     private BackendProtocol protocol;
     private EventIngestService events;
+    private TestFixtures.RecordingIntake intake;
     private Dispatch row;
 
     @BeforeEach void setup() {
@@ -35,7 +36,8 @@ class BackendProtocolRegressionTest {
             TargetSummary.Availability.ONLINE,1,true));
         dispatches = new DispatchStore(db,clock);
         protocol = new BackendProtocol(null,TestFixtures.identities(),clock,db);
-        events = new EventIngestService(db,clock,TestFixtures.settings(),registry,dispatches);
+        intake = new TestFixtures.RecordingIntake();
+        events = new EventIngestService(db,TestFixtures.settings(),registry,dispatches,intake);
         events.registerSink(TestFixtures.SINK,TestFixtures.SERVICE,"token",1);
         var command = TestFixtures.submit("op-regression","Hello");
         row = dispatches.create(command,new TargetResolver(registry).resolve(TestFixtures.TARGET,
@@ -116,12 +118,12 @@ class BackendProtocolRegressionTest {
 
     @Test void originalCallbackSurvivesPathRepairAndRestartWithSameIdentity() {
         events.registerSink(TestFixtures.SINK,TestFixtures.SERVICE,"new-token",2);
-        events = new EventIngestService(db,Clock.systemUTC(),TestFixtures.settings(),registry,dispatches);
+        events = new EventIngestService(db,TestFixtures.settings(),registry,dispatches,intake);
         events.registerSink(TestFixtures.SINK,TestFixtures.SERVICE,"new-token",2);
         String body = profileEvent("old-event",row.requestKey(),"Answer");
         assertTrue(events.ingest(TestFixtures.SINK,"new-token",1,1,body).accepted());
         assertTrue(events.ingest(TestFixtures.SINK,"new-token",1,1,body).accepted());
-        assertEquals("1",TestFixtures.scalar(db,"SELECT COUNT(*) FROM backend_events"));
+        assertEquals(1, intake.received().size());
         assertFalse(events.ingest(TestFixtures.SINK,"token",1,1,body).accepted());
     }
 

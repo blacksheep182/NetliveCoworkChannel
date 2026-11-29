@@ -21,11 +21,26 @@ import java.util.Set;
  */
 public final class Json {
 
-    private static final ObjectMapper MAPPER = new ObjectMapper()
-        .registerModule(new JavaTimeModule())
-        .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
-        .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-        .enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+    private static final ObjectMapper MAPPER = createMapper();
+    private static final ObjectMapper RECORD_MAPPER = createMapper()
+        .setSerializationInclusion(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        .enable(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES);
+
+    private static ObjectMapper createMapper() {
+        ObjectMapper mapper = new ObjectMapper()
+            .registerModule(new JavaTimeModule())
+            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+        mapper.getFactory().setStreamReadConstraints(
+            com.fasterxml.jackson.core.StreamReadConstraints.builder()
+                .maxNestingDepth(64)
+                .maxStringLength(1_048_576)
+                .maxNumberLength(64)
+                .maxNameLength(256)
+                .build());
+        return mapper;
+    }
 
     private Json() {
     }
@@ -44,6 +59,81 @@ public final class Json {
 
     public static ArrayNode arr() {
         return MAPPER.createArrayNode();
+    }
+
+    public static ObjectNode putOpt(ObjectNode node, String field, String value) {
+        if (value != null) {
+            node.put(field, value);
+        }
+        return node;
+    }
+
+    public static ObjectNode putOpt(ObjectNode node, String field, Long value) {
+        if (value != null) {
+            node.put(field, value);
+        }
+        return node;
+    }
+
+    public static ObjectNode putOpt(ObjectNode node, String field, Double value) {
+        if (value != null) {
+            node.put(field, value);
+        }
+        return node;
+    }
+
+    public static ObjectNode putOpt(ObjectNode node, String field, Instant value) {
+        if (value != null) {
+            node.put(field, value.toString());
+        }
+        return node;
+    }
+
+    public static ObjectNode setOpt(ObjectNode node, String field, JsonNode value) {
+        if (value != null) {
+            node.set(field, value);
+        }
+        return node;
+    }
+
+    public static ArrayNode strArray(Iterable<String> values) {
+        ArrayNode arr = arr();
+        values.forEach(arr::add);
+        return arr;
+    }
+
+    public static <T> ArrayNode mapArray(Iterable<T> values, java.util.function.Function<T, JsonNode> fn) {
+        ArrayNode arr = arr();
+        values.forEach(v -> arr.add(fn.apply(v)));
+        return arr;
+    }
+
+    public static <T> java.util.List<T> mapList(JsonNode array, java.util.function.Function<JsonNode, T> fn) {
+        java.util.List<T> list = new java.util.ArrayList<>();
+        for (JsonNode item : array) {
+            list.add(fn.apply(item));
+        }
+        return list;
+    }
+
+    public static ObjectNode toNode(Object record) {
+        return (ObjectNode) RECORD_MAPPER.valueToTree(record);
+    }
+
+    public static <T> T fromNode(JsonNode node, Class<T> type) {
+        if (node == null || !node.isObject()) {
+            throw invalid(type.getSimpleName() + " object is required");
+        }
+        try {
+            return RECORD_MAPPER.treeToValue(node, type);
+        } catch (Exception e) {
+            for (Throwable c = e; c != null; c = c.getCause()) {
+                if (c instanceof ChannelContractException cce) {
+                    throw cce;
+                }
+            }
+            throw invalid("invalid " + type.getSimpleName());
+        }
     }
 
     public static JsonNode read(String json) {
@@ -99,7 +189,7 @@ public final class Json {
 
     public static long reqLong(JsonNode node, String field) {
         JsonNode value = node.get(field);
-        if (value == null || !value.isIntegralNumber()) {
+        if (value == null || !value.isIntegralNumber() || !value.canConvertToLong()) {
             throw invalid(field + " integer is required");
         }
         return value.asLong();
@@ -110,7 +200,7 @@ public final class Json {
         if (value == null || value.isNull()) {
             return fallback;
         }
-        if (!value.isIntegralNumber()) {
+        if (!value.isIntegralNumber() || !value.canConvertToLong()) {
             throw invalid(field + " must be an integer");
         }
         return value.asLong();

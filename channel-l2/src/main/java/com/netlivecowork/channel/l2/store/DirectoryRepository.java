@@ -93,8 +93,8 @@ public final class DirectoryRepository {
             WHERE entry_ref=? AND identity_subject_kind=? AND identity_subject_key=? AND caller_ref IS NOT NULL
             """, now, entryRef, subjectKind, subjectKey);
         db.update("""
-            DELETE FROM l2_scope_bindings
-            WHERE scope_ref IN (SELECT scope_ref FROM l2_scopes
+            DELETE FROM l2_kv_store
+            WHERE kind='SCOPE_BIND' AND k2 IN (SELECT scope_ref FROM l2_scopes
               WHERE entry_ref=? AND identity_subject_kind=? AND identity_subject_key=? AND shared=0)
             """, entryRef, subjectKind, subjectKey);
     }
@@ -149,10 +149,12 @@ public final class DirectoryRepository {
 
     public BindingRow binding(String tenantRef, String workspaceRef, String scopeRef) {
         return db.queryOne("""
-            SELECT * FROM l2_scope_bindings WHERE tenant_ref=? AND workspace_ref=? AND scope_ref=?
-            """, rs -> new BindingRow(Db.str(rs, "tenant_ref"), Db.str(rs, "workspace_ref"),
-            Db.str(rs, "scope_ref"), Db.str(rs, "target_ref"), rs.getLong("revision"),
-            Db.str(rs, "updated_by"), Db.str(rs,"session_workspace_ref")), tenantRef, workspaceRef, scopeRef);
+            SELECT num_val, meta, payload FROM l2_kv_store WHERE kind='SCOPE_BIND' AND k1=? AND k2=? AND k3=''
+            """, rs -> {
+            var n = Json.read(Db.str(rs, "payload"));
+            return new BindingRow(tenantRef, workspaceRef, scopeRef, Db.str(rs, "meta"), rs.getLong("num_val"),
+                n.path("updatedBy").asText(null), n.path("sessionWorkspaceRef").isTextual() ? n.path("sessionWorkspaceRef").asText() : null);
+        }, tenantRef + "\u0000" + workspaceRef, scopeRef);
     }
 
     /** 原子替换绑定：版本不符返回 false，由调用方返回 BINDING_CONFLICT。 */
@@ -164,32 +166,35 @@ public final class DirectoryRepository {
 
     public boolean compareAndSetSelection(String tenantRef, String workspaceRef, String scopeRef,
             String sessionWorkspaceRef, String targetRef, long expectedRevision, String updatedBy) {
+        String k1 = tenantRef + "\u0000" + workspaceRef;
         return db.tx(connection -> {
             BindingRow existing = binding(tenantRef, workspaceRef, scopeRef);
-            String now = clock.instant().toString();
+            var payload = Json.obj().put("updatedBy", updatedBy);
+            if (sessionWorkspaceRef != null) payload.put("sessionWorkspaceRef", sessionWorkspaceRef);
+            String json = Json.write(payload);
             if (existing == null) {
                 if (expectedRevision != 0) {
                     return false;
                 }
                 db.update("""
-                    INSERT INTO l2_scope_bindings(tenant_ref, workspace_ref, scope_ref, target_ref, revision,
-                      updated_by, updated_at, session_workspace_ref) VALUES(?,?,?,?,?,?,?,?)
-                    """, tenantRef, workspaceRef, scopeRef, targetRef==null?"":targetRef, 1L, updatedBy, now, sessionWorkspaceRef);
+                    INSERT INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
+                    VALUES('SCOPE_BIND', ?, ?, '', 1, ?, ?, NULL)
+                    """, k1, scopeRef, targetRef == null ? "" : targetRef, json);
                 return true;
             }
             if (existing.revision() != expectedRevision) {
                 return false;
             }
             int rows = db.update("""
-                UPDATE l2_scope_bindings SET target_ref=?, revision=revision+1, updated_by=?, updated_at=?, session_workspace_ref=?
-                WHERE tenant_ref=? AND workspace_ref=? AND scope_ref=? AND revision=?
-                """, targetRef==null?"":targetRef, updatedBy, now, sessionWorkspaceRef, tenantRef, workspaceRef, scopeRef, expectedRevision);
+                UPDATE l2_kv_store SET meta=?, num_val=num_val+1, payload=?
+                WHERE kind='SCOPE_BIND' AND k1=? AND k2=? AND k3='' AND num_val=?
+                """, targetRef == null ? "" : targetRef, json, k1, scopeRef, expectedRevision);
             return rows == 1;
         });
     }
 
     public List<String> navigationList(String scope,String kind) {
-        String json=db.queryOne("SELECT items_json FROM l2_navigation_lists WHERE scope_ref=? AND kind=?",r->r.getString(1),scope,kind);
+        String json=db.queryOne("SELECT payload FROM l2_kv_store WHERE kind='NAV_LIST' AND k1=? AND k2=? AND k3=''",r->r.getString(1),scope,kind);
         if(json==null)return List.of();
         var result=new java.util.ArrayList<String>(); for(var value:Json.read(json))result.add(value.asText());
         return List.copyOf(result);
@@ -197,8 +202,8 @@ public final class DirectoryRepository {
 
     public void rememberNavigationList(String scope, String kind, List<String> refs) {
         db.update("""
-            INSERT INTO l2_navigation_lists(scope_ref,kind,items_json) VALUES(?,?,?)
-            ON CONFLICT(scope_ref,kind) DO UPDATE SET items_json=excluded.items_json
+            INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('NAV_LIST',?,?,'',0,NULL,?,NULL)
+            ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET payload=excluded.payload
             """, scope, kind, Json.write(Json.mapper().valueToTree(refs)));
     }
 
@@ -251,7 +256,7 @@ public final class DirectoryRepository {
 
     /** 归属事实由 L3 验证登记后写入内部视图（v2.11 §2.4），不进入公开 TargetSummary。 */
     public void setTargetOwner(String targetRef, String ownerPrincipalRef) {
-        db.update("UPDATE l2_targets SET owner_principal_ref=?, authority_generation=authority_generation+1, evidence_valid_until=NULL, delegable_terms=NULL WHERE target_ref=?", ownerPrincipalRef,
+        db.update("UPDATE l2_targets SET owner_principal_ref=?, authority_generation=authority_generation+1, evidence_valid_until=NULL WHERE target_ref=?", ownerPrincipalRef,
             targetRef);
     }
 
@@ -304,7 +309,7 @@ public final class DirectoryRepository {
             }
             db.update("""
                 UPDATE l2_targets SET owner_principal_ref=?, resource_epoch=?, evidence_revision=?,
-                  evidence_valid_until=?, authority_generation=authority_generation+1, delegable_terms=NULL
+                  evidence_valid_until=?, authority_generation=authority_generation+1
                 WHERE target_ref=?
                 """, ownerPrincipalRef, resourceEpoch, revision, validUntil.toString(), targetRef);
             return true;

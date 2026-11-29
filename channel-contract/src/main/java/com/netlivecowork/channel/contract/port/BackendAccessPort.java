@@ -7,8 +7,6 @@ import com.netlivecowork.channel.contract.FileReadResult;
 import com.netlivecowork.channel.contract.OperationLookup;
 import com.netlivecowork.channel.contract.PageRequest;
 import com.netlivecowork.channel.contract.ReceiptPacket;
-import com.netlivecowork.channel.contract.SessionWatch;
-import com.netlivecowork.channel.contract.SessionWatchRequest;
 import com.netlivecowork.channel.contract.TargetSummary;
 import com.netlivecowork.channel.contract.TrustedCall;
 import java.util.List;
@@ -112,11 +110,6 @@ public interface BackendAccessPort {
         return java.util.concurrent.CompletableFuture.failedFuture(new com.netlivecowork.channel.contract.ChannelContractException(
             com.netlivecowork.channel.contract.ChannelErrorCode.UNSUPPORTED_CAPABILITY,"catalog registration is not supported"));
     }
-
-    /** 会话级持续观察登记；后端不具备能力时返回 supported=false。 */
-    CompletionStage<SessionWatch> ensureSessionWatch(SessionWatchRequest request);
-
-    CompletionStage<Void> removeSessionWatch(String watchRef);
 
     /** 出站文件读取：按 fileRef 的 L3 不透明关联取回字节。 */
     CompletionStage<FileReadResult> readFile(String fileRef, String deliveryId);

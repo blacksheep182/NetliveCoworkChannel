@@ -18,8 +18,6 @@ import com.netlivecowork.channel.contract.PageRequest;
 import com.netlivecowork.channel.contract.Producer;
 import com.netlivecowork.channel.contract.ReceiptPacket;
 import com.netlivecowork.channel.contract.ReceiptPayload;
-import com.netlivecowork.channel.contract.SessionWatch;
-import com.netlivecowork.channel.contract.SessionWatchRequest;
 import com.netlivecowork.channel.contract.TargetSummary;
 import com.netlivecowork.channel.contract.TrustedCall;
 import com.netlivecowork.channel.contract.adapter.ActivationResult;
@@ -123,49 +121,18 @@ final class TestModule {
         module.start();
         if (authorizedFixture) {
             module.management().syncTargets();
-            verifiedOwner("fixture-owner");
-            java.util.Set<String> callers = new java.util.HashSet<>(List.of("caller-a", "caller-b", "caller-bob"));
-            for (String subject : List.of("alice", "bob", "x", "y"))
-                for (int epoch = 1; epoch <= 2; epoch++)
-                    callers.add("caller-" + com.netlivecowork.channel.infra.Digests.sha256(
-                        String.join("\u0000", ENTRY, String.valueOf(epoch), "USER", subject)).substring(0,23));
-            for (String caller : callers) allow(caller);
+            String aliceCaller = "caller-" + com.netlivecowork.channel.infra.Digests.sha256(
+                String.join("\u0000", ENTRY, "1", "USER", "alice")).substring(0, 23);
+            verifiedOwner(aliceCaller);
         }
         return config;
     }
 
-
-    // Explicit trusted test facts and local delegation policy; production configuration is not evidence.
+    // Explicit trusted test facts; production configuration is not evidence.
     void verifiedOwner(String owner) {
         module.directory().setTargetOwner("target-1", owner);
-        db.update("UPDATE l2_targets SET resource_epoch=1, evidence_valid_until=?, delegable_terms=? WHERE target_ref='target-1'",
-            clock.instant().plusSeconds(604800).toString(), Json.write(Json.obj()
-                .put("validFrom", clock.instant().toString()).put("validUntil", clock.instant().plusSeconds(604800).toString())
-                .set("permissions", Json.mapper().valueToTree(List.of(
-                    java.util.Map.of("action", "target.read"), java.util.Map.of("action", "session.select"),
-                    java.util.Map.of("action", "input.submit"), java.util.Map.of("action", "task.read"),
-                    java.util.Map.of("action", "task.cancel"), java.util.Map.of("action", "interaction.respond",
-                        "responses", List.of("approve","reject","answer"), "allowArgumentEdit", true),
-                    java.util.Map.of("action", "events.observe", "eventTypes", java.util.Arrays.stream(EventType.values()).map(EventType::wire).toList()))))));
-    }
-
-    void allow(String caller) {
-        var terms = new com.netlivecowork.channel.contract.grant.GrantManagement.GrantTerms(List.of(
-            new com.netlivecowork.channel.contract.grant.GrantManagement.TargetRead(),
-            new com.netlivecowork.channel.contract.grant.GrantManagement.SessionSelect(),
-            new com.netlivecowork.channel.contract.grant.GrantManagement.InputSubmit(),
-            new com.netlivecowork.channel.contract.grant.GrantManagement.TaskRead(),
-            new com.netlivecowork.channel.contract.grant.GrantManagement.TaskCancel(),
-            new com.netlivecowork.channel.contract.grant.GrantManagement.InteractionRespond(List.of("approve","reject","answer"),true)),
-            clock.instant(), clock.instant().plusSeconds(604800));
-        var reply = module.grants().createGrant(new com.netlivecowork.channel.contract.grant.GrantManagement.TrustedManagementContext(
-            TENANT,WORKSPACE,module.directory().targetOwner("target-1"),"fixture-auth"),
-            new com.netlivecowork.channel.contract.grant.GrantManagement.CreateGrantRequest("fixture-"+caller,
-                new com.netlivecowork.channel.contract.grant.GrantManagement.GrantSpec(terms,caller,
-                    new com.netlivecowork.channel.contract.grant.GrantManagement.GrantResource("target-1",1,null)),"fixture"))
-            .toCompletableFuture().join();
-        org.junit.jupiter.api.Assertions.assertInstanceOf(
-            com.netlivecowork.channel.contract.grant.GrantManagement.GrantMutationReply.Committed.class, reply);
+        db.update("UPDATE l2_targets SET resource_epoch=1, evidence_valid_until=? WHERE target_ref='target-1'",
+            clock.instant().plusSeconds(604800).toString());
     }
 
     /** 推进周期任务直到条件满足或超时。 */
@@ -347,18 +314,6 @@ final class TestModule {
         public CompletionStage<List<com.netlivecowork.channel.contract.TargetOwnership>> targetOwnerships(
             TrustedCall call) {
             return CompletableFuture.completedFuture(List.copyOf(ownerships));
-        }
-
-        @Override
-        public CompletionStage<SessionWatch> ensureSessionWatch(SessionWatchRequest request) {
-            return CompletableFuture.completedFuture(SessionWatch.unsupported(
-                com.netlivecowork.channel.contract.ChannelError.of(ChannelErrorCode.UNSUPPORTED_CAPABILITY,
-                    "watches are not supported in tests")));
-        }
-
-        @Override
-        public CompletionStage<Void> removeSessionWatch(String watchRef) {
-            return CompletableFuture.completedFuture(null);
         }
 
         @Override

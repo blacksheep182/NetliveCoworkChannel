@@ -240,7 +240,7 @@ class ChannelRuntimeE2ETest {
         try (var connection = java.sql.DriverManager.getConnection("jdbc:sqlite:" + dataFile);
              var statement = connection.createStatement()) {
             StringBuilder text = new StringBuilder("counts{");
-            for (String table : List.of("backend_events", "l2_backend_events", "l2_outbox",
+            for (String table : List.of("l2_backend_events", "l2_outbox",
                 "l2_reply_relations", "l2_outbox_relations")) {
                 try (var rs = statement.executeQuery("SELECT COUNT(*) FROM " + table)) {
                     text.append(table).append('=').append(rs.next() ? rs.getInt(1) : -1).append(' ');

@@ -117,6 +117,8 @@ final class PythonBackendClient implements BackendTransport {
         return exchange(service, method, pathAndQuery, jsonBody, java.util.Map.of());
     }
 
+    static final int MAX_EXCHANGE_BODY_BYTES = 16 * 1024 * 1024;
+
     public Reply exchange(BackendService service, String method, String pathAndQuery, String jsonBody,
                    java.util.Map<String, String> headers) throws IOException, InterruptedException {
         HttpRequest.Builder builder = request(service, method, pathAndQuery);
@@ -127,9 +129,22 @@ final class PythonBackendClient implements BackendTransport {
             builder.header("Content-Type", "application/json; charset=utf-8");
             builder.method(method, HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8));
         }
-        HttpResponse<String> response = http.send(builder.build(),
-            HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        return new Reply(response.statusCode(), response.body(), retryAfterMs(response));
+        HttpResponse<java.io.InputStream> response = http.send(builder.build(),
+            HttpResponse.BodyHandlers.ofInputStream());
+        try (java.io.InputStream in = response.body()) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int total = 0;
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                total += n;
+                if (total > MAX_EXCHANGE_BODY_BYTES) {
+                    throw new IOException("Backend response exceeds size limit");
+                }
+                out.write(buf, 0, n);
+            }
+            return new Reply(response.statusCode(), out.toString(StandardCharsets.UTF_8), retryAfterMs(response));
+        }
     }
 
     private HttpRequest.Builder request(BackendService service, String method, String pathAndQuery) {
@@ -162,7 +177,7 @@ final class PythonBackendClient implements BackendTransport {
         return URI.create(base + path);
     }
 
-    private static Long retryAfterMs(HttpResponse<String> response) {
+    private static Long retryAfterMs(HttpResponse<?> response) {
         var header = response.headers().firstValue("Retry-After");
         if (header.isEmpty()) {
             return null;

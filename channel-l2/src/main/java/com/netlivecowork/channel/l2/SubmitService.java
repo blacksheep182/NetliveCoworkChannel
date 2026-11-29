@@ -23,7 +23,6 @@ import com.netlivecowork.channel.contract.Producer;
 import com.netlivecowork.channel.contract.ReceiptPayload;
 import com.netlivecowork.channel.contract.QuestionAnswer;
 import com.netlivecowork.channel.contract.QuestionItem;
-import com.netlivecowork.channel.contract.SubscriptionResource;
 import com.netlivecowork.channel.contract.adapter.EntryConfig;
 import com.netlivecowork.channel.contract.json.ContentJson;
 import com.netlivecowork.channel.contract.json.Json;
@@ -57,15 +56,12 @@ public final class SubmitService {
     private final CommandInterpreter interpreter;
     private final BackendDispatcher dispatcher;
     private final GrantService grants;
-    private final GroupWorkspaceGrantService groupGrants;
-    private final OwnerWeixinBindingService ownerWeixinBindings;
     private final com.netlivecowork.channel.contract.port.AdapterCatalog catalog;
 
     public SubmitService(Db db, Clock clock, L2Settings settings, DirectoryRepository directory,
                          RequestRepository requests, DeliveryRepository deliveries,
                          CommandInterpreter interpreter, BackendDispatcher dispatcher, GrantService grants,
-                         com.netlivecowork.channel.contract.port.AdapterCatalog catalog,
-                         GroupWorkspaceGrantService groupGrants,OwnerWeixinBindingService ownerWeixinBindings) {
+                         com.netlivecowork.channel.contract.port.AdapterCatalog catalog) {
         this.db = db;
         this.clock = clock;
         this.settings = settings;
@@ -75,11 +71,9 @@ public final class SubmitService {
         this.interpreter = interpreter;
         this.dispatcher = dispatcher;
         this.grants = grants;
-        this.groupGrants = groupGrants;
-        this.ownerWeixinBindings = ownerWeixinBindings;
         this.catalog = catalog;
         this.navigation = new NavigationService(db,directory,grants,dispatcher);
-        this.creation = new SessionCreationService(db,clock,directory,dispatcher,grants,requests,groupGrants);
+        this.creation = new SessionCreationService(db,clock,directory,dispatcher,grants,requests);
     }
 
     /** 受理上下文：已校验归属的接入与 admission（admission 不代表业务授权通过，INV-08）。 */
@@ -110,18 +104,14 @@ public final class SubmitService {
         DirectoryRepository.ScopeRow admittedScope = scopeRef == null ? null
             : directory.scope(tenant, workspace, scopeRef);
         if (admittedScope != null && admittedScope.shared()) {
-            return submitShared(entry,admission,request,scopeRef,replyTarget,admittedScope);
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
+                "shared group scopes are not supported");
         }
 
-        String dedupeKey = dedupeKey(entry, admission, request.requestId());
-        String requestDigest = Digests.sha256(Json.write(PacketJson.enc(request)));
-        RequestRepository.InboxRow existing = requests.inboxByDedupe(dedupeKey);
-        if (existing != null) {
-            if (!existing.requestDigest().equals(requestDigest)) {
-                throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT,
-                    "requestId was already accepted with different content");
-            }
-            return replay(existing, request.requestId());
+        RequestFingerprint fingerprint = fingerprint(entry, admission, request);
+        ChannelResponse recorded = replayIfRecorded(fingerprint, "requestId was already accepted with different content");
+        if (recorded != null) {
+            return recorded;
         }
 
         if(creation.exists(entry,admission.callerRef(),request.requestId()) && !(request.operation() instanceof ChannelOperation.SessionCreate)
@@ -139,7 +129,7 @@ public final class SubmitService {
                 : operation instanceof ChannelOperation.SessionSelect select ? navigation.read(entry,admission.callerRef(),select.targetRef()) : List.of();
         if(operation instanceof ChannelOperation.SessionCreate create) {
             requirePrivateScope(tenant,workspace,scopeRef);
-            return creation.submit(entry,admission,request,scopeRef,replyTarget,create,()->requireBindingCurrent(entry,admission),null);
+            return creation.submit(entry,admission,request,scopeRef,replyTarget,create,()->requireBindingCurrent(entry,admission));
         }
         return switch (operation) {
             case ChannelOperation.SelectionGet get -> local(entry,admission,request,scopeRef,get,()-> {
@@ -158,116 +148,8 @@ public final class SubmitService {
                 () -> selectResult(tenant, workspace, scopeRef, select, admission, metadata));
             case ChannelOperation.SessionList list -> local(entry, admission, request, scopeRef, list,
                 () -> sessionListResult(list, entry, scopeRef, admission.callerRef(), metadata));
-            case ChannelOperation.SubscriptionCreate create -> local(entry, admission, request, scopeRef, create,
-                () -> subscribe(entry, admission, create, scopeRef));
-            case ChannelOperation.SubscriptionRemove remove -> local(entry, admission, request, scopeRef, remove,
-                () -> unsubscribe(tenant, workspace, remove, admission));
-            default -> backend(entry, admission, request, scopeRef, replyTarget, operation,false);
+            default -> backend(entry, admission, request, scopeRef, replyTarget, operation);
         };
-    }
-
-    private ChannelResponse submitShared(EntryConfig entry,DirectoryRepository.AdmissionRow admission,
-                                         IngressRequest request,String scopeRef,String replyTarget,
-                                         DirectoryRepository.ScopeRow scope) {
-        if(!java.util.Objects.equals(GroupWorkspaceGrantService.groupNamespace(entry),scope.namespace())
-            || !"SHARED".equals(scope.audience()) || !entry.entryRef().equals(scope.entryRef())
-            || scope.accountBindingEpoch()!=entry.accountBindingEpoch()
-            || !"USER".equals(admission.identitySubjectKind()))
-            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Verified group scope is required");
-        DirectoryRepository.DestinationRow destination=requireDestination(entry.tenantRef(),entry.workspaceRef(),replyTarget,entry.entryRef());
-        if(!"SHARED".equals(destination.audience()) || destination.accountBindingEpoch()!=entry.accountBindingEpoch()
-            || !scope.externalKey().equals(destination.protocolData().path("conversation").asText()))
-            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Group reply destination does not match the verified scope");
-        var active=groupGrants.activeForScope(scopeRef);
-        if(active.isEmpty())throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Group workspace is not open");
-        String dedupe=dedupeKey(entry,admission,request.requestId());
-        String digest=Digests.sha256(Json.write(PacketJson.enc(request)));
-        var prior=requests.inboxByDedupe(dedupe);
-        if(prior!=null) {
-            if(!digest.equals(prior.requestDigest()))throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT,"Original group request changed");
-            return replay(prior,request.requestId());
-        }
-        var operation=interpreter.interpret(entry.tenantRef(),entry.workspaceRef(),scopeRef,request).operation();
-        if((operation instanceof ChannelOperation.SessionCreate || operation instanceof ChannelOperation.SessionList
-            || operation instanceof ChannelOperation.SessionGet || operation instanceof ChannelOperation.WorkspaceList
-            || operation instanceof ChannelOperation.WorkspaceSelect)
-            && AdapterQueryPolicy.access(catalog,entry)==com.netlivecowork.channel.contract.adapter.AdapterCapabilities.HistoryAccess.NONE)
-            throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,"Group adapter does not expose session queries");
-        GroupWorkspaceGrantService.Grant first=active.get(0);
-        return switch(operation) {
-            case ChannelOperation.WorkspaceList list -> local(entry,admission,request,scopeRef,list,()->{
-                var workspaces=groupGrants.activeForScope(scopeRef).stream()
-                    .map(g->new com.netlivecowork.channel.contract.SessionWorkspace(g.workspaceRef(),g.workspaceRef(),true)).toList();
-                navigation.remember(scopeRef,"workspace",workspaces.stream().map(com.netlivecowork.channel.contract.SessionWorkspace::sessionWorkspaceRef).toList());
-                return new OperationResult.WorkspaceList(workspaces,sharedSelection(entry,scopeRef,admission.callerRef()));
-            },first);
-            case ChannelOperation.WorkspaceSelect select -> {
-                var grant=groupGrants.active(scopeRef,select.sessionWorkspaceRef());
-                if(!groupGrants.current(grant))throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Workspace is not open to this group");
-                yield local(entry,admission,request,scopeRef,select,()->{
-                    var current=navigation.snapshot(entry,scopeRef);
-                    if(current.revision()!=select.expectedBindingRevision())throw NavigationService.conflict();
-                    if(!select.sessionWorkspaceRef().equals(current.sessionWorkspaceRef())
-                        && !directory.compareAndSetSelection(entry.tenantRef(),entry.workspaceRef(),scopeRef,
-                            select.sessionWorkspaceRef(),null,current.revision(),admission.callerRef()))throw NavigationService.conflict();
-                    return new OperationResult.WorkspaceSelect(sharedSelection(entry,scopeRef,admission.callerRef()));
-                },grant);
-            }
-            case ChannelOperation.SelectionGet get -> local(entry,admission,request,scopeRef,get,
-                ()->new OperationResult.SelectionGet(sharedSelection(entry,scopeRef,admission.callerRef())),first);
-            case ChannelOperation.SessionList list -> {
-                var metadata=groupMetadata(entry,scopeRef,first.ownerRef());
-                yield local(entry,admission,request,scopeRef,list,
-                    ()->sessionListResult(list,entry,scopeRef,first.ownerRef(),metadata),first);
-            }
-            case ChannelOperation.SessionSelect select -> {
-                var grant=groupGrants.forTarget(scopeRef,select.targetRef());
-                groupGrants.requireTarget(grant,scopeRef,select.targetRef());
-                var metadata=dispatcher.readSession(entry,grant.ownerRef(),select.targetRef());
-                yield local(entry,admission,request,scopeRef,select,()->{
-                    var priorSelection=navigation.snapshot(entry,scopeRef);
-                    if(priorSelection.revision()!=select.expectedBindingRevision())throw NavigationService.conflict();
-                    if(priorSelection.sessionWorkspaceRef()!=null
-                        && !priorSelection.sessionWorkspaceRef().equals(grant.workspaceRef()))throw NavigationService.conflict();
-                    if(metadata.workspace()==null || !grant.workspaceRef().equals(metadata.workspace().sessionWorkspaceRef()))
-                        throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Group session workspace changed");
-                    if(!directory.compareAndSetSelection(entry.tenantRef(),entry.workspaceRef(),scopeRef,
-                        grant.workspaceRef(),select.targetRef(),select.expectedBindingRevision(),admission.callerRef()))throw NavigationService.conflict();
-                    var selected=navigation.snapshot(entry,scopeRef);
-                    return new OperationResult.SessionSelect(scopeRef,select.targetRef(),selected.revision(),grant.workspaceRef());
-                },grant);
-            }
-            case ChannelOperation.SessionCreate create -> {
-                var grant=groupGrants.active(scopeRef,create.sessionWorkspaceRef());
-                if(!groupGrants.current(grant))throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Workspace is not open to this group");
-                yield creation.submit(entry,admission,request,scopeRef,replyTarget,create,
-                    ()->requireBindingCurrent(entry,admission),grant);
-            }
-            case ChannelOperation.SubscriptionCreate ignored -> throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,"Group subscriptions are unavailable");
-            case ChannelOperation.SubscriptionRemove ignored -> throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,"Group subscriptions are unavailable");
-            default -> backend(entry,admission,request,scopeRef,replyTarget,operation,true);
-        };
-    }
-
-    private com.netlivecowork.channel.contract.NavigationSelection sharedSelection(EntryConfig entry,String scopeRef,String sender) {
-        var selected=navigation.snapshot(entry,scopeRef);
-        String workspace=selected.sessionWorkspaceRef(),target=selected.targetRef();
-        var grant=workspace==null?null:groupGrants.active(scopeRef,workspace);
-        if(!groupGrants.current(grant))return new com.netlivecowork.channel.contract.NavigationSelection(scopeRef,null,null,selected.revision());
-        if(target!=null)try{groupGrants.requireTarget(grant,scopeRef,target);}
-            catch(ChannelContractException ignored){target=null;}
-        return new com.netlivecowork.channel.contract.NavigationSelection(scopeRef,workspace,target,selected.revision());
-    }
-
-    private List<com.netlivecowork.channel.contract.SessionSummary> groupMetadata(EntryConfig entry,String scopeRef,String owner) {
-        var result=new java.util.ArrayList<com.netlivecowork.channel.contract.SessionSummary>();
-        for(String target:groupGrants.targets(scopeRef)) {
-            var grant=groupGrants.forTarget(scopeRef,target);
-            if(grant==null || !groupGrants.current(grant))continue;
-            var item=dispatcher.readSession(entry,owner,target);
-            if(item.workspace()!=null && grant.workspaceRef().equals(item.workspace().sessionWorkspaceRef()))result.add(item);
-        }
-        return List.copyOf(result);
     }
 
     public ChannelResponse lookup(EntryConfig entry, String callerRef, long epoch, String requestId) {
@@ -286,9 +168,6 @@ public final class SubmitService {
     }
 
     private ChannelResponse replay(RequestRepository.InboxRow row, String requestId) {
-        String groupScope=groupGrants.operationScope(row.operationRef());
-        if(groupScope!=null && !groupGrants.currentOperation(row.operationRef()))
-            return new ChannelResponse.Rejected(requestId,ChannelErrorCode.PERMISSION_DENIED.error("Group workspace grant was revoked"));
         if (row.responseJson() != null) {
             ChannelResponse response = PacketJson.decChannelResponse(row.responseJson());
             if (response instanceof ChannelResponse.Accepted accepted
@@ -299,31 +178,6 @@ public final class SubmitService {
                     ReceiptPayload.AcceptedBy.AGENT);
             }
             if (response instanceof ChannelResponse.Completed completed) {
-                if(groupScope!=null) {
-                    var result=completed.result();
-                    if(result instanceof OperationResult.SessionList list)
-                        return new ChannelResponse.Completed(requestId,new OperationResult.SessionList(
-                            list.items().stream().filter(item->groupGrants.forTarget(groupScope,item.targetRef())!=null).toList(),
-                            list.nextCursor()));
-                    if(result instanceof OperationResult.WorkspaceList list) {
-                        var allowed=groupGrants.activeForScope(groupScope).stream().map(GroupWorkspaceGrantService.Grant::workspaceRef).toList();
-                        return new ChannelResponse.Completed(requestId,new OperationResult.WorkspaceList(
-                            list.items().stream().filter(item->allowed.contains(item.sessionWorkspaceRef())).toList(),
-                            safeGroupSelection(groupScope,list.selection())));
-                    }
-                    if(result instanceof OperationResult.SelectionGet selected)
-                        return new ChannelResponse.Completed(requestId,new OperationResult.SelectionGet(
-                            safeGroupSelection(groupScope,selected.selection())));
-                    if(result instanceof OperationResult.WorkspaceSelect selected)
-                        return new ChannelResponse.Completed(requestId,new OperationResult.WorkspaceSelect(
-                            safeGroupSelection(groupScope,selected.selection())));
-                    if(result instanceof OperationResult.SessionCreate created
-                        && groupGrants.forTarget(groupScope,created.session().targetRef())==null)
-                        return new ChannelResponse.Rejected(requestId,ChannelErrorCode.PERMISSION_DENIED.error("Group session origin is unavailable"));
-                    if(row.status()!=RequestRepository.OperationStatus.LOCAL_DONE && !grants.current(row.operationRef()))
-                        return new ChannelResponse.Rejected(requestId,ChannelErrorCode.PERMISSION_DENIED.error("Original owner authorization changed"));
-                    return response;
-                }
                 if(completed.result() instanceof OperationResult.SessionCreate create && !grants.canAct(row.tenantRef(),row.workspaceRef(),row.entryRef(),row.callerRef(),create.session().targetRef(),"target.read"))
                     return new ChannelResponse.Rejected(requestId,ChannelErrorCode.PERMISSION_DENIED.error("Created session access was revoked"));
                 if (completed.result() instanceof OperationResult.WorkspaceList list) {
@@ -347,9 +201,7 @@ public final class SubmitService {
                     return new ChannelResponse.Rejected(requestId,ChannelErrorCode.PERMISSION_DENIED.error("Original workspace authorization was revoked"));
                 if (completed.result() instanceof OperationResult.SessionList list) {
                     return new ChannelResponse.Completed(requestId, new OperationResult.SessionList(
-                        list.items().stream().filter(item -> groupScope!=null
-                            ? groupGrants.forTarget(groupScope,item.targetRef())!=null
-                            : grants.canAct(row.tenantRef(), row.workspaceRef(),row.entryRef(),row.callerRef(), item.targetRef(), "target.read"))
+                        list.items().stream().filter(item -> grants.canAct(row.tenantRef(), row.workspaceRef(), row.entryRef(), row.callerRef(), item.targetRef(), "target.read"))
                             .toList(), list.nextCursor()));
                 }
                 if (row.status() != RequestRepository.OperationStatus.LOCAL_DONE && !grants.current(row.operationRef()))
@@ -361,18 +213,24 @@ public final class SubmitService {
         return new ChannelResponse.Accepted(requestId, row.operationRef(), null);
     }
 
-    private com.netlivecowork.channel.contract.NavigationSelection safeGroupSelection(String scope,
-            com.netlivecowork.channel.contract.NavigationSelection selection) {
-        if(selection==null)return null;
-        var grant=selection.sessionWorkspaceRef()==null?null:groupGrants.active(scope,selection.sessionWorkspaceRef());
-        if(!groupGrants.current(grant))return new com.netlivecowork.channel.contract.NavigationSelection(scope,null,null,selection.revision());
-        if(selection.targetRef()!=null && groupGrants.forTarget(scope,selection.targetRef())==null)
-            return new com.netlivecowork.channel.contract.NavigationSelection(scope,selection.sessionWorkspaceRef(),null,selection.revision());
-        return selection;
+    private record RequestFingerprint(String requestId, String dedupeKey, String digest) {
     }
 
-    private String dedupeKey(EntryConfig entry, DirectoryRepository.AdmissionRow admission, String requestId) {
-        return requestKey(entry,admission.callerRef(),requestId);
+    private static RequestFingerprint fingerprint(EntryConfig entry, DirectoryRepository.AdmissionRow admission,
+                                                  IngressRequest request) {
+        return new RequestFingerprint(request.requestId(), requestKey(entry, admission.callerRef(), request.requestId()),
+            Digests.sha256(Json.write(PacketJson.enc(request))));
+    }
+
+    private ChannelResponse replayIfRecorded(RequestFingerprint fingerprint, String conflictMessage) {
+        var recorded = requests.inboxByDedupe(fingerprint.dedupeKey());
+        if (recorded == null) {
+            return null;
+        }
+        if (!fingerprint.digest().equals(recorded.requestDigest())) {
+            throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT, conflictMessage);
+        }
+        return replay(recorded, fingerprint.requestId());
     }
 
     static String requestKey(EntryConfig entry,String caller,String requestId) {
@@ -416,68 +274,6 @@ public final class SubmitService {
 
     void ensureCompletionSource(EntryConfig entry, String caller, String target) {
         navigation.ensureSource(entry, caller, target);
-    }
-
-    private OperationResult subscribe(EntryConfig entry, DirectoryRepository.AdmissionRow admission,
-                                      ChannelOperation.SubscriptionCreate create, String scopeRef) {
-        String tenant = entry.tenantRef();
-        String workspace = entry.workspaceRef();
-        DirectoryRepository.DestinationRow destination = directory.destination(create.destinationRef());
-        if (destination == null || !destination.tenantRef().equals(tenant)
-            || !destination.workspaceRef().equals(workspace)) {
-            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
-                "destination is not available to this caller");
-        }
-        if (!destination.entryRef().equals(entry.entryRef())) {
-            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
-                "destination belongs to another entry");
-        }
-        DirectoryRepository.ScopeRow scope = scopeRef == null ? null : directory.scope(tenant, workspace, scopeRef);
-        if ("SHARED".equals(destination.audience())) {
-            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
-                "shared delivery requires an explicit shared scope authorization");
-        }
-        if (create.resource() instanceof SubscriptionResource.Task task) {
-            RequestRepository.TaskRow row = requests.task(task.taskRef());
-            if (row == null || !row.tenantRef().equals(tenant) || !row.workspaceRef().equals(workspace)) {
-                throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "unknown task");
-            }
-        } else if (create.resource() instanceof SubscriptionResource.Session session) {
-            requireTarget(tenant, workspace, admission.entryRef(), session.targetRef(), admission.callerRef(), "events.observe");
-            // 会话级持续观察必须先在后端持久登记观察范围与起点，未完成登记不宣称订阅生效（INV-65）。
-            // 该流程需要“先记 pending 意图 → L3 登记 → 激活”的两段协调，当前版本尚未接线。
-            throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,
-                "session-level subscription requires backend observation registration, which is not enabled");
-        }
-        if (create.resource() instanceof SubscriptionResource.Task)
-            throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,
-                "task subscriptions require durable observation authorization, which is not enabled");
-        String subscriptionRef = Ids.next("sub");
-        String resourceRef = create.resource() instanceof SubscriptionResource.Task task
-            ? task.taskRef() : ((SubscriptionResource.Session) create.resource()).targetRef();
-        deliveries.saveSubscription(new DeliveryRepository.SubscriptionRow(subscriptionRef, tenant, workspace,
-            admission.callerRef(), create.resource().type(), resourceRef,
-            create.eventTypes().stream().map(Enum::name).toList(), entry.entryRef(),
-            destination.destinationRef(), destination.destinationRevision(), "ACTIVE", 1L, 1L,
-            create.resumeCursor(), null, null));
-        return new OperationResult.SubscriptionCreate(subscriptionRef);
-    }
-
-    private OperationResult unsubscribe(String tenant, String workspace,
-                                        ChannelOperation.SubscriptionRemove remove,
-                                        DirectoryRepository.AdmissionRow admission) {
-        DeliveryRepository.SubscriptionRow row = deliveries.subscription(remove.subscriptionRef());
-        if (row == null || !row.tenantRef().equals(tenant) || !row.workspaceRef().equals(workspace)) {
-            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "unknown subscription");
-        }
-        if (!row.subscriberRef().equals(admission.callerRef())) {
-            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
-                "only the subscriber can remove this subscription");
-        }
-        deliveries.updateSubscriptionStatus(row.subscriptionRef(), "CANCELLED", row.revision() + 1, null, null);
-        deliveries.deactivateRelations(DeliveryRepository.RelationType.SUBSCRIPTION, row.subscriptionRef());
-        deliveries.cancelUnbackedDeliveries();
-        return new OperationResult.SubscriptionRemove(row.subscriptionRef());
     }
 
     private DirectoryRepository.ScopeRow requireScope(String tenant, String workspace, String scopeRef) {
@@ -532,25 +328,15 @@ public final class SubmitService {
     private ChannelResponse local(EntryConfig entry, DirectoryRepository.AdmissionRow admission,
                                   IngressRequest request, String scopeRef, ChannelOperation operation,
                                   Supplier<OperationResult> work) {
-        return local(entry,admission,request,scopeRef,operation,work,null);
-    }
-
-    private ChannelResponse local(EntryConfig entry, DirectoryRepository.AdmissionRow admission,
-                                  IngressRequest request, String scopeRef, ChannelOperation operation,
-                                  Supplier<OperationResult> work,GroupWorkspaceGrantService.Grant groupGrant) {
         String flowId = Ids.next("flow");
         String operationRef = Ids.next("op");
         String packetId = Ids.next("cmd");
-        String dedupeKey = dedupeKey(entry, admission, request.requestId());
-        String requestDigest = Digests.sha256(Json.write(PacketJson.enc(request)));
-        ChannelResponse response = db.tx(connection -> {
+        RequestFingerprint fingerprint = fingerprint(entry, admission, request);
+        return db.tx(connection -> {
             requireBindingCurrent(entry, admission);
-            if(groupGrant!=null && !groupGrants.current(groupGrant))
-                throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Group workspace grant was revoked");
-            var prior=requests.inboxByDedupe(dedupeKey);
-            if(prior!=null) {
-                if(!prior.requestDigest().equals(requestDigest))throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT,"Request content changed");
-                return replay(prior,request.requestId());
+            ChannelResponse recorded = replayIfRecorded(fingerprint, "Request content changed");
+            if (recorded != null) {
+                return recorded;
             }
             OperationResult result = work.get();
             CommandType type = CommandType.ofOperation(operation);
@@ -560,20 +346,10 @@ public final class SubmitService {
             CommandPacket packet = new CommandPacket("1", packetId, type, clock.instant(),
                 Correlation.of(flowId), context, new Producer(Layer.L2, settings.componentRef()),
                 Actor.of(admission.callerRef()), payload);
-            ChannelResponse projection = new ChannelResponse.Completed(request.requestId(), result);
-            requests.saveInbox(new RequestRepository.InboxRow(dedupeKey, entry.tenantRef(),
-                entry.workspaceRef(), entry.entryRef(), entry.accountBindingEpoch(), admission.callerRef(),
-                request.requestId(), requestDigest, packetId, operationRef, flowId, type.name(),
-                Json.write(PacketJson.enc(packet)), RequestRepository.OperationStatus.LOCAL_DONE,
-                Json.write(PacketJson.enc(projection)), 0, null, clock.instant(),
-                admission.identitySubjectKind(), admission.identitySubjectKey(),
-                admission.identityBindingRevision()));
-            if(groupGrant!=null)groupGrants.recordOperation(operationRef,groupGrant,
-                operation instanceof ChannelOperation.SessionSelect select?select.targetRef():null,
-                admission.identitySubjectKey(),type.name());
+            var projection = new ChannelResponse.Completed(request.requestId(), result);
+            saveInbox(entry, admission, fingerprint, packet, projection, 0);
             return projection;
         });
-        return response;
     }
 
     private CommandPayload localPayload(ChannelOperation operation, String scopeRef) {
@@ -584,15 +360,6 @@ public final class SubmitService {
             case ChannelOperation.SelectionGet ignored -> new CommandPayload.SelectionGet();
             case ChannelOperation.WorkspaceList ignored -> new CommandPayload.WorkspaceList();
             case ChannelOperation.WorkspaceSelect select -> new CommandPayload.WorkspaceSelect(scopeRef,select.sessionWorkspaceRef(),select.expectedBindingRevision());
-            case ChannelOperation.SubscriptionCreate create -> {
-                DirectoryRepository.DestinationRow destination = directory.destination(
-                    create.destinationRef());
-                yield new CommandPayload.SubscriptionCreate(create.resource(), create.eventTypes(),
-                    create.destinationRef(), destination == null ? 0L : destination.destinationRevision(),
-                    create.resumeCursor());
-            }
-            case ChannelOperation.SubscriptionRemove remove ->
-                new CommandPayload.SubscriptionRemove(remove.subscriptionRef());
             default -> throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,
                 "operation is not executed locally: " + operation.type());
         };
@@ -602,7 +369,7 @@ public final class SubmitService {
 
     private ChannelResponse backend(EntryConfig entry, DirectoryRepository.AdmissionRow admission,
                                     IngressRequest request, String scopeRef, String replyTarget,
-                                    ChannelOperation operation,boolean shared) {
+                                    ChannelOperation operation) {
         String tenant = entry.tenantRef();
         String workspace = entry.workspaceRef();
         CommandType type = CommandType.ofOperation(operation);
@@ -612,7 +379,6 @@ public final class SubmitService {
         String taskRef = null;
         CommandPayload payload;
         Long selectionRevision=null;
-        GroupWorkspaceGrantService.Grant groupGrant=null;
 
         switch (operation) {
             case ChannelOperation.InputSubmit submit -> {
@@ -624,24 +390,16 @@ public final class SubmitService {
                     throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
                         "no target selected for this scope; use /use or pass an explicit target");
                 }
-                if(shared) {
-                    groupGrant=groupGrants.forTarget(scopeRef,targetRef);
-                    groupGrants.requireTarget(groupGrant,scopeRef,targetRef);
-                }
-                String principal=shared?groupGrant.ownerRef():admission.callerRef();
+                String principal = admission.callerRef();
                 requireTarget(tenant, workspace, admission.entryRef(), targetRef, principal, "input.submit");
                 requireTarget(tenant, workspace, admission.entryRef(), targetRef, principal, "target.read");
                 requireBoundCaller(admission.callerRef());
                 DirectoryRepository.DestinationRow destination = requireDestination(tenant, workspace,
                     replyTarget, entry.entryRef());
-                DirectoryRepository.ScopeRow scope = scopeRef == null
-                    ? null : directory.scope(tenant, workspace, scopeRef);
-                if ("SHARED".equals(destination.audience()) && !shared) {
+                if ("SHARED".equals(destination.audience())) {
                     throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
-                        "shared delivery requires an explicit shared scope authorization");
+                        "shared delivery is not supported");
                 }
-                if(shared && !"SHARED".equals(destination.audience()))
-                    throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Group delivery requires a group destination");
                 ChannelMessage message = new ChannelMessage(Ids.next("msg"), submit.content(),
                     submit.replyToMessageRef());
                 validateReferences(message);
@@ -651,20 +409,12 @@ public final class SubmitService {
                 payload = new CommandPayload.SessionList(list.agentRef(), list.page());
             case ChannelOperation.SessionGet get -> {
                 targetRef = get.targetRef();
-                if(shared) {
-                    groupGrant=groupGrants.forTarget(scopeRef,targetRef);
-                    groupGrants.requireTarget(groupGrant,scopeRef,targetRef);
-                }
-                requireTarget(tenant, workspace, admission.entryRef(), targetRef, shared?groupGrant.ownerRef():admission.callerRef(), "target.read");
+                requireTarget(tenant, workspace, admission.entryRef(), targetRef, admission.callerRef(), "target.read");
                 payload = new CommandPayload.SessionGet();
             }
             case ChannelOperation.SessionResume resume -> {
                 targetRef = resume.targetRef();
-                if(shared) {
-                    groupGrant=groupGrants.forTarget(scopeRef,targetRef);
-                    groupGrants.requireTarget(groupGrant,scopeRef,targetRef);
-                }
-                String principal=shared?groupGrant.ownerRef():admission.callerRef();
+                String principal = admission.callerRef();
                 requireTarget(tenant,workspace,admission.entryRef(),targetRef,principal,"target.read");
                 requireTarget(tenant,workspace,admission.entryRef(),targetRef,principal,"input.submit");
                 payload = new CommandPayload.SessionResume();
@@ -701,29 +451,22 @@ public final class SubmitService {
                 "operation is not executed through the backend: " + operation.type());
         }
 
-        if(shared) {
-            if(groupGrant==null)groupGrant=groupGrants.forTarget(scopeRef,targetRef);
-            groupGrants.requireTarget(groupGrant,scopeRef,targetRef);
-            if(operation instanceof ChannelOperation.InteractionRespond respond
-                && (respond.payload().response() instanceof InteractionResponse.Approve
-                    || respond.payload().response() instanceof InteractionResponse.Reject)
-                && !ownerWeixinBindings.matches(entry,groupGrant.ownerRef(),admission.identitySubjectKey()))
-                throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Only the bound workspace owner may approve in a group");
-        }
-
         String operationRef = Ids.next("op");
         String packetId = Ids.next("cmd");
         PacketContext context = new PacketContext(tenant, workspace, targetRef, operationRef, taskRef);
         Correlation correlation = causationId == null ? Correlation.of(flowId)
             : new Correlation(flowId, causationId);
         CommandPacket packet = new CommandPacket("1", packetId, type, clock.instant(), correlation, context,
-            new Producer(Layer.L2, settings.componentRef()), Actor.of(shared?groupGrant.ownerRef():admission.callerRef()), payload);
+            new Producer(Layer.L2, settings.componentRef()), Actor.of(admission.callerRef()), payload);
 
-        if (isWrite(type)) {
-            acceptForDispatch(entry, admission, request, packet, flowId, scopeRef, replyTarget, selectionRevision,groupGrant);
+        boolean write = isWrite(type);
+        acceptForDispatch(entry, admission, request, packet, write ? scopeRef : admission.scopeRef(),
+            replyTarget, selectionRevision, write ? 0 : 1);
+        if (write) {
+            dispatcher.schedule(operationRef);
             return new ChannelResponse.Accepted(request.requestId(), operationRef, null);
         }
-        return queryNow(entry, admission, request, packet, flowId,groupGrant);
+        return dispatcher.dispatchQuery(entry, admission.callerRef(), packet, request.requestId());
     }
 
     private boolean isWrite(CommandType type) {
@@ -731,26 +474,15 @@ public final class SubmitService {
             || type == CommandType.INTERACTION_RESPOND;
     }
 
-    private String groupAction(CommandPacket packet) {
-        if(packet.payload() instanceof CommandPayload.InteractionRespond respond) {
-            if(respond.payload().response() instanceof InteractionResponse.Approve)return "APPROVE";
-            if(respond.payload().response() instanceof InteractionResponse.Reject)return "REJECT";
-            return "ANSWER";
-        }
-        return packet.type().name();
-    }
-
     private void acceptForDispatch(EntryConfig entry, DirectoryRepository.AdmissionRow admission,
-                                   IngressRequest request, CommandPacket packet, String flowId,
+                                   IngressRequest request, CommandPacket packet,
                                    String scopeRef, String replyTarget, Long selectionRevision,
-                                   GroupWorkspaceGrantService.Grant groupGrant) {
+                                   int dispatchAttempts) {
         String operationRef = packet.context().operationRef();
-        String dedupeKey = dedupeKey(entry, admission, request.requestId());
-        String digest = Digests.sha256(Json.write(PacketJson.enc(request)));
+        RequestFingerprint fingerprint = fingerprint(entry, admission, request);
         db.tx(connection -> {
             // 受理事务内再次复验原绑定：与重绑屏障竞争时只有一个可核验先后顺序（SM07 §9.3）。
             requireBindingCurrent(entry, admission);
-            if(groupGrant!=null)groupGrants.requireTarget(groupGrant,scopeRef,packet.context().targetRef());
             if (packet.type()==CommandType.INPUT_SUBMIT && request.operation() instanceof ChannelOperation.InputSubmit input) {
                 var binding=directory.binding(entry.tenantRef(),entry.workspaceRef(),scopeRef);
                 // Explicit legacy writes remain supported only before a scope uses navigation.
@@ -763,20 +495,13 @@ public final class SubmitService {
                 }
             }
             grants.capture(packet, admission.entryRef());
-            if(groupGrant!=null)groupGrants.recordOperation(operationRef,groupGrant,packet.context().targetRef(),
-                admission.identitySubjectKey(),groupAction(packet));
-            requests.saveInbox(new RequestRepository.InboxRow(dedupeKey, entry.tenantRef(),
-                entry.workspaceRef(), entry.entryRef(), entry.accountBindingEpoch(), admission.callerRef(),
-                request.requestId(), digest, packet.packetId(), operationRef, flowId, packet.type().name(),
-                Json.write(PacketJson.enc(packet)), RequestRepository.OperationStatus.PENDING_DISPATCH,
-                null, 0, null, clock.instant(), admission.identitySubjectKind(),
-                admission.identitySubjectKey(), admission.identityBindingRevision()));
+            saveInbox(entry, admission, fingerprint, packet, null, dispatchAttempts);
             if (packet.payload() instanceof CommandPayload.InputSubmit) {
                 DirectoryRepository.DestinationRow destination = requireDestination(entry.tenantRef(),
                     entry.workspaceRef(), replyTarget, entry.entryRef());
                 DirectoryRepository.ScopeRow scope = scopeRef == null ? null
                     : directory.scope(entry.tenantRef(), entry.workspaceRef(), scopeRef);
-                requests.saveReplyRelation(new RequestRepository.ReplyRelation(Ids.next("rel"), flowId,
+                requests.saveReplyRelation(new RequestRepository.ReplyRelation(Ids.next("rel"), packet.correlation().flowId(),
                     operationRef, entry.tenantRef(), entry.workspaceRef(), entry.entryRef(),
                     destination.destinationRef(), destination.destinationRevision(), admission.callerRef(),
                     scopeRef, scope != null && scope.shared(), "INPUT_SUBMIT", "ACTIVE"));
@@ -796,30 +521,19 @@ public final class SubmitService {
             }
             return null;
         });
-        dispatcher.schedule(operationRef);
     }
 
-    private ChannelResponse queryNow(EntryConfig entry, DirectoryRepository.AdmissionRow admission,
-                                     IngressRequest request, CommandPacket packet, String flowId,
-                                     GroupWorkspaceGrantService.Grant groupGrant) {
-        String operationRef = packet.context().operationRef();
-        String dedupeKey = dedupeKey(entry, admission, request.requestId());
-        String digest = Digests.sha256(Json.write(PacketJson.enc(request)));
-        db.tx(connection -> {
-        requireBindingCurrent(entry, admission);
-        if(groupGrant!=null)groupGrants.requireTarget(groupGrant,admission.scopeRef(),packet.context().targetRef());
-        grants.capture(packet, admission.entryRef());
-        if(groupGrant!=null)groupGrants.recordOperation(operationRef,groupGrant,packet.context().targetRef(),
-            admission.identitySubjectKey(),groupAction(packet));
-        requests.saveInbox(new RequestRepository.InboxRow(dedupeKey, entry.tenantRef(), entry.workspaceRef(),
-            entry.entryRef(), entry.accountBindingEpoch(), admission.callerRef(), request.requestId(), digest,
-            packet.packetId(), operationRef, flowId, packet.type().name(), Json.write(PacketJson.enc(packet)),
-            RequestRepository.OperationStatus.PENDING_DISPATCH, null, 1, null, clock.instant(),
-            admission.identitySubjectKind(), admission.identitySubjectKey(),
-            admission.identityBindingRevision()));
-        return null;
-        });
-        return dispatcher.dispatchQuery(entry, admission.callerRef(), packet, request.requestId());
+    private void saveInbox(EntryConfig entry, DirectoryRepository.AdmissionRow admission,
+                           RequestFingerprint fingerprint, CommandPacket packet,
+                           ChannelResponse.Completed completion, int dispatchAttempts) {
+        requests.saveInbox(new RequestRepository.InboxRow(fingerprint.dedupeKey(), entry.tenantRef(),
+            entry.workspaceRef(), entry.entryRef(), entry.accountBindingEpoch(), admission.callerRef(),
+            fingerprint.requestId(), fingerprint.digest(), packet.packetId(), packet.context().operationRef(),
+            packet.correlation().flowId(), packet.type().name(), Json.write(PacketJson.enc(packet)),
+            completion == null ? RequestRepository.OperationStatus.PENDING_DISPATCH : RequestRepository.OperationStatus.LOCAL_DONE,
+            completion == null ? null : Json.write(PacketJson.enc(completion)), dispatchAttempts,
+            null, clock.instant(), admission.identitySubjectKind(),
+            admission.identitySubjectKey(), admission.identityBindingRevision()));
     }
 
     private String boundTarget(String tenant, String workspace, String scopeRef) {

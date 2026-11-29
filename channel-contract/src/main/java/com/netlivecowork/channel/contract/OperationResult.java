@@ -8,7 +8,7 @@ import java.util.List;
  */
 public sealed interface OperationResult permits OperationResult.SessionCreate, OperationResult.InputSubmit, OperationResult.SessionList,
     OperationResult.SessionGet, OperationResult.SessionResume, OperationResult.SessionSelect, OperationResult.TaskGet, OperationResult.TaskCancel,
-    OperationResult.SelectionGet, OperationResult.WorkspaceList, OperationResult.WorkspaceSelect, OperationResult.InteractionRespond, OperationResult.SubscriptionCreate, OperationResult.SubscriptionRemove {
+    OperationResult.SelectionGet, OperationResult.WorkspaceList, OperationResult.WorkspaceSelect, OperationResult.InteractionRespond {
 
     CommandType type();
 
@@ -111,28 +111,6 @@ public sealed interface OperationResult permits OperationResult.SessionCreate, O
         @Override
         public CommandType type() {
             return CommandType.INTERACTION_RESPOND;
-        }
-    }
-
-    record SubscriptionCreate(String subscriptionRef) implements OperationResult {
-        public SubscriptionCreate {
-            Producer.requireText(subscriptionRef, "subscriptionRef");
-        }
-
-        @Override
-        public CommandType type() {
-            return CommandType.SUBSCRIPTION_CREATE;
-        }
-    }
-
-    record SubscriptionRemove(String subscriptionRef) implements OperationResult {
-        public SubscriptionRemove {
-            Producer.requireText(subscriptionRef, "subscriptionRef");
-        }
-
-        @Override
-        public CommandType type() {
-            return CommandType.SUBSCRIPTION_REMOVE;
         }
     }
 }

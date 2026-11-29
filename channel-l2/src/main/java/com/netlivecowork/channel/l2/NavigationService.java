@@ -13,14 +13,15 @@ final class NavigationService {
     private final GrantService grants; private final BackendDispatcher dispatcher;
     NavigationService(Db db, DirectoryRepository directory, GrantService grants, BackendDispatcher dispatcher) {
         this.db=db;this.directory=directory;this.grants=grants;this.dispatcher=dispatcher;
-        db.ddl("CREATE TABLE IF NOT EXISTS l2_creation_workspaces(tenant TEXT,deployment TEXT,principal TEXT,ref TEXT,label TEXT,PRIMARY KEY(tenant,deployment,principal,ref))",
-            "CREATE TABLE IF NOT EXISTS l2_navigation_catalog(target_ref TEXT PRIMARY KEY, workspace_ref TEXT, summary_json TEXT NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS l2_navigation_lists(scope_ref TEXT NOT NULL, kind TEXT NOT NULL, items_json TEXT NOT NULL, PRIMARY KEY(scope_ref,kind))");
+    }
+    private static String workspaceKey(String tenant, String deployment, String principal) {
+        return tenant + "\u0000" + deployment + "\u0000" + principal;
     }
     List<SessionSummary> read(EntryConfig entry, String caller, String target) {
         var allowed=dispatcher.creationWorkspaces(entry,caller);
-        db.tx(c->{db.update("DELETE FROM l2_creation_workspaces WHERE tenant=? AND deployment=? AND principal=?",entry.tenantRef(),entry.workspaceRef(),caller);
-            for(var w:allowed)db.update("INSERT INTO l2_creation_workspaces VALUES(?,?,?,?,?)",entry.tenantRef(),entry.workspaceRef(),caller,w.sessionWorkspaceRef(),w.label());return null;});
+        String key = workspaceKey(entry.tenantRef(), entry.workspaceRef(), caller);
+        db.tx(c->{db.update("DELETE FROM l2_kv_store WHERE kind='NAV_WS' AND k1=?", key);
+            for(var w:allowed)db.update("INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('NAV_WS',?,?,'',0,NULL,?,NULL)",key,w.sessionWorkspaceRef(),w.label());return null;});
         var result=new ArrayList<SessionSummary>();
         for(var row:directory.targets(entry.tenantRef(),entry.workspaceRef())) {
             if (target!=null&&!target.equals(row.targetRef())) continue;
@@ -32,11 +33,11 @@ final class NavigationService {
         return List.copyOf(result);
     }
     void ensureSource(EntryConfig entry, String caller, String target) {
-        if (db.queryOne("SELECT target_ref FROM l2_navigation_catalog WHERE target_ref=?", r -> r.getString(1), target) == null)
+        if (db.queryOne("SELECT k1 FROM l2_kv_store WHERE kind='NAV_CAT' AND k1=? AND k2='' AND k3=''", r -> r.getString(1), target) == null)
             rememberSource(dispatcher.readSession(entry, caller, target));
     }
     private void rememberSource(SessionSummary item) {
-        db.update("INSERT INTO l2_navigation_catalog VALUES(?,?,?) ON CONFLICT(target_ref) DO UPDATE SET workspace_ref=excluded.workspace_ref,summary_json=excluded.summary_json",
+        db.update("INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('NAV_CAT',?,'','',0,?,?,NULL) ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET meta=excluded.meta,payload=excluded.payload",
             item.targetRef(),item.workspace()==null?null:item.workspace().sessionWorkspaceRef(),Json.write(PacketJson.enc(item)));
     }
     List<SessionSummary> authorized(EntryConfig entry,String caller,List<SessionSummary> items) {
@@ -45,14 +46,14 @@ final class NavigationService {
     Set<String> visibleWorkspaces(String tenant,String workspace,String entryRef,String caller) {
         var result=new HashSet<String>();
         for(var target:directory.targets(tenant,workspace)) if(grants.canAct(tenant,workspace,entryRef,caller,target.targetRef(),"target.read")) {
-            String ref=db.queryOne("SELECT workspace_ref FROM l2_navigation_catalog WHERE target_ref=?",r->r.getString(1),target.targetRef());
+            String ref=db.queryOne("SELECT meta FROM l2_kv_store WHERE kind='NAV_CAT' AND k1=? AND k2='' AND k3=''",r->r.getString(1),target.targetRef());
             if(ref!=null)result.add(ref);
         }
         result.addAll(creationWorkspaces(tenant,workspace,entryRef,caller).stream().map(SessionWorkspace::sessionWorkspaceRef).toList());
         return result;
     }
     private List<SessionWorkspace> creationWorkspaces(String tenant,String workspace,String entryRef,String caller) {
-        return db.query("SELECT ref,label FROM l2_creation_workspaces WHERE tenant=? AND deployment=? AND principal=?",r->new SessionWorkspace(r.getString(1),r.getString(2),true),tenant,workspace,caller).stream()
+        return db.query("SELECT k2,payload FROM l2_kv_store WHERE kind='NAV_WS' AND k1=?",r->new SessionWorkspace(r.getString(1),r.getString(2),true),workspaceKey(tenant,workspace,caller)).stream()
             .filter(w -> grants.canCreateInWorkspace(entryRef, w.sessionWorkspaceRef())).toList();
     }
     NavigationSelection selection(EntryConfig entry,String scope,String caller,List<SessionSummary> items) {
@@ -110,7 +111,7 @@ final class NavigationService {
         return new OperationResult.WorkspaceSelect(snapshot(entry,scope));
     }
     void remember(String scope,String kind,List<String> refs) {
-        if(scope!=null)db.update("INSERT INTO l2_navigation_lists VALUES(?,?,?) ON CONFLICT(scope_ref,kind) DO UPDATE SET items_json=excluded.items_json",scope,kind,Json.write(Json.mapper().valueToTree(refs)));
+        if(scope!=null)db.update("INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('NAV_LIST',?,?,'',0,NULL,?,NULL) ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET payload=excluded.payload",scope,kind,Json.write(Json.mapper().valueToTree(refs)));
     }
     static ChannelContractException conflict() {return new ChannelContractException(ChannelErrorCode.BINDING_CONFLICT,"Selection changed; query current selection and choose again");}
 }

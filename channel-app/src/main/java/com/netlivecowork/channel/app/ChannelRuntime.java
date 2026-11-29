@@ -11,9 +11,7 @@ import com.netlivecowork.channel.contract.port.ApplicationIntakePort;
 import com.netlivecowork.channel.infra.Db;
 import com.netlivecowork.channel.l1.L1Registry;
 import com.netlivecowork.channel.l1.fake.FakeAdapterFactory;
-import com.netlivecowork.channel.l1.qq.QqAdapterFactory;
 import com.netlivecowork.channel.l1.web.WebAdapterFactory;
-import com.netlivecowork.channel.l1.weixin.WeixinAdapterFactory;
 import com.netlivecowork.channel.l2.L2Module;
 import com.netlivecowork.channel.l2.L2Settings;
 import com.netlivecowork.channel.l2.SecretBox;
@@ -82,8 +80,7 @@ public final class ChannelRuntime implements AutoCloseable {
     public static ChannelRuntime create(ChannelProperties properties) {
         Db db = Db.file(Path.of(properties.dataFile()));
         Clock clock = Clock.systemUTC();
-        L1Registry l1 = new L1Registry(List.of(new WeixinAdapterFactory(), new QqAdapterFactory(), new WebAdapterFactory(),
-            new FakeAdapterFactory()));
+        L1Registry l1 = new L1Registry(List.of(new WebAdapterFactory(), new FakeAdapterFactory()));
         SecretBox secretBox = SecretBox.fromEnvironment("CHANNEL_MASTER_KEY", properties.masterKeyId());
 
         // L3 需要把已验证事件转交 L2，而 L2 需要 L3 的访问端口：用委托切断构造环。

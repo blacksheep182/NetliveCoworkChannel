@@ -18,18 +18,6 @@ final class BackendProtocol {
     private final Db db;
     BackendProtocol(BackendTransport client, BackendIdentityResolver identities, Clock clock, Db db) {
         this.client = client; this.identities = identities; this.clock = clock; this.db = db;
-        db.ddl("""
-            CREATE TABLE IF NOT EXISTS backend_request_bindings(
-              operation_ref TEXT PRIMARY KEY, tenant_ref TEXT NOT NULL, workspace_ref TEXT NOT NULL,
-              principal_ref TEXT NOT NULL, request_digest TEXT NOT NULL, sink_ref TEXT NOT NULL,
-              backend_id TEXT NOT NULL, client_id TEXT NOT NULL, accepted_receipt TEXT NOT NULL)
-            """);
-        if (!db.query("PRAGMA table_info(backend_request_bindings)", rs -> rs.getString("name"))
-                .contains("sink_revision")) {
-            db.ddl("ALTER TABLE backend_request_bindings ADD COLUMN sink_revision INTEGER NOT NULL DEFAULT 0");
-        }
-        if(!db.query("PRAGMA table_info(backend_request_bindings)",rs->rs.getString("name")).contains("interaction_ref"))
-            db.ddl("ALTER TABLE backend_request_bindings ADD COLUMN interaction_ref TEXT");
     }
     BackendIdentityResolver.Registration registration(BackendService service) {
         var r = identities.registration(service.serviceRef());
@@ -125,14 +113,15 @@ final class BackendProtocol {
     }
     void bind(Dispatch row, TrustedCall call, Authorized auth, String sink, ReceiptPacket accepted) {
         Long registeredRevision = db.queryOne("SELECT revision FROM event_sink_registrations WHERE sink_ref=? AND service_ref=?",
-            rs -> rs.getLong(1),sink,row.serviceRef());
+            rs -> rs.getLong(1), sink, row.serviceRef());
         db.update("""
-            INSERT OR IGNORE INTO backend_request_bindings(operation_ref,tenant_ref,workspace_ref,principal_ref,
-              request_digest,sink_ref,backend_id,client_id,accepted_receipt,sink_revision) VALUES(?,?,?,?,?,?,?,?,?,?)
-            """,row.operationRef(),call.tenantRef(),call.workspaceRef(),call.principalRef(),auth.digest(),sink,
-            registrationFor(row).backendId(),registrationFor(row).clientId(),ReceiptCodec.encode(accepted),
-            registeredRevision == null ? 0L : registeredRevision);
-        String digest = binding(row.operationRef(),call,"request_digest");
+            UPDATE dispatches SET tenant_ref=?, workspace_ref=?, principal_ref=?, request_digest=?,
+              sink_ref=?, backend_id=?, client_id=?, accepted_receipt=?, sink_revision=?
+            WHERE operation_ref=? AND request_digest IS NULL
+            """, call.tenantRef(), call.workspaceRef(), call.principalRef(), auth.digest(), sink,
+            registrationFor(row).backendId(), registrationFor(row).clientId(), ReceiptCodec.encode(accepted),
+            registeredRevision == null ? 0L : registeredRevision, row.operationRef());
+        String digest = binding(row.operationRef(), call, "request_digest");
         require(auth.digest().equals(digest), "original execution identity or request changed");
     }
     // Registration is persisted at first acceptance boundary; lookup never silently switches backend/client.
@@ -142,13 +131,13 @@ final class BackendProtocol {
         return r;
     }
     private String binding(String operationRef, TrustedCall call, String column) {
-        return db.queryOne("SELECT " + column + " FROM backend_request_bindings WHERE operation_ref=?"
-            + " AND tenant_ref=? AND workspace_ref=? AND principal_ref=?",rs -> rs.getString(1),operationRef,
-            call.tenantRef(),call.workspaceRef(),call.principalRef());
+        return db.queryOne("SELECT " + column + " FROM dispatches WHERE operation_ref=?"
+            + " AND tenant_ref=? AND workspace_ref=? AND principal_ref=?", rs -> rs.getString(1), operationRef,
+            call.tenantRef(), call.workspaceRef(), call.principalRef());
     }
 
-    void bindInteraction(String operation,String interaction) {
-        db.update("UPDATE backend_request_bindings SET interaction_ref=? WHERE operation_ref=? AND (interaction_ref IS NULL OR interaction_ref=?)",interaction,operation,interaction);
+    void bindInteraction(String operation, String interaction) {
+        db.update("UPDATE dispatches SET interaction_ref=? WHERE operation_ref=? AND (interaction_ref IS NULL OR interaction_ref=?)", interaction, operation, interaction);
     }
 
     OperationLookup lookupInteraction(BackendService service,TargetRegistration target,Dispatch row,TrustedCall call,DispatchStore dispatches)

@@ -33,7 +33,7 @@ class WebAdapterTest {
         assertEquals(com.netlivecowork.channel.contract.adapter.AdapterCapabilities.HistoryAccess.FULL,
             factory.describe().capabilities().historyAccess());
         assertEquals(com.netlivecowork.channel.contract.adapter.AdapterCapabilities.HistoryAccess.SUMMARY,
-            new com.netlivecowork.channel.l1.weixin.WeixinAdapterFactory().describe().capabilities().historyAccess());
+            new com.netlivecowork.channel.l1.fake.FakeAdapterFactory().describe().capabilities().historyAccess());
         for(String value:List.of("none","summary","full")) {
             var config=(ObjectNode)settings();config.put("historyAccess",value);
             assertTrue(factory.validateConfig(new AdapterConfig(1,config,List.of())).valid());

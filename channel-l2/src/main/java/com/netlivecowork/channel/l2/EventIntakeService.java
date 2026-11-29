@@ -35,7 +35,6 @@ import com.netlivecowork.channel.infra.Ids;
 import com.netlivecowork.channel.l2.store.DeliveryRepository;
 import com.netlivecowork.channel.l2.store.DirectoryRepository;
 import com.netlivecowork.channel.l2.store.EventRepository;
-import com.netlivecowork.channel.l2.store.RegistrationRepository;
 import com.netlivecowork.channel.l2.store.RequestRepository;
 import java.time.Clock;
 import java.time.Instant;
@@ -64,13 +63,11 @@ public final class EventIntakeService implements ApplicationIntakePort {
     private final EventRepository events;
     private final DeliveryRepository deliveries;
     private final com.netlivecowork.channel.contract.port.BackendAccessPort backend;
-    private final com.netlivecowork.channel.l2.store.RegistrationRepository registrations;
 
     public EventIntakeService(Db db, Clock clock, L2Settings settings, DirectoryRepository directory,
                               RequestRepository requests, EventRepository events,
                               DeliveryRepository deliveries,
-                              com.netlivecowork.channel.contract.port.BackendAccessPort backend,
-                              com.netlivecowork.channel.l2.store.RegistrationRepository registrations) {
+                              com.netlivecowork.channel.contract.port.BackendAccessPort backend) {
         this.db = db;
         this.clock = clock;
         this.settings = settings;
@@ -79,7 +76,6 @@ public final class EventIntakeService implements ApplicationIntakePort {
         this.events = events;
         this.deliveries = deliveries;
         this.backend = backend;
-        this.registrations = registrations;
     }
 
     @Override
@@ -162,20 +158,24 @@ public final class EventIntakeService implements ApplicationIntakePort {
             return CompletableFuture.completedFuture(IntakeAck.rejected(ChannelError.of(
                 ChannelErrorCode.REQUEST_NOT_FOUND, "unknown operation for this receipt")));
         }
-        RequestRepository.ReceiptSave saved = requests.saveReceipt(receipt.packetId(), operationRef,
-            inbox.packetId(), Digests.sha256(Json.write(PacketJson.enc(receipt))), Json.write(PacketJson.enc(receipt)));
-        if (saved.conflict()) {
-            return CompletableFuture.completedFuture(IntakeAck.rejected(ChannelError.of(
-                ChannelErrorCode.REQUEST_CONFLICT,
-                "receipt packet id was already used by another operation")));
-        }
-        if (saved.applied()) {
-            return CompletableFuture.completedFuture(IntakeAck.ok());
-        }
-        // 已落盘但投影未完成（进程在落盘后、投影前退出）：重投时继续投影，而不是直接当作重复忽略。
-        applyReceipt(operationRef, inbox, receipt);
-        requests.markReceiptApplied(receipt.packetId());
-        return CompletableFuture.completedFuture(IntakeAck.ok());
+        String serialized = Json.write(PacketJson.enc(receipt));
+        String digest = Digests.sha256(serialized);
+        IntakeAck ack = db.tx(connection -> {
+            RequestRepository.ReceiptSave saved = requests.saveReceipt(receipt.packetId(), operationRef,
+                inbox.packetId(), digest, serialized);
+            if (saved.conflict()) {
+                return IntakeAck.rejected(ChannelError.of(
+                    ChannelErrorCode.REQUEST_CONFLICT,
+                    "receipt packet id was already used by another operation"));
+            }
+            if (saved.applied()) {
+                return IntakeAck.ok();
+            }
+            applyReceipt(operationRef, inbox, receipt);
+            requests.markReceiptApplied(receipt.packetId());
+            return IntakeAck.ok();
+        });
+        return CompletableFuture.completedFuture(ack);
     }
 
     private void applyReceipt(String operationRef, RequestRepository.InboxRow inbox, ReceiptPacket receipt) {
@@ -418,9 +418,12 @@ public final class EventIntakeService implements ApplicationIntakePort {
                 RequestRepository.InteractionRow row = requests.ensureInteraction(tenant, workspace, targetRef,
                     taskRef, flowId, interaction.backendInteractionId(), interaction.revision(), promptJson,
                     interaction.expiresAt(), null, null, null);
-                // 后端只认自己的事项 ID：映射意图与规范化同事务落库，提交后由泵调用 L3（INV-59、61）。
-                registrations.enqueue(RegistrationRepository.KIND_INTERACTION, targetRef, row.interactionRef(),
-                    interaction.backendInteractionId(), interaction.revision(), null);
+                // 单进程同库下直接同步登记内部交互引用到 L3，避免独立泵轮询与竞态（INV-59、61）。
+                if (backend != null) {
+                    backend.registerInteraction(row.interactionRef(), targetRef,
+                        interaction.backendInteractionId(), interaction.revision())
+                        .toCompletableFuture().join();
+                }
                 yield new EventPayload.InteractionRequired(new InteractionRequiredPayload(row.interactionRef(),
                     row.revision(), row.expiresAt(), interaction.prompt()));
             }
@@ -507,10 +510,10 @@ public final class EventIntakeService implements ApplicationIntakePort {
         for (com.netlivecowork.channel.contract.BackendFileGrant grant : grants) {
             String fileRef = directory.ensureFile(tenant, workspace, targetRef, grant.backendFileId(),
                 grant.metadata());
-            String payload = Json.write(Json.obj().put("name", grant.metadata().name())
-                .put("mediaType", grant.metadata().mediaType()).put("sizeBytes", grant.metadata().sizeBytes()));
-            registrations.enqueue(RegistrationRepository.KIND_FILE, targetRef, fileRef, grant.backendFileId(),
-                0L, payload);
+            if (backend != null) {
+                backend.registerFile(fileRef, targetRef, grant.backendFileId(), grant.metadata())
+                    .toCompletableFuture().join();
+            }
             refs.add(fileRef);
         }
         return refs;
@@ -539,23 +542,6 @@ public final class EventIntakeService implements ApplicationIntakePort {
                 .relations.add(new DeliveryRepository.RelationRow(null,
                     DeliveryRepository.RelationType.REPLY, relation.relationId(), 1L,
                     relation.authorizedBy(), true));
-        }
-        List<DeliveryRepository.SubscriptionRow> subscriptions = new ArrayList<>(
-            deliveries.subscriptionsForResource("task", taskRef == null ? "" : taskRef));
-        if (packet.context().targetRef() != null) {
-            subscriptions.addAll(deliveries.subscriptionsForResource("session", packet.context().targetRef()));
-        }
-        for (DeliveryRepository.SubscriptionRow subscription : subscriptions) {
-            if (!subscription.eventTypes().contains(packet.type().name())) {
-                continue;
-            }
-            plans.computeIfAbsent(key(subscription.entryRef(), subscription.destinationRef(),
-                    subscription.destinationRevision()),
-                ignored -> new DeliveryPlan(subscription.entryRef(), subscription.destinationRef(),
-                    subscription.destinationRevision()))
-                .relations.add(new DeliveryRepository.RelationRow(null,
-                    DeliveryRepository.RelationType.SUBSCRIPTION, subscription.subscriptionRef(),
-                    subscription.generation(), subscription.subscriberRef(), true));
         }
         DeliveryPlan observedPlan = null;
         if (observed != null) {
@@ -609,7 +595,7 @@ public final class EventIntakeService implements ApplicationIntakePort {
             if(descriptor==null || descriptor.capabilities().delivery()==null || descriptor.capabilities().delivery().completionNotice()==com.netlivecowork.channel.contract.adapter.AdapterCapabilities.CompletionNotice.NONE)
                 return new ChannelDelivery.Presentation(target.label());
         }
-        var nav=db.queryOne("SELECT summary_json FROM l2_navigation_catalog WHERE target_ref=?",r->Json.read(r.getString(1)),target.targetRef());
+        var nav=db.queryOne("SELECT payload FROM l2_kv_store WHERE kind='NAV_CAT' AND k1=? AND k2='' AND k3=''",r->Json.read(r.getString(1)),target.targetRef());
         String summary=null;
         if(packet.context().operationRef()!=null) {
             var input=requests.inboxByOperation(packet.context().operationRef());
@@ -627,11 +613,6 @@ public final class EventIntakeService implements ApplicationIntakePort {
             ?new ChannelDelivery.Notification("task_" + terminal.wire(),plan.relations.stream().anyMatch(r->r.type()==DeliveryRepository.RelationType.REPLY)?"request_reply":
                 (sessionSubscription ? "session_subscription" : "task_subscription"),new ChannelDelivery.Navigation("open_source_session")):null;
         return new ChannelDelivery.Presentation(target.label(),source,notice);
-    }
-
-    private String sourceLabel(DirectoryRepository.TargetRow target, String taskRef) {
-        String label = target.label();
-        return taskRef == null ? label : label + " · " + taskRef;
     }
 
     private List<ChannelDelivery.Action> actionsFor(EventPacket packet, DeliveryPlan plan) {

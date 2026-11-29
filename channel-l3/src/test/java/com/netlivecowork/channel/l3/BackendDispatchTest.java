@@ -19,8 +19,6 @@ import com.netlivecowork.channel.contract.OperationLookup;
 import com.netlivecowork.channel.contract.OperationResult;
 import com.netlivecowork.channel.contract.ReceiptPacket;
 import com.netlivecowork.channel.contract.ReceiptPayload;
-import com.netlivecowork.channel.contract.SessionWatch;
-import com.netlivecowork.channel.contract.SessionWatchRequest;
 import com.netlivecowork.channel.infra.Db;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -41,7 +39,7 @@ class BackendDispatchTest {
         try(TestBackend backend=new TestBackend(call->{
                 String key=com.netlivecowork.channel.contract.json.Json.text(
                     com.netlivecowork.channel.contract.json.Json.read(call.body()),"request_key");
-                String digest=db.queryOne("SELECT request_digest FROM backend_request_bindings WHERE operation_ref=?",
+                String digest=db.queryOne("SELECT request_digest FROM dispatches WHERE operation_ref=?",
                     rs->rs.getString(1),"op-resume");
                 return TestBackend.Response.json(200,"{\"request_key\":\""+key+"\",\"status\":\"accepted\",\"request_digest\":\""+digest+"\"}");
              });L3Module module=module(TestFixtures.settings(),backend,db)) {
@@ -68,7 +66,7 @@ class BackendDispatchTest {
                         com.netlivecowork.channel.contract.json.Json.read(call.body()),"request_key");
                 if("GET".equals(call.method()))
                     key=call.path().substring(call.path().lastIndexOf('/')+1);
-                String digest=db.queryOne("SELECT request_digest FROM backend_request_bindings WHERE operation_ref=?",
+                String digest=db.queryOne("SELECT request_digest FROM dispatches WHERE operation_ref=?",
                     rs->rs.getString(1),"op-resume-unknown");
                 String status="POST".equals(call.method())?"unknown":"accepted";
                 return TestBackend.Response.json(200,"{\"request_key\":\""+key+"\",\"status\":\""+status
@@ -299,41 +297,6 @@ class BackendDispatchTest {
     }
 
     @Test
-    void sessionWatchUnsupportedWhenCapabilityDisabled() throws Exception {
-        Db db = TestFixtures.db(tempDir);
-        try (TestBackend backend = new TestBackend(call -> TestBackend.Response.status(200));
-             L3Module module = module(TestFixtures.settings(), backend, db)) {
-            SessionWatch watch = module.access().ensureSessionWatch(new SessionWatchRequest("watch-1",
-                TestFixtures.TENANT, TestFixtures.WORKSPACE, TestFixtures.TARGET,
-                Set.of(EventType.MESSAGE_READY), TestFixtures.SINK, null)).toCompletableFuture().get();
-
-            assertFalse(watch.supported());
-            assertEquals(ChannelErrorCode.UNSUPPORTED_CAPABILITY.name(), watch.error().code());
-            assertEquals(0, backend.callCount());
-        }
-    }
-
-    @Test
-    void sessionWatchRegistersOnceAndIsIdempotent() throws Exception {
-        Db db = TestFixtures.db(tempDir);
-        try (TestBackend backend = new TestBackend(call -> TestBackend.Response.json(200,
-                "{\"watch_ref\":\"bw-1\",\"start_boundary\":\"seq-7\"}"));
-             L3Module module = module(TestFixtures.settings(2_000L, 2, false, true), backend, db)) {
-            SessionWatchRequest request = new SessionWatchRequest("watch-2", TestFixtures.TENANT,
-                TestFixtures.WORKSPACE, TestFixtures.TARGET, Set.of(EventType.MESSAGE_READY), TestFixtures.SINK,
-                null);
-            SessionWatch first = module.access().ensureSessionWatch(request).toCompletableFuture().get();
-            SessionWatch second = module.access().ensureSessionWatch(request).toCompletableFuture().get();
-
-            assertTrue(first.supported());
-            assertEquals("bw-1", first.watchRef());
-            assertEquals("seq-7", second.startBoundary());
-            assertEquals(1, backend.callCount());
-            assertTrue(backend.lastCall().body().contains("\"event_sink_ref\":\"sink-1\""));
-        }
-    }
-
-    @Test
     void pendingInteractionIsActionableNotAnIdempotencyConflict() throws Exception {
         assertStateRejection("INTERACTION_PENDING", "CoWork");
     }
@@ -435,7 +398,7 @@ class BackendDispatchTest {
         Db db=TestFixtures.db(tempDir);
         try(TestBackend backend=new TestBackend(call->{
             var body=com.netlivecowork.channel.contract.json.Json.read(call.body());
-            String digest=TestFixtures.scalar(db,"SELECT request_digest FROM backend_request_bindings WHERE operation_ref=?","op-structured");
+            String digest=TestFixtures.scalar(db,"SELECT request_digest FROM dispatches WHERE operation_ref=?","op-structured");
             return TestBackend.Response.json(200,"{\"request_key\":\""+body.path("request_key").asText()+"\",\"status\":\"applied\",\"request_digest\":\""+digest+"\",\"source_event_id\":\"decision-1\"}");
         });L3Module module=module(TestFixtures.settings(),backend,db)) {
             backend.interactions=true;module.registerInteraction("interaction-safe",TestFixtures.TARGET,"backend-hit-safe",10L);

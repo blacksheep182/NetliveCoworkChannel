@@ -165,4 +165,42 @@ class PacketJsonTest {
                     com.netlivecowork.channel.contract.ReceiptPayload.AcceptedBy.AGENT)));
         assertTrue(failure.getMessage().contains("causationId"));
     }
+
+    @Test
+    void oversizedLongDuplicateKeysAndOverflowPageLimitAreRejected() {
+        var overflow = Json.read("{\"revision\":9223372036854775808}");
+        assertEquals(ChannelErrorCode.INVALID_ARGUMENT,
+            assertThrows(ChannelContractException.class, () -> Json.reqLong(overflow, "revision")).code());
+        assertEquals(ChannelErrorCode.INVALID_ARGUMENT,
+            assertThrows(ChannelContractException.class, () -> Json.optLong(overflow, "revision", 0L)).code());
+        assertEquals(ChannelErrorCode.INVALID_ARGUMENT,
+            assertThrows(ChannelContractException.class, () -> Json.read("{\"a\":1,\"a\":2}")).code());
+        var bigLimit = Json.read("{\"limit\":3000000000}");
+        assertEquals(ChannelErrorCode.INVALID_ARGUMENT,
+            assertThrows(ChannelContractException.class, () -> PacketJson.decPage(bigLimit)).code());
+    }
+
+    @Test
+    void sessionCreateCommandRoundTripsStrictly() {
+        CommandPacket packet = new CommandPacket("1", "cmd-create-1", CommandType.SESSION_CREATE, NOW,
+            Correlation.of("flow-create-1"), new PacketContext("tenant-1", "workspace-1", null, "op-create-1", null),
+            L2, Actor.of("caller-1"), new CommandPayload.SessionCreate("ws-1", "hello", 3L));
+        CommandPacket decoded = PacketJson.decCommand(Json.write(PacketJson.enc(packet)));
+        assertEquals(packet, decoded);
+    }
+
+    @Test
+    void rejectsDeeplyNestedJsonExceedingStreamReadConstraints() {
+        StringBuilder deep = new StringBuilder();
+        for (int i = 0; i < 80; i++) {
+            deep.append("{\"a\":");
+        }
+        deep.append("1");
+        for (int i = 0; i < 80; i++) {
+            deep.append("}");
+        }
+        ChannelContractException ex = assertThrows(ChannelContractException.class,
+            () -> Json.read(deep.toString()));
+        assertEquals(ChannelErrorCode.INVALID_ARGUMENT, ex.code());
+    }
 }

@@ -25,8 +25,6 @@ import com.netlivecowork.channel.contract.QuestionAnswer;
 import com.netlivecowork.channel.contract.ReceiptPacket;
 import com.netlivecowork.channel.contract.ReceiptPayload;
 import com.netlivecowork.channel.contract.SessionSummary;
-import com.netlivecowork.channel.contract.SessionWatch;
-import com.netlivecowork.channel.contract.SessionWatchRequest;
 import com.netlivecowork.channel.contract.TargetSummary;
 import com.netlivecowork.channel.contract.TaskStatus;
 import com.netlivecowork.channel.contract.TrustedCall;
@@ -75,14 +73,13 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
     private final InteractionStore interactions;
     private EventIngestService interactionEvents;
     void bindInteractionEvents(EventIngestService value) { interactionEvents=value; }
-    private final SessionWatchStore watches;
     private final BackendTransport client;
     private final TargetResolver resolver;
     private final Executor executor;
     private final String owner;
     private final Duration lease;
     BackendAccessService(Db db, Clock clock, L3Settings settings, BackendRegistry registry,
-                         DispatchStore dispatches, InteractionStore interactions, SessionWatchStore watches,
+                         DispatchStore dispatches, InteractionStore interactions,
                          BackendTransport client, Executor executor, BackendProtocol protocol) {
         this.protocol = protocol;
         this.creation = protocol.creationBackend(registry,settings.sinkRef());
@@ -91,7 +88,6 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
         this.registry = registry;
         this.dispatches = dispatches;
         this.interactions = interactions;
-        this.watches = watches;
         this.client = client;
         this.resolver = new TargetResolver(registry);
         this.executor = executor;
@@ -347,14 +343,6 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                     ReceiptPacket receipt = receipt(command, new ReceiptPayload.Completed(
                         new OperationResult.InteractionRespond(
                             ((CommandPayload.InteractionRespond) command.payload()).payload().interactionRef())));
-                    dispatches.recordAccepted(operationRef, receipt);
-                    yield CommandOutcome.accepted(operationRef, receipt);
-                }
-                case TASK_CANCEL -> {
-                    // 受理不等于已取消：仅当响应体明确给出状态时才采用，否则 UNKNOWN（INV-24）。
-                    TaskStatus taskStatus = TaskStatus.parse(field(reply, "status"));
-                    ReceiptPacket receipt = receipt(command, new ReceiptPayload.Completed(
-                        new OperationResult.TaskCancel(command.context().taskRef(), taskStatus)));
                     dispatches.recordAccepted(operationRef, receipt);
                     yield CommandOutcome.accepted(operationRef, receipt);
                 }
@@ -659,101 +647,6 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
         },executor);
     }
 
-    // ---- session watch --------------------------------------------------------------
-
-    @Override
-    public CompletionStage<SessionWatch> ensureSessionWatch(SessionWatchRequest request) {
-        return CompletableFuture.supplyAsync(() -> ensureWatch(request), executor);
-    }
-
-    private SessionWatch ensureWatch(SessionWatchRequest request) {
-        if (!settings.sessionWatchSupported()) {
-            return SessionWatch.unsupported(ChannelErrorCode.UNSUPPORTED_CAPABILITY.error(
-                "session-level event watch is not supported by this deployment"));
-        }
-        TargetResolver.Resolved resolved = resolver.resolve(request.targetRef(), request.tenantRef(),
-            request.workspaceRef());
-        SessionWatchStore.Row existing = watches.find(request.requestKey());
-        if (existing != null && !existing.sameParameters(request, resolved.target().sessionId())) {
-            throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT,
-                "watch requestKey was first registered with different parameters");
-        }
-        if (existing != null && existing.watchRef() != null) {
-            return SessionWatch.active(existing.watchRef(), existing.startBoundary());
-        }
-        if (existing == null) {
-            watches.savePending(request, resolved.target().targetRef(), resolved.service().serviceRef(),
-                resolved.target().sessionId());
-        }
-        ObjectNode body = Json.obj()
-            .put("request_key", request.requestKey())
-            .put("event_sink_ref", request.sinkRef());
-        var eventTypes = body.putArray("event_types");
-        SessionWatchStore.Row.wireTypes(request.eventTypes()).forEach(eventTypes::add);
-        if (request.resumeCursor() != null) {
-            body.put("resume_cursor", request.resumeCursor());
-        }
-        PythonBackendClient.Reply reply;
-        try {
-            reply = client.post(resolved.service(), PythonBackendClient.fill(settings.endpoints().watch(),
-                "sessionId", resolved.target().sessionId()), Json.write(body));
-        } catch (IOException e) {
-            // 登记结果未知：调用方按 pending 记录，用原请求键恢复（INV-65）。
-            throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,
-                "session watch registration outcome is unknown");
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,
-                "session watch registration was interrupted");
-        }
-        if (reply.success()) {
-            String watchRef = firstField(reply, "watch_ref", "watchRef", "watch_id");
-            if (watchRef == null) {
-                throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,
-                    "backend accepted the watch without a registration reference");
-            }
-            String boundary = firstField(reply, "start_boundary", "startBoundary", "cursor");
-            watches.recordActive(request.requestKey(), watchRef, boundary);
-            return SessionWatch.active(watchRef, boundary);
-        }
-        if (reply.status() >= 400 && reply.status() < 500) {
-            watches.recordUnsupported(request.requestKey());
-            return SessionWatch.unsupported(ChannelErrorCode.UNSUPPORTED_CAPABILITY.error(
-                "backend rejected session watch registration with HTTP " + reply.status()));
-        }
-        throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,
-            "backend watch registration failed with HTTP " + reply.status());
-    }
-
-    @Override
-    public CompletionStage<Void> removeSessionWatch(String watchRef) {
-        return CompletableFuture.supplyAsync(() -> {
-            SessionWatchStore.Row row = watches.findByWatchRef(watchRef);
-            if (row == null) {
-                return null;
-            }
-            BackendService service = expectedService(row.serviceRef());
-            try {
-                PythonBackendClient.Reply reply = client.delete(service,
-                    PythonBackendClient.fill(settings.endpoints().watchRemove(), "sessionId", row.sessionId(),
-                        "watchRef", watchRef));
-                if (!reply.success() && reply.status() != 404) {
-                    throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,
-                        "backend watch removal failed with HTTP " + reply.status());
-                }
-            } catch (IOException e) {
-                throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,
-                    "backend watch removal outcome is unknown");
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,
-                    "backend watch removal was interrupted");
-            }
-            watches.remove(row.requestKey());
-            return null;
-        }, executor);
-    }
-
     // ---- files ----------------------------------------------------------------------
 
     @Override
@@ -821,70 +714,9 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                 yield new Prepared(PythonBackendClient.fill(settings.endpoints().submit(), "sessionId",
                     resolved.target().sessionId()), Json.write(body));
             }
-            case TASK_CANCEL -> {
-                String taskRef = command.context().taskRef();
-                if (taskRef == null) {
-                    throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
-                        "task.cancel requires context.taskRef");
-                }
-                if (!resolved.target().supports("task.cancel")) {
-                    // 现有后端 interrupt 是软暂停，不能冒充真实取消（INV-24）。
-                    throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,
-                        "target does not support real task cancellation");
-                }
-                ObjectNode body = Json.obj().put("request_key", row.requestKey()).put("task_ref", taskRef);
-                String reason = ((CommandPayload.TaskCancel) command.payload()).reason();
-                if (reason != null) {
-                    body.put("reason", reason);
-                }
-                yield new Prepared(PythonBackendClient.fill(settings.endpoints().taskCancel(), "sessionId",
-                    resolved.target().sessionId(), "taskRef", taskRef), Json.write(body));
-            }
-            case INTERACTION_RESPOND -> interactionRequest(command, resolved);
             default -> throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
                 command.type().wire() + " is not a backend write command");
         };
-    }
-
-    private Prepared interactionRequest(CommandPacket command, TargetResolver.Resolved resolved) {
-        CommandPayload.InteractionRespond respond = (CommandPayload.InteractionRespond) command.payload();
-        InteractionStore.Mapping mapping = interactions.find(respond.payload().interactionRef());
-        if (mapping == null) {
-            throw new ChannelContractException(ChannelErrorCode.INTERACTION_STALE,
-                "interactionRef is not mapped to a backend interaction");
-        }
-        if (!mapping.targetRef().equals(resolved.target().targetRef())) {
-            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
-                "interactionRef belongs to a different target");
-        }
-        if (mapping.revision() != respond.payload().expectedRevision()) {
-            // 事项版本已变：旧动作失效，不把旧响应当成本次响应（INV-59、62）。
-            throw new ChannelContractException(ChannelErrorCode.INTERACTION_STALE,
-                "expectedRevision does not match the registered interaction revision");
-        }
-        ObjectNode body = Json.obj();
-        String action = switch (respond.payload().response()) {
-            case InteractionResponse.Approve approve -> {
-                if (approve.modifiedArguments() != null) {
-                    body.set("modify", approve.modifiedArguments());
-                }
-                yield "approve";
-            }
-            case InteractionResponse.Reject reject -> {
-                if (reject.reason() != null) {
-                    body.put("message", reject.reason());
-                }
-                yield "reject";
-            }
-            case InteractionResponse.Answer answer -> {
-                body.put("answer", flattenAnswer(answer));
-                yield "answer";
-            }
-        };
-        String path = PythonBackendClient.fill(settings.endpoints().interaction(), "interactionId",
-            mapping.backendInteractionId(), "action", action)
-            + "?session_id=" + PythonBackendClient.encode(resolved.target().sessionId());
-        return new Prepared(path, Json.write(body));
     }
 
     private Prepared preparedInteraction(CommandPacket command,TargetResolver.Resolved resolved,Dispatch row) {
@@ -896,48 +728,6 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
         body.set("response",com.netlivecowork.channel.contract.json.ContentJson.encode(response.response()));
         var path=BackendProtocol.sessionPath(resolved.target().sessionId())+"/interactions/"+PythonBackendClient.encode(mapped.backendInteractionId())+"/responses";
         return new Prepared(path,Json.write(body));
-    }
-
-    /**
-     * v1 后端 answer 只接受单段纯文本：整组答案被确定性展平（题/选项身份保留在文本中）。
-     * 这是明确的能力缺口，不是无损映射；多题与选项 ID 的结构化提交待后端契约补齐（INV-59、60）。
-     */
-    private static String flattenAnswer(InteractionResponse.Answer answer) {
-        StringBuilder text = new StringBuilder();
-        for (QuestionAnswer item : answer.answers()) {
-            StringBuilder line = new StringBuilder();
-            switch (item) {
-                case QuestionAnswer.TextAnswer textAnswer -> {
-                    for (ContentPart part : textAnswer.content()) {
-                        if (!(part instanceof ContentPart.Text value)) {
-                            throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CONTENT,
-                                "backend answer accepts text only");
-                        }
-                        line.append(value.text());
-                    }
-                }
-                case QuestionAnswer.ChoiceAnswer choice -> {
-                    if (!choice.optionIds().isEmpty()) {
-                        line.append(String.join(", ", choice.optionIds()));
-                    }
-                    if (choice.otherText() != null) {
-                        if (!line.isEmpty()) {
-                            line.append(" / ");
-                        }
-                        line.append(choice.otherText());
-                    }
-                }
-            }
-            if (line.isEmpty()) {
-                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
-                    "answer for " + item.questionId() + " is empty");
-            }
-            if (!text.isEmpty()) {
-                text.append('\n');
-            }
-            text.append(line);
-        }
-        return text.toString();
     }
 
     /** 纯文本提交内容；v1 专用接入只接受文本，附件/引用能力未启用时明确拒绝（INV-38、41）。 */
@@ -1032,16 +822,6 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
         }
         JsonNode value = body.get(name);
         return value != null && value.isTextual() && !value.asText().isBlank() ? value.asText() : null;
-    }
-
-    private static String firstField(PythonBackendClient.Reply reply, String... names) {
-        for (String name : names) {
-            String value = field(reply, name);
-            if (value != null) {
-                return value;
-            }
-        }
-        return null;
     }
 
     private static JsonNode parse(String body) {

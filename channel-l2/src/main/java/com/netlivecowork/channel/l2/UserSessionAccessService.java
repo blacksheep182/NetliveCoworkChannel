@@ -117,7 +117,7 @@ final class UserSessionAccessService {
         String digest=Digests.sha256(Json.write(parameters));
         return db.tx(c->{
             guard.run();
-            var prior=db.queryOne("SELECT request_digest,snapshot FROM l2_personal_session_requests WHERE request_key=?",r->List.of(r.getString(1),r.getString(2)),key);
+            var prior=db.queryOne("SELECT meta,payload FROM l2_kv_store WHERE kind='ACCESS_REQ' AND k1=? AND k2='' AND k3=''",r->List.of(r.getString(1),r.getString(2)),key);
             if(prior!=null) {
                 if(!prior.get(0).equals(digest)) throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT,"requestId is already bound to different access settings");
                 return readable(call,saved(Json.read(prior.get(1))));
@@ -134,7 +134,7 @@ final class UserSessionAccessService {
             var current=policy.state(call.tenantRef(),call.workspaceRef(),call.principalRef());
             var snapshot=Json.obj().put("requestId",request.requestId()).put("revision",current.revision());
             snapshot.set("targetRefs",Json.mapper().valueToTree(current.targets()));
-            db.update("INSERT INTO l2_personal_session_requests VALUES(?,?,?)",key,digest,Json.write(snapshot));
+            db.update("INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('ACCESS_REQ',?,'','',0,?,?,NULL)",key,digest,Json.write(snapshot));
             return new SessionAccess.Saved(request.requestId(),current.revision(),current.targets());
         });
     }
@@ -147,7 +147,7 @@ final class UserSessionAccessService {
     }
     SessionAccess.Saved lookup(TrustedCall call,String requestId,Runnable guard) {
         verify(call,guard);
-        return db.tx(c->{guard.run();String value=db.queryOne("SELECT snapshot FROM l2_personal_session_requests WHERE request_key=?",r->r.getString(1),key(call,requestId));
+        return db.tx(c->{guard.run();String value=db.queryOne("SELECT payload FROM l2_kv_store WHERE kind='ACCESS_REQ' AND k1=? AND k2='' AND k3=''",r->r.getString(1),key(call,requestId));
             if(value==null)throw new ChannelContractException(ChannelErrorCode.REQUEST_NOT_FOUND,"No confirmed access save exists for the original request");
             return readable(call,saved(Json.read(value)));});
     }

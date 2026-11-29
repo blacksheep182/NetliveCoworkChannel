@@ -13,9 +13,7 @@ public enum CommandType {
     SESSION_RESUME("session.resume", CommandPayload.SessionResume.class),
     TASK_GET("task.get", CommandPayload.TaskGet.class),
     TASK_CANCEL("task.cancel", CommandPayload.TaskCancel.class),
-    INTERACTION_RESPOND("interaction.respond", CommandPayload.InteractionRespond.class),
-    SUBSCRIPTION_CREATE("subscription.create", CommandPayload.SubscriptionCreate.class),
-    SUBSCRIPTION_REMOVE("subscription.remove", CommandPayload.SubscriptionRemove.class);
+    INTERACTION_RESPOND("interaction.respond", CommandPayload.InteractionRespond.class);
 
     private final String wire;
     private final Class<? extends CommandPayload> payloadType;
@@ -35,8 +33,7 @@ public enum CommandType {
 
     /** 是否需要 L3 访问后端。session.list / session.select 与订阅管理由 L2 本地执行。 */
     public boolean requiresBackend() {
-        return this != SELECTION_GET && this != WORKSPACE_LIST && this != WORKSPACE_SELECT && this != SESSION_LIST && this != SESSION_SELECT && this != SUBSCRIPTION_CREATE
-            && this != SUBSCRIPTION_REMOVE;
+        return this != SELECTION_GET && this != WORKSPACE_LIST && this != WORKSPACE_SELECT && this != SESSION_LIST && this != SESSION_SELECT;
     }
 
     /** 只读查询必须走查询端口，不能复用写提交（L3 会拒绝把读命令当写操作）。 */

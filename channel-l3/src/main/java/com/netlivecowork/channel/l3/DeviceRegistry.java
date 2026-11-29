@@ -16,17 +16,6 @@ public final class DeviceRegistry {
     private final DeviceSecrets secrets;
     DeviceRegistry(Db db, Clock clock, BackendRegistry backends, DeviceSecrets secrets) {
         this.db=db; this.clock=clock; this.backends=backends; this.secrets=secrets;
-        db.ddl("""
-            CREATE TABLE IF NOT EXISTS connector_devices(
-              device_ref TEXT PRIMARY KEY,tenant_ref TEXT NOT NULL,workspace_ref TEXT NOT NULL,
-              token_digest TEXT,credential_epoch INTEGER NOT NULL DEFAULT 0,
-              generation INTEGER NOT NULL DEFAULT 0,revoked INTEGER NOT NULL DEFAULT 0)
-            """, """
-            CREATE TABLE IF NOT EXISTS connector_enrollments(
-              request_id TEXT PRIMARY KEY,device_ref TEXT NOT NULL,ticket_digest TEXT NOT NULL UNIQUE,
-              credential_epoch INTEGER NOT NULL,expires_at TEXT NOT NULL,
-              exchange_digest TEXT,protected_token TEXT)
-            """, "CREATE TABLE IF NOT EXISTS connector_service_barriers(service_ref TEXT PRIMARY KEY, revoked_before TEXT NOT NULL)");
     }
     public DeviceAccess.Ticket issue(DeviceAccess.Authorization grant) {
         BackendService service=backends.service(grant.serviceRef());
@@ -99,7 +88,7 @@ public final class DeviceRegistry {
             throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Device does not belong to this management scope");
     }
     boolean permitsOriginal(String serviceRef,Instant packetCreatedAt){
-        String barrier=db.queryOne("SELECT revoked_before FROM connector_service_barriers WHERE service_ref=?",rs->rs.getString(1),serviceRef);
+        String barrier=db.queryOne("SELECT revoked_before FROM backend_services WHERE service_ref=?",rs->rs.getString(1),serviceRef);
         return barrier==null || packetCreatedAt.isAfter(Instant.parse(barrier));
     }
     public void revoke(String device) {
@@ -107,14 +96,13 @@ public final class DeviceRegistry {
             Instant now=clock.instant();
             db.update("UPDATE connector_devices SET revoked=1,credential_epoch=credential_epoch+1,generation=generation+1 WHERE device_ref=?",device);
             for(BackendService service:backends.allDeviceServices(device)){
-                db.update("INSERT INTO connector_service_barriers VALUES(?,?) ON CONFLICT(service_ref) DO UPDATE SET revoked_before=excluded.revoked_before",
-                    service.serviceRef(),now);
+                db.update("UPDATE backend_services SET revoked_before=? WHERE service_ref=?", now, service.serviceRef());
                 // Only authoritative, provably unsent rows can be closed. Accepted/unknown retain reconciliation.
                 db.update("""
-                    INSERT OR IGNORE INTO dispatch_closures(operation_ref,target_ref,tenant_ref,workspace_ref,payload_digest,closed_at)
-                    SELECT operation_ref,target_ref,?,?,payload_digest,? FROM dispatches
+                    UPDATE dispatches SET phase='CLOSED', tenant_ref=COALESCE(tenant_ref,?),
+                      workspace_ref=COALESCE(workspace_ref,?), closed_at=COALESCE(closed_at,?), updated_at=?
                     WHERE service_ref=? AND phase IN ('REGISTERED','NOT_SENT')
-                    """,service.tenantRef(),service.workspaceRef(),now,service.serviceRef());
+                    """, service.tenantRef(), service.workspaceRef(), now, now, service.serviceRef());
             }
             return null;
         });

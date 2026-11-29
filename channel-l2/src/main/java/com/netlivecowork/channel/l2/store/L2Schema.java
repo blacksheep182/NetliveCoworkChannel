@@ -3,8 +3,7 @@ package com.netlivecowork.channel.l2.store;
 import com.netlivecowork.channel.infra.Db;
 
 /**
- * L2 持久化结构（l2-application.md §4）。表名与文档建议名一致；跨层不共享事务，
- * 网络调用一律在事务外（INV-16、INV-20）。
+ * L2 持久化结构（l2-application.md §4）。集中管理核心业务表、通用键值/瞬态表 l2_kv_store 与热路径索引。
  */
 public final class L2Schema {
 
@@ -31,17 +30,6 @@ public final class L2Schema {
           owner_lease TEXT, updated_at TEXT NOT NULL)
         """,
         """
-        CREATE TABLE IF NOT EXISTS l2_adapter_state(
-          entry_ref TEXT NOT NULL, generation INTEGER NOT NULL, adapter_version TEXT NOT NULL,
-          key TEXT NOT NULL, value TEXT NOT NULL, revision INTEGER NOT NULL, updated_at TEXT NOT NULL,
-          PRIMARY KEY(entry_ref, generation, adapter_version, key))
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS l2_secrets(
-          secret_ref TEXT PRIMARY KEY, entry_ref TEXT NOT NULL, purpose TEXT NOT NULL,
-          cipher TEXT NOT NULL, revision INTEGER NOT NULL, key_id TEXT NOT NULL, updated_at TEXT NOT NULL)
-        """,
-        """
         CREATE TABLE IF NOT EXISTS l2_identity_bindings(
           entry_ref TEXT NOT NULL, account_binding_epoch INTEGER NOT NULL,
           external_subject_kind TEXT NOT NULL, external_subject_key TEXT NOT NULL,
@@ -58,16 +46,13 @@ public final class L2Schema {
           PRIMARY KEY(tenant_ref, workspace_ref, scope_ref))
         """,
         """
-        CREATE TABLE IF NOT EXISTS l2_scope_bindings(
-          tenant_ref TEXT NOT NULL, workspace_ref TEXT NOT NULL, scope_ref TEXT NOT NULL,
-          target_ref TEXT NOT NULL, revision INTEGER NOT NULL, updated_by TEXT NOT NULL,
-          updated_at TEXT NOT NULL, PRIMARY KEY(tenant_ref, workspace_ref, scope_ref))
-        """,
-        """
         CREATE TABLE IF NOT EXISTS l2_targets(
           target_ref TEXT PRIMARY KEY, tenant_ref TEXT NOT NULL, workspace_ref TEXT NOT NULL,
           agent_ref TEXT, label TEXT NOT NULL, capabilities TEXT NOT NULL, availability TEXT NOT NULL,
-          resource_ref TEXT, binding_revision INTEGER NOT NULL, updated_at TEXT NOT NULL)
+          resource_ref TEXT, binding_revision INTEGER NOT NULL, updated_at TEXT NOT NULL,
+          resource_epoch INTEGER NOT NULL DEFAULT 0, authority_generation INTEGER NOT NULL DEFAULT 0,
+          evidence_valid_until TEXT, evidence_revision INTEGER NOT NULL DEFAULT 0,
+          owner_principal_ref TEXT)
         """,
         """
         CREATE TABLE IF NOT EXISTS l2_destinations(
@@ -134,21 +119,13 @@ public final class L2Schema {
           PRIMARY KEY(resource_ref, source_event_id))
         """,
         """
-        CREATE TABLE IF NOT EXISTS l2_subscriptions(
-          subscription_ref TEXT PRIMARY KEY, tenant_ref TEXT NOT NULL, workspace_ref TEXT NOT NULL,
-          subscriber_ref TEXT NOT NULL, resource_type TEXT NOT NULL, resource_ref TEXT NOT NULL,
-          event_types TEXT NOT NULL, entry_ref TEXT NOT NULL, destination_ref TEXT NOT NULL,
-          destination_revision INTEGER NOT NULL, status TEXT NOT NULL, generation INTEGER NOT NULL,
-          revision INTEGER NOT NULL, cursor TEXT, start_boundary TEXT, watch_ref TEXT,
-          created_at TEXT NOT NULL, updated_at TEXT NOT NULL)
-        """,
-        """
         CREATE TABLE IF NOT EXISTS l2_outbox(
           delivery_id TEXT PRIMARY KEY, tenant_ref TEXT NOT NULL, workspace_ref TEXT NOT NULL,
           entry_ref TEXT NOT NULL, destination_ref TEXT NOT NULL, destination_revision INTEGER NOT NULL,
           packet_id TEXT NOT NULL, delivery_json TEXT NOT NULL, status TEXT NOT NULL,
           attempt_count INTEGER NOT NULL, next_attempt_at TEXT, lease_until TEXT, owner TEXT,
           receipt_ref TEXT, last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+          handover TEXT,
           UNIQUE(tenant_ref, workspace_ref, entry_ref, destination_ref, destination_revision, packet_id))
         """,
         """
@@ -167,102 +144,56 @@ public final class L2Schema {
           UNIQUE(target_ref, backend_interaction_id))
         """,
         """
-        CREATE TABLE IF NOT EXISTS l2_interaction_actions(
-          action_ref TEXT PRIMARY KEY, interaction_ref TEXT NOT NULL, revision INTEGER NOT NULL,
-          response_kind TEXT NOT NULL, entry_ref TEXT NOT NULL, scope_ref TEXT, destination_ref TEXT,
-          consumed INTEGER NOT NULL, expires_at TEXT, created_at TEXT NOT NULL)
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS l2_interaction_responses(
-          response_ref TEXT PRIMARY KEY, interaction_ref TEXT NOT NULL, operation_ref TEXT NOT NULL,
-          responder_ref TEXT NOT NULL, prompt_revision INTEGER NOT NULL, response_json TEXT NOT NULL,
-          status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)
-        """,
-        """
         CREATE TABLE IF NOT EXISTS l2_files(
           file_ref TEXT PRIMARY KEY, tenant_ref TEXT NOT NULL, workspace_ref TEXT NOT NULL,
           target_ref TEXT, backend_file_id TEXT, metadata TEXT NOT NULL, state TEXT NOT NULL,
           created_at TEXT NOT NULL, UNIQUE(target_ref, backend_file_id))
         """,
         """
-        CREATE TABLE IF NOT EXISTS l2_backend_registrations(
-          registration_ref TEXT PRIMARY KEY, kind TEXT NOT NULL, target_ref TEXT NOT NULL,
-          local_ref TEXT NOT NULL, backend_ref TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
-          payload_json TEXT, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-          next_attempt_at TEXT, last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-          UNIQUE(kind, local_ref))
+        CREATE TABLE IF NOT EXISTS l2_session_creations(
+          request_key TEXT PRIMARY KEY, entry_ref TEXT NOT NULL, epoch INTEGER NOT NULL, caller TEXT NOT NULL,
+          request_id TEXT NOT NULL, digest TEXT NOT NULL, scope_ref TEXT NOT NULL, workspace TEXT NOT NULL,
+          prompt TEXT NOT NULL, revision INTEGER NOT NULL, subject_kind TEXT NOT NULL, subject_key TEXT NOT NULL,
+          identity_revision INTEGER NOT NULL, destination TEXT NOT NULL, destination_revision INTEGER NOT NULL,
+          response TEXT, effective_owner TEXT, group_grant_ref TEXT, entry_generation INTEGER)
         """,
         """
-        CREATE TABLE IF NOT EXISTS l2_grants(
-          grant_ref TEXT PRIMARY KEY, tenant_ref TEXT NOT NULL, workspace_ref TEXT NOT NULL,
-          grantee_principal_ref TEXT NOT NULL, target_ref TEXT NOT NULL, resource_epoch INTEGER NOT NULL,
-          task_ref TEXT, terms_json TEXT NOT NULL, revision INTEGER NOT NULL, state TEXT NOT NULL,
-          created_by TEXT NOT NULL, updated_by TEXT NOT NULL,
-          created_at TEXT NOT NULL, updated_at TEXT NOT NULL, revoked_at TEXT)
+        CREATE TABLE IF NOT EXISTS l2_delivery_inbox(
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, mailbox TEXT NOT NULL, delivery_id TEXT NOT NULL UNIQUE,
+          receipt_ref TEXT NOT NULL, body TEXT, accepted_at TEXT NOT NULL, expires_at TEXT NOT NULL)
+        """,
+        "CREATE INDEX IF NOT EXISTS l2_inbox_mail ON l2_delivery_inbox(mailbox,seq)",
+        """
+        CREATE TABLE IF NOT EXISTS l2_inbox_consumers(
+          ref TEXT PRIMARY KEY, mailbox TEXT NOT NULL, client_key TEXT NOT NULL, received INTEGER NOT NULL DEFAULT 0,
+          baseline INTEGER NOT NULL DEFAULT 0, UNIQUE(mailbox,client_key))
         """,
         """
-        CREATE TABLE IF NOT EXISTS l2_grant_requests(
-          dedupe_key TEXT PRIMARY KEY, request_id TEXT NOT NULL, operation TEXT NOT NULL,
-          request_digest TEXT NOT NULL, change_ref TEXT NOT NULL, outcome TEXT NOT NULL,
-          grant_ref TEXT NOT NULL, committed_at TEXT NOT NULL)
-        """,
+        CREATE TABLE IF NOT EXISTS l2_kv_store(
+          kind TEXT NOT NULL, k1 TEXT NOT NULL, k2 TEXT NOT NULL, k3 TEXT NOT NULL,
+          num_val INTEGER NOT NULL DEFAULT 0, meta TEXT, payload TEXT, expires_at TEXT,
+          PRIMARY KEY(kind, k1, k2, k3))
         """
-        CREATE TABLE IF NOT EXISTS l2_inbound_dispositions(
-          entry_ref TEXT NOT NULL, account_binding_epoch INTEGER NOT NULL, source_event_id TEXT NOT NULL,
-          content_digest TEXT, code TEXT NOT NULL, state TEXT NOT NULL,
-          recorded_at TEXT NOT NULL, retain_until TEXT NOT NULL,
-          PRIMARY KEY(entry_ref, account_binding_epoch, source_event_id))
-        """
+    };
+
+    private static final String[] INDEXES = {
+        "CREATE INDEX IF NOT EXISTS idx_l2_inbox_ops_dispatch ON l2_inbox_operations(status, next_dispatch_at)",
+        "CREATE INDEX IF NOT EXISTS idx_l2_inbox_ops_req ON l2_inbox_operations(entry_ref, account_binding_epoch, caller_ref, request_id)",
+        "CREATE INDEX IF NOT EXISTS idx_l2_outbox_poll ON l2_outbox(status, next_attempt_at)",
+        "CREATE INDEX IF NOT EXISTS idx_l2_outbox_lease ON l2_outbox(status, lease_until)",
+        "CREATE INDEX IF NOT EXISTS idx_l2_outbox_rel_lookup ON l2_outbox_relations(relation_type, relation_ref, active)",
+        "CREATE INDEX IF NOT EXISTS idx_l2_backend_events_state ON l2_backend_events(state, updated_at)",
+        "CREATE INDEX IF NOT EXISTS idx_l2_interactions_target ON l2_interactions(tenant_ref, workspace_ref, target_ref, status)",
+        "CREATE INDEX IF NOT EXISTS idx_l2_admissions_expires ON l2_admissions(expires_at)",
+        "CREATE INDEX IF NOT EXISTS idx_l2_reply_rel_flow ON l2_reply_relations(flow_id, operation_ref)",
+        "CREATE INDEX IF NOT EXISTS idx_l2_kv_expires ON l2_kv_store(expires_at)"
     };
 
     public static void apply(Db db) {
         db.ddl(DDL);
-        db.ddl("""
-            CREATE TABLE IF NOT EXISTS l2_authorization_attempts(
-              attempt_ref INTEGER PRIMARY KEY AUTOINCREMENT, operation_ref TEXT NOT NULL, started_at TEXT NOT NULL)
-            """, """
-            CREATE TABLE IF NOT EXISTS l2_grant_snapshots(
-              request_key TEXT PRIMARY KEY, snapshot_json TEXT NOT NULL)
-            """, """
-            CREATE TABLE IF NOT EXISTS l2_grant_history(
-              grant_ref TEXT NOT NULL, revision INTEGER NOT NULL, terms_json TEXT NOT NULL,
-              PRIMARY KEY(grant_ref, revision))
-            """, """
-            CREATE TABLE IF NOT EXISTS l2_authorization_basis(
-              operation_ref TEXT PRIMARY KEY, basis_json TEXT NOT NULL)
-            """);
-        ensureColumn(db, "l2_scope_bindings", "session_workspace_ref", "TEXT");
-        ensureColumn(db, "l2_targets", "resource_epoch", "INTEGER NOT NULL DEFAULT 0");
-        ensureColumn(db, "l2_targets", "authority_generation", "INTEGER NOT NULL DEFAULT 0");
-        ensureColumn(db, "l2_targets", "evidence_valid_until", "TEXT");
-        ensureColumn(db, "l2_targets", "evidence_revision", "INTEGER NOT NULL DEFAULT 0");
-        ensureColumn(db, "l2_targets", "delegable_terms", "TEXT");
-        ensureColumn(db, "l2_grants", "authority_generation", "INTEGER NOT NULL DEFAULT -1");
-        // 旧库就地补列：身份隔离需要记录 scope/destination 的归属主体（INV-54、55）。
-        ensureColumn(db, "l2_scopes", "caller_ref", "TEXT");
-        ensureColumn(db, "l2_scopes", "identity_subject_kind", "TEXT");
-        ensureColumn(db, "l2_scopes", "identity_subject_key", "TEXT");
-        ensureColumn(db, "l2_destinations", "caller_ref", "TEXT");
-        ensureColumn(db, "l2_destinations", "identity_subject_kind", "TEXT");
-        ensureColumn(db, "l2_destinations", "identity_subject_key", "TEXT");
-        ensureColumn(db, "l2_admissions", "identity_binding_revision", "INTEGER NOT NULL DEFAULT 0");
-        ensureColumn(db, "l2_admissions", "identity_account_binding_epoch", "INTEGER NOT NULL DEFAULT 0");
-        ensureColumn(db, "l2_operation_receipts", "applied", "INTEGER NOT NULL DEFAULT 0");
-        ensureColumn(db, "l2_targets", "owner_principal_ref", "TEXT");
-        ensureColumn(db, "l2_connection_runtime", "attempt_generation", "INTEGER NOT NULL DEFAULT 0");
-        ensureColumn(db, "l2_admissions", "identity_subject_kind", "TEXT");
-        ensureColumn(db, "l2_admissions", "identity_subject_key", "TEXT");
-        ensureColumn(db, "l2_inbox_operations", "identity_subject_kind", "TEXT");
-        ensureColumn(db, "l2_inbox_operations", "identity_subject_key", "TEXT");
-        ensureColumn(db, "l2_inbox_operations", "identity_binding_revision",
-            "INTEGER NOT NULL DEFAULT 0");
-    }
-
-    private static void ensureColumn(Db db, String table, String column, String type) {
-        boolean present = db.query("PRAGMA table_info(" + table + ")", rs -> rs.getString("name"))
-            .stream().anyMatch(name -> name != null && name.equalsIgnoreCase(column));
-        if (!present) {
-            db.ddl("ALTER TABLE " + table + " ADD COLUMN " + column + " " + type);
+        db.ddl(INDEXES);
+        if (db.userVersion() < 3) {
+            db.setUserVersion(3);
         }
     }
 }

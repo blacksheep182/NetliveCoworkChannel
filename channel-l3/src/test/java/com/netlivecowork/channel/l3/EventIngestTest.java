@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.netlivecowork.channel.contract.ChannelErrorCode;
+import com.netlivecowork.channel.contract.json.Json;
 import com.netlivecowork.channel.contract.json.PacketJson;
 import com.netlivecowork.channel.infra.Db;
 import java.nio.file.Path;
@@ -14,14 +15,14 @@ import java.time.Clock;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-/** 事件接入：来源验证、去重、冲突隔离、关联解析与提交后才确认（INV-29～32、66）。 */
+/** 事件接入：来源验证、直写 L2 单事务接管、去重、冲突隔离与关联解析（INV-29～32、66）。 */
 class EventIngestTest {
 
     @TempDir
     Path tempDir;
 
     @Test
-    void validEventIsAcceptedAndQueuedPending() throws Exception {
+    void validEventIsAcceptedAndForwardedDirectlyToIntake() throws Exception {
         Db db = TestFixtures.db(tempDir);
         TestFixtures.RecordingIntake intake = new TestFixtures.RecordingIntake();
         try (TestBackend backend = new TestBackend(
@@ -36,14 +37,10 @@ class EventIngestTest {
 
             assertTrue(result.accepted());
             assertEquals("evt-1", result.eventId());
-            assertEquals("pending", column(db, "forward_status"));
+            assertEquals(1, intake.received().size());
+            var verified = intake.received().get(0);
             assertEquals(TestFixtures.SERVICE + "/" + TestFixtures.SESSION + "/1",
-                column(db, "resource_ref"));
-            assertEquals("op-e1", column(db, "operation_ref"));
-            assertEquals("evt-1", column(db, "source_event_id"));
-            // 已验证事件可解码，且 taskRef 不由 L3 虚构。
-            var verified = PacketJson.decVerifiedEvent(
-                TestFixtures.scalar(db, "SELECT verified_json FROM backend_events"));
+                verified.source().resourceRef());
             assertNull(verified.taskRef());
             assertEquals(TestFixtures.TARGET, verified.targetRef());
             assertEquals("op-e1", verified.operationRef());
@@ -54,10 +51,10 @@ class EventIngestTest {
     @Test
     void duplicateIdenticalEventIsIdempotent() throws Exception {
         Db db = TestFixtures.db(tempDir);
+        TestFixtures.RecordingIntake intake = new TestFixtures.RecordingIntake();
         try (TestBackend backend = new TestBackend(
                 call -> TestBackend.Response.json(202, "{\"status\":\"accepted\"}"));
-             L3Module module = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(),
-                 new TestFixtures.RecordingIntake())) {
+             L3Module module = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(), intake)) {
             TestFixtures.seed(module, backend.baseUrl());
             module.events().registerSink(TestFixtures.SINK, TestFixtures.SERVICE, "sink-token");
             String body = TestFixtures.agentEvent("evt-2", null, "answer");
@@ -65,18 +62,17 @@ class EventIngestTest {
             assertTrue(module.events().ingest(TestFixtures.SINK, "sink-token", body).accepted());
             assertTrue(module.events().ingest(TestFixtures.SINK, "sink-token", body).accepted());
 
-            assertEquals(1, countEvents(db));
-            assertEquals("pending", column(db, "forward_status"));
+            assertEquals(1, intake.received().size());
         }
     }
 
     @Test
-    void duplicateWithDifferentContentIsConflictAndQuarantined() throws Exception {
+    void duplicateWithDifferentContentIsConflictAndNotOverwritten() throws Exception {
         Db db = TestFixtures.db(tempDir);
+        TestFixtures.RecordingIntake intake = new TestFixtures.RecordingIntake();
         try (TestBackend backend = new TestBackend(
                 call -> TestBackend.Response.json(202, "{\"status\":\"accepted\"}"));
-             L3Module module = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(),
-                 new TestFixtures.RecordingIntake())) {
+             L3Module module = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(), intake)) {
             TestFixtures.seed(module, backend.baseUrl());
             module.events().registerSink(TestFixtures.SINK, TestFixtures.SERVICE, "sink-token");
 
@@ -87,20 +83,36 @@ class EventIngestTest {
 
             assertFalse(conflict.accepted());
             assertEquals(ChannelErrorCode.REQUEST_CONFLICT.name(), conflict.error().code());
-            assertEquals(1, countEvents(db));
-            // 冲突变体被隔离；原事件内容与转交状态不被覆盖或阻断（INV-32、64）。
-            assertEquals(1, count(db, "backend_event_conflicts"));
-            assertEquals("pending", column(db, "forward_status"));
-            assertTrue(TestFixtures.scalar(db, "SELECT verified_json FROM backend_events").contains("first"));
+            assertEquals(1, intake.received().size());
+            assertTrue(Json.write(PacketJson.enc(intake.received().get(0))).contains("first"));
+        }
+    }
+
+    @Test
+    void intakeFailureIsPropagatedWithoutFalseAcknowledgement() throws Exception {
+        Db db = TestFixtures.db(tempDir);
+        TestFixtures.RecordingIntake intake = new TestFixtures.RecordingIntake();
+        intake.accepting = false;
+        try (TestBackend backend = new TestBackend(call -> TestBackend.Response.status(202));
+             L3Module module = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(), intake)) {
+            TestFixtures.seed(module, backend.baseUrl());
+            module.events().registerSink(TestFixtures.SINK, TestFixtures.SERVICE, "sink-token");
+
+            IngestResult failed = module.events().ingest(TestFixtures.SINK, "sink-token",
+                TestFixtures.agentEvent("evt-fail", null, "answer"));
+
+            assertFalse(failed.accepted());
+            assertEquals(ChannelErrorCode.UNAVAILABLE.name(), failed.error().code());
+            assertTrue(intake.received().isEmpty());
         }
     }
 
     @Test
     void unknownSinkAndWrongTokenAreRejected() throws Exception {
         Db db = TestFixtures.db(tempDir);
+        TestFixtures.RecordingIntake intake = new TestFixtures.RecordingIntake();
         try (TestBackend backend = new TestBackend(call -> TestBackend.Response.status(202));
-             L3Module module = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(),
-                 new TestFixtures.RecordingIntake())) {
+             L3Module module = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(), intake)) {
             TestFixtures.seed(module, backend.baseUrl());
             module.events().registerSink(TestFixtures.SINK, TestFixtures.SERVICE, "sink-token");
             String body = TestFixtures.agentEvent("evt-4", null, "answer");
@@ -112,16 +124,16 @@ class EventIngestTest {
             IngestResult badToken = module.events().ingest(TestFixtures.SINK, "wrong-token", body);
             assertFalse(badToken.accepted());
             assertEquals(ChannelErrorCode.AUTH_REQUIRED.name(), badToken.error().code());
-            assertEquals(0, countEvents(db));
+            assertTrue(intake.received().isEmpty());
         }
     }
 
     @Test
     void unregisteredSessionIsDenied() throws Exception {
         Db db = TestFixtures.db(tempDir);
+        TestFixtures.RecordingIntake intake = new TestFixtures.RecordingIntake();
         try (TestBackend backend = new TestBackend(call -> TestBackend.Response.status(202));
-             L3Module module = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(),
-                 new TestFixtures.RecordingIntake())) {
+             L3Module module = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(), intake)) {
             TestFixtures.seed(module, backend.baseUrl());
             module.events().registerSink(TestFixtures.SINK, "service-other", "sink-token");
 
@@ -130,16 +142,16 @@ class EventIngestTest {
 
             assertFalse(result.accepted());
             assertEquals(ChannelErrorCode.PERMISSION_DENIED.name(), result.error().code());
-            assertEquals(0, countEvents(db));
+            assertTrue(intake.received().isEmpty());
         }
     }
 
     @Test
     void malformedEventIsRejectedAsInvalidArgument() throws Exception {
         Db db = TestFixtures.db(tempDir);
+        TestFixtures.RecordingIntake intake = new TestFixtures.RecordingIntake();
         try (TestBackend backend = new TestBackend(call -> TestBackend.Response.status(202));
-             L3Module module = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(),
-                 new TestFixtures.RecordingIntake())) {
+             L3Module module = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(), intake)) {
             TestFixtures.seed(module, backend.baseUrl());
             module.events().registerSink(TestFixtures.SINK, TestFixtures.SERVICE, "sink-token");
 
@@ -151,7 +163,7 @@ class EventIngestTest {
 
             assertFalse(unknownField.accepted());
             assertEquals(ChannelErrorCode.INVALID_ARGUMENT.name(), unknownField.error().code());
-            assertEquals(0, countEvents(db));
+            assertTrue(intake.received().isEmpty());
         }
     }
 
@@ -162,18 +174,5 @@ class EventIngestTest {
             operationRef);
         assertNotNull(requestKey);
         return requestKey;
-    }
-
-    private static String column(Db db, String column) {
-        return TestFixtures.scalar(db, "SELECT " + column + " FROM backend_events");
-    }
-
-    private static int countEvents(Db db) {
-        return count(db, "backend_events");
-    }
-
-    private static int count(Db db, String table) {
-        Long count = db.queryOne("SELECT COUNT(*) FROM " + table, rs -> rs.getLong(1));
-        return count == null ? 0 : count.intValue();
     }
 }

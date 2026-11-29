@@ -9,8 +9,8 @@ import java.util.Set;
  */
 public sealed interface ChannelOperation permits ChannelOperation.SessionCreate, ChannelOperation.InputSubmit, ChannelOperation.SessionList,
     ChannelOperation.SessionSelect, ChannelOperation.SessionGet, ChannelOperation.SessionResume, ChannelOperation.TaskGet,
-    ChannelOperation.TaskCancel, ChannelOperation.InteractionRespond, ChannelOperation.SubscriptionCreate,
-    ChannelOperation.SubscriptionRemove, ChannelOperation.SelectionGet, ChannelOperation.WorkspaceList, ChannelOperation.WorkspaceSelect {
+    ChannelOperation.TaskCancel, ChannelOperation.InteractionRespond,
+    ChannelOperation.SelectionGet, ChannelOperation.WorkspaceList, ChannelOperation.WorkspaceSelect {
 
     String type();
 
@@ -142,39 +142,6 @@ public sealed interface ChannelOperation permits ChannelOperation.SessionCreate,
         @Override
         public String type() {
             return "interaction.respond";
-        }
-    }
-
-    record SubscriptionCreate(SubscriptionResource resource, Set<EventType> eventTypes, String destinationRef,
-                              String resumeCursor) implements ChannelOperation {
-        public SubscriptionCreate {
-            if (resource == null) {
-                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
-                    "subscription.create requires resource");
-            }
-            if (eventTypes == null || eventTypes.isEmpty()) {
-                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
-                    "subscription.create requires eventTypes");
-            }
-            eventTypes = Set.copyOf(eventTypes);
-            Producer.requireText(destinationRef, "subscription.create.destinationRef");
-            resumeCursor = resumeCursor == null || resumeCursor.isBlank() ? null : resumeCursor;
-        }
-
-        @Override
-        public String type() {
-            return "subscription.create";
-        }
-    }
-
-    record SubscriptionRemove(String subscriptionRef) implements ChannelOperation {
-        public SubscriptionRemove {
-            Producer.requireText(subscriptionRef, "subscription.remove.subscriptionRef");
-        }
-
-        @Override
-        public String type() {
-            return "subscription.remove";
         }
     }
 

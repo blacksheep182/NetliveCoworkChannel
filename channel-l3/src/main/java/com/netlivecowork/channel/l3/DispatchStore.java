@@ -28,63 +28,54 @@ final class DispatchStore {
     DispatchStore(Db db, Clock clock) {
         this.db = db;
         this.clock = clock;
-        db.ddl("""
-            CREATE TABLE IF NOT EXISTS dispatches(
-              operation_ref TEXT PRIMARY KEY,
-              packet_id TEXT NOT NULL,
-              command_type TEXT NOT NULL,
-              target_ref TEXT NOT NULL,
-              service_ref TEXT NOT NULL,
-              session_id TEXT NOT NULL,
-              resource_epoch INTEGER NOT NULL,
-              request_key TEXT NOT NULL,
-              payload_digest TEXT NOT NULL,
-              phase TEXT NOT NULL,
-              attempts INTEGER NOT NULL,
-              owner TEXT,
-              lease_until TEXT,
-              receipt TEXT,
-              last_error TEXT,
-              created_at TEXT NOT NULL,
-              updated_at TEXT NOT NULL)
-            """,
-            "CREATE INDEX IF NOT EXISTS dispatches_request_key ON dispatches(service_ref, session_id, request_key)",
-            "CREATE TABLE IF NOT EXISTS dispatch_closures(operation_ref TEXT PRIMARY KEY,target_ref TEXT NOT NULL,tenant_ref TEXT NOT NULL,workspace_ref TEXT NOT NULL,payload_digest TEXT NOT NULL,closed_at TEXT NOT NULL)");
     }
 
-    boolean closed(CommandPacket command,com.netlivecowork.channel.contract.TrustedCall call) {
-        String digest=db.queryOne("SELECT payload_digest FROM dispatch_closures WHERE operation_ref=? AND tenant_ref=? AND workspace_ref=?",
-            rs->rs.getString(1),command.context().operationRef(),call.tenantRef(),call.workspaceRef());
-        if(digest!=null && !digest.equals(payloadDigest(command)))
-            throw new com.netlivecowork.channel.contract.ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT,"Original operation closure has different content");
-        return digest!=null;
+    boolean closed(CommandPacket command, com.netlivecowork.channel.contract.TrustedCall call) {
+        String digest = db.queryOne("SELECT payload_digest FROM dispatches WHERE operation_ref=? AND phase='CLOSED' AND tenant_ref=? AND workspace_ref=?",
+            rs -> rs.getString(1), command.context().operationRef(), call.tenantRef(), call.workspaceRef());
+        if (digest != null && !digest.equals(payloadDigest(command)))
+            throw new com.netlivecowork.channel.contract.ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT, "Original operation closure has different content");
+        return digest != null;
     }
-    boolean closed(String operationRef,com.netlivecowork.channel.contract.TrustedCall call) {
-        return db.queryOne("SELECT operation_ref FROM dispatch_closures WHERE operation_ref=? AND tenant_ref=? AND workspace_ref=?",
-            rs->rs.getString(1),operationRef,call.tenantRef(),call.workspaceRef())!=null;
+    boolean closed(String operationRef, com.netlivecowork.channel.contract.TrustedCall call) {
+        return db.queryOne("SELECT operation_ref FROM dispatches WHERE operation_ref=? AND phase='CLOSED' AND tenant_ref=? AND workspace_ref=?",
+            rs -> rs.getString(1), operationRef, call.tenantRef(), call.workspaceRef()) != null;
     }
-    boolean closeUnsent(CommandPacket command,com.netlivecowork.channel.contract.TrustedCall call) {
-        return db.tx(c->{
-            if(closed(command,call))return true;
-            String op=command.context().operationRef();Dispatch row=load(op);
-            if(row!=null && (!row.payloadDigest().equals(payloadDigest(command)) || !row.mayAttempt()))return false;
-            var target=db.queryOne("SELECT tenant_ref,workspace_ref FROM targets WHERE target_ref=?",
-                rs->java.util.List.of(rs.getString(1),rs.getString(2)),command.context().targetRef());
-            if(target!=null && (!target.get(0).equals(call.tenantRef())||!target.get(1).equals(call.workspaceRef())))return false;
-            db.update("INSERT OR IGNORE INTO dispatch_closures VALUES(?,?,?,?,?,?)",op,command.context().targetRef(),call.tenantRef(),call.workspaceRef(),payloadDigest(command),clock.instant());
+    boolean closeUnsent(CommandPacket command, com.netlivecowork.channel.contract.TrustedCall call) {
+        return db.tx(c -> {
+            if (closed(command, call)) return true;
+            String op = command.context().operationRef();
+            Dispatch row = load(op);
+            if (row != null && (!row.payloadDigest().equals(payloadDigest(command)) || !row.mayAttempt())) return false;
+            var target = db.queryOne("SELECT tenant_ref,workspace_ref FROM targets WHERE target_ref=?",
+                rs -> java.util.List.of(rs.getString(1), rs.getString(2)), command.context().targetRef());
+            if (target != null && (!target.get(0).equals(call.tenantRef()) || !target.get(1).equals(call.workspaceRef()))) return false;
+            Instant now = clock.instant();
+            if (row != null) {
+                db.update("UPDATE dispatches SET phase='CLOSED', tenant_ref=?, workspace_ref=?, closed_at=?, updated_at=? WHERE operation_ref=? AND phase IN ('REGISTERED','NOT_SENT')",
+                    call.tenantRef(), call.workspaceRef(), now, now, op);
+            } else {
+                db.update("""
+                    INSERT OR IGNORE INTO dispatches(operation_ref, packet_id, command_type, target_ref, service_ref,
+                      session_id, resource_epoch, request_key, payload_digest, phase, attempts, created_at, updated_at,
+                      tenant_ref, workspace_ref, closed_at)
+                    VALUES (?,?,?,?,'','',0,'',?,'CLOSED',0,?,?,?,?,?)
+                    """, op, command.packetId(), command.type().name(), command.context().targetRef(),
+                    payloadDigest(command), now, now, call.tenantRef(), call.workspaceRef(), now);
+            }
             return true;
         });
     }
-    void recordPreflightRejection(String operationRef,ReceiptPacket receipt,String error){
-        db.update("UPDATE dispatches SET phase='NOT_SENT',receipt=?,last_error=?,updated_at=? WHERE operation_ref=? AND phase IN ('REGISTERED','NOT_SENT') AND NOT EXISTS(SELECT 1 FROM dispatch_closures WHERE operation_ref=?)",
-            receipt==null?null:ReceiptCodec.encode(receipt),error,clock.instant(),operationRef,operationRef);
+    void recordPreflightRejection(String operationRef, ReceiptPacket receipt, String error) {
+        db.update("UPDATE dispatches SET phase='NOT_SENT',receipt=?,last_error=?,updated_at=? WHERE operation_ref=? AND phase IN ('REGISTERED','NOT_SENT')",
+            receipt == null ? null : ReceiptCodec.encode(receipt), error, clock.instant(), operationRef);
     }
 
     Dispatch load(String operationRef) {
         if (operationRef == null || operationRef.isBlank()) {
             return null;
         }
-        return db.queryOne("SELECT * FROM dispatches WHERE operation_ref=?", DispatchStore::map, operationRef);
+        return db.queryOne("SELECT * FROM dispatches WHERE operation_ref=? AND phase!='CLOSED'", DispatchStore::map, operationRef);
     }
 
     /**
@@ -116,9 +107,9 @@ final class DispatchStore {
             }
             int changed=db.update("""
                 UPDATE dispatches SET phase='SENT_UNKNOWN', attempts=attempts+1, owner=?, lease_until=?,
-                  updated_at=? WHERE operation_ref=? AND phase IN ('REGISTERED','NOT_SENT') AND NOT EXISTS(SELECT 1 FROM dispatch_closures WHERE operation_ref=?)
+                  updated_at=? WHERE operation_ref=? AND phase IN ('REGISTERED','NOT_SENT')
                 """,
-                owner, now.plus(lease), now, operationRef, operationRef);
+                owner, now.plus(lease), now, operationRef);
             return changed==1?load(operationRef):null;
         });
     }
@@ -180,10 +171,9 @@ final class DispatchStore {
     private void finish(String operationRef, String phase, ReceiptPacket receipt, String error) {
         db.update("""
             UPDATE dispatches SET phase=?, receipt=?, last_error=?, owner=NULL, lease_until=NULL, updated_at=?
-            WHERE operation_ref=? AND (phase!='AGENT_ACCEPTED' OR ?='AGENT_ACCEPTED')
-              AND NOT EXISTS(SELECT 1 FROM dispatch_closures WHERE operation_ref=?)
+            WHERE operation_ref=? AND phase!='CLOSED' AND (phase!='AGENT_ACCEPTED' OR ?='AGENT_ACCEPTED')
             """,
-            phase, receipt == null ? null : ReceiptCodec.encode(receipt), error, clock.instant(), operationRef,phase,operationRef);
+            phase, receipt == null ? null : ReceiptCodec.encode(receipt), error, clock.instant(), operationRef, phase);
     }
 
     private static Dispatch map(ResultSet rs) throws java.sql.SQLException {

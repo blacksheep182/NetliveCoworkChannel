@@ -150,6 +150,7 @@ final class TestFixtures {
     static final class RecordingIntake implements ApplicationIntakePort {
 
         private final List<VerifiedBackendEvent> events = new CopyOnWriteArrayList<>();
+        private final java.util.Map<String, String> seenDigests = new java.util.concurrent.ConcurrentHashMap<>();
         private final List<ReceiptPacket> receipts = new CopyOnWriteArrayList<>();
         volatile boolean accepting = true;
         volatile int attempts;
@@ -157,10 +158,22 @@ final class TestFixtures {
         @Override
         public CompletionStage<IntakeAck> receiveEvent(VerifiedBackendEvent event) {
             attempts++;
+            if (!accepting) {
+                return CompletableFuture.completedFuture(
+                    IntakeAck.rejected(ChannelError.of(ChannelErrorCode.UNAVAILABLE, "intake unavailable")));
+            }
+            String key = event.source().resourceRef() + "\u0000" + event.source().sourceEventId();
+            String digest = com.netlivecowork.channel.infra.Digests.sha256(Json.write(PacketJson.enc(event)));
+            String existing = seenDigests.putIfAbsent(key, digest);
+            if (existing != null) {
+                if (existing.equals(digest)) {
+                    return CompletableFuture.completedFuture(IntakeAck.ok());
+                }
+                return CompletableFuture.completedFuture(IntakeAck.rejected(
+                    ChannelError.of(ChannelErrorCode.REQUEST_CONFLICT, "conflicting duplicate event")));
+            }
             events.add(event);
-            return CompletableFuture.completedFuture(accepting
-                ? IntakeAck.ok()
-                : IntakeAck.rejected(ChannelError.of(ChannelErrorCode.UNAVAILABLE, "intake unavailable")));
+            return CompletableFuture.completedFuture(IntakeAck.ok());
         }
 
         @Override
