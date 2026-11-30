@@ -197,27 +197,31 @@ public final class EventIngestService {
         if (intake == null) {
             return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("application intake is not configured"));
         }
-        return db.tx(connection -> {
-            try {
-                IntakeAck ack = intake.receiveEvent(verified).toCompletableFuture()
-                    .get(Math.max(1_000L, settings.httpTimeoutMs()), TimeUnit.MILLISECONDS);
-                if (ack != null && ack.accepted()) {
-                    return IngestResult.accepted(event.eventId());
-                }
-                return IngestResult.rejected(ack != null && ack.error() != null
-                    ? ack.error()
-                    : ChannelErrorCode.UNAVAILABLE.error("application intake did not accept event"));
-            } catch (TimeoutException e) {
-                return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("application intake acknowledgement timed out"));
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("event intake was interrupted"));
-            } catch (ExecutionException e) {
-                Throwable cause = e.getCause();
-                String message = cause == null || cause.getMessage() == null ? "application intake failed" : cause.getMessage();
-                return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error(message));
+        try {
+            IntakeAck ack = intake.receiveEvent(verified).toCompletableFuture()
+                .get(Math.max(1_000L, settings.httpTimeoutMs()), TimeUnit.MILLISECONDS);
+            if (ack != null && ack.accepted()) {
+                return IngestResult.accepted(event.eventId());
             }
-        });
+            return IngestResult.rejected(ack != null && ack.error() != null
+                ? ack.error()
+                : ChannelErrorCode.UNAVAILABLE.error("application intake did not accept event"));
+        } catch (ChannelContractException e) {
+            return IngestResult.rejected(e.toError());
+        } catch (TimeoutException e) {
+            return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("application intake acknowledgement timed out"));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("event intake was interrupted"));
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof ChannelContractException contract) {
+                return IngestResult.rejected(contract.toError());
+            }
+            return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("application intake failed"));
+        } catch (RuntimeException e) {
+            return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("application intake failed"));
+        }
     }
 
     VerifiedBackendEvent acceptSnapshot(TargetRegistration target, com.netlivecowork.channel.contract.AgentEvent event, String raw) {

@@ -166,7 +166,7 @@ public final class L2Schema {
         """
         CREATE TABLE IF NOT EXISTS l2_inbox_consumers(
           ref TEXT PRIMARY KEY, mailbox TEXT NOT NULL, client_key TEXT NOT NULL, received INTEGER NOT NULL DEFAULT 0,
-          baseline INTEGER NOT NULL DEFAULT 0, UNIQUE(mailbox,client_key))
+          baseline INTEGER NOT NULL DEFAULT 0, cursor_key BLOB NOT NULL DEFAULT (randomblob(32)), UNIQUE(mailbox,client_key))
         """,
         """
         CREATE TABLE IF NOT EXISTS l2_kv_store(
@@ -191,9 +191,163 @@ public final class L2Schema {
 
     public static void apply(Db db) {
         db.ddl(DDL);
+        ensureColumn(db, "l2_outbox", "handover", "TEXT");
+        ensureColumn(db, "l2_targets", "resource_epoch", "INTEGER NOT NULL DEFAULT 0");
+        ensureColumn(db, "l2_targets", "authority_generation", "INTEGER NOT NULL DEFAULT 0");
+        ensureColumn(db, "l2_targets", "evidence_valid_until", "TEXT");
+        ensureColumn(db, "l2_targets", "evidence_revision", "INTEGER NOT NULL DEFAULT 0");
+        ensureColumn(db, "l2_targets", "owner_principal_ref", "TEXT");
+        ensureColumn(db, "l2_scopes", "caller_ref", "TEXT");
+        ensureColumn(db, "l2_scopes", "identity_subject_kind", "TEXT");
+        ensureColumn(db, "l2_scopes", "identity_subject_key", "TEXT");
+        ensureColumn(db, "l2_destinations", "caller_ref", "TEXT");
+        ensureColumn(db, "l2_destinations", "identity_subject_kind", "TEXT");
+        ensureColumn(db, "l2_destinations", "identity_subject_key", "TEXT");
+        ensureColumn(db, "l2_admissions", "identity_subject_kind", "TEXT");
+        ensureColumn(db, "l2_admissions", "identity_subject_key", "TEXT");
+        ensureColumn(db, "l2_admissions", "identity_binding_revision", "INTEGER NOT NULL DEFAULT 0");
+        ensureColumn(db, "l2_admissions", "identity_account_binding_epoch", "INTEGER NOT NULL DEFAULT 0");
+        ensureColumn(db, "l2_inbox_operations", "identity_subject_kind", "TEXT");
+        ensureColumn(db, "l2_inbox_operations", "identity_subject_key", "TEXT");
+        ensureColumn(db, "l2_inbox_operations", "identity_binding_revision", "INTEGER NOT NULL DEFAULT 0");
+        ensureColumn(db, "l2_operation_receipts", "applied", "INTEGER NOT NULL DEFAULT 0");
+        ensureColumn(db, "l2_connection_runtime", "attempt_generation", "INTEGER NOT NULL DEFAULT 0");
+        ensureColumn(db, "l2_session_creations", "effective_owner", "TEXT");
+        ensureColumn(db, "l2_session_creations", "group_grant_ref", "TEXT");
+        ensureColumn(db, "l2_session_creations", "entry_generation", "INTEGER");
         db.ddl(INDEXES);
+        migrateLegacy(db);
         if (db.userVersion() < 3) {
             db.setUserVersion(3);
+        }
+    }
+
+    private static void migrateLegacy(Db db) {
+        if (tableExists(db, "l2_delivery_modes")) {
+            db.update("""
+                UPDATE l2_outbox SET handover=COALESCE(handover,
+                  (SELECT handover FROM l2_delivery_modes m WHERE m.delivery_id=l2_outbox.delivery_id))
+                WHERE EXISTS(SELECT 1 FROM l2_delivery_modes m WHERE m.delivery_id=l2_outbox.delivery_id)
+                """);
+        }
+        if (tableExists(db, "l2_personal_session_access")) {
+            db.update("""
+                INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                SELECT 'ACCESS', tenant_ref || char(0) || workspace_ref, principal_ref, '', revision, '[]', target_refs, NULL
+                FROM l2_personal_session_access
+                """);
+        }
+        if (tableExists(db, "l2_personal_creation_access")) {
+            db.update("""
+                INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                SELECT 'ACCESS', tenant_ref || char(0) || workspace_ref, principal_ref, '', 0, creation_refs, NULL, NULL
+                FROM l2_personal_creation_access
+                ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET meta=excluded.meta
+                """);
+        }
+        if (tableExists(db, "l2_personal_session_denials")) {
+            db.update("""
+                INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                SELECT 'DENIAL', tenant_ref || char(0) || workspace_ref, principal_ref, target_ref, generation, NULL, NULL, NULL
+                FROM l2_personal_session_denials
+                """);
+        }
+        if (tableExists(db, "l2_personal_session_requests")) {
+            db.update("""
+                INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                SELECT 'ACCESS_REQ', request_key, '', '', 0, request_digest, snapshot, NULL
+                FROM l2_personal_session_requests
+                """);
+        }
+        if (tableExists(db, "l2_secrets")) {
+            db.update("""
+                INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                SELECT 'SECRET', secret_ref, entry_ref, purpose, revision, key_id, cipher, NULL
+                FROM l2_secrets
+                """);
+        }
+        if (tableExists(db, "l2_adapter_state")) {
+            db.update("""
+                INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                SELECT 'ADAPTER_ST', entry_ref, generation || char(0) || adapter_version, key, revision, updated_at, value, NULL
+                FROM l2_adapter_state
+                """);
+        }
+        if (tableExists(db, "l2_authorization_basis")) {
+            db.update("""
+                INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                SELECT 'AUTH_BASIS', operation_ref, '', '', 0, NULL, basis_json, NULL
+                FROM l2_authorization_basis
+                """);
+        }
+        if (tableExists(db, "l2_scope_bindings")) {
+            ensureColumn(db, "l2_scope_bindings", "session_workspace_ref", "TEXT");
+            db.query("SELECT tenant_ref, workspace_ref, scope_ref, target_ref, revision, updated_by, session_workspace_ref FROM l2_scope_bindings",
+                rs -> {
+                    var payload = com.netlivecowork.channel.contract.json.Json.obj().put("updatedBy", rs.getString(6));
+                    if (rs.getString(7) != null) payload.put("sessionWorkspaceRef", rs.getString(7));
+                    db.update("""
+                        INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                        VALUES('SCOPE_BIND', ?, ?, '', ?, ?, ?, NULL)
+                        """, rs.getString(1) + "\u0000" + rs.getString(2), rs.getString(3),
+                        rs.getLong(5), rs.getString(4), com.netlivecowork.channel.contract.json.Json.write(payload));
+                    return null;
+                });
+        }
+        if (tableExists(db, "l2_navigation_catalog")) {
+            db.update("""
+                INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                SELECT 'NAV_CAT', target_ref, '', '', 0, workspace_ref, summary_json, NULL
+                FROM l2_navigation_catalog
+                """);
+        }
+        if (tableExists(db, "l2_navigation_lists")) {
+            db.update("""
+                INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                SELECT 'NAV_LIST', scope_ref, kind, '', 0, NULL, items_json, NULL
+                FROM l2_navigation_lists
+                """);
+        }
+        if (tableExists(db, "l2_creation_workspaces")) {
+            db.update("""
+                INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                SELECT 'NAV_WS', tenant || char(0) || deployment || char(0) || principal, ref, '', 0, NULL, label, NULL
+                FROM l2_creation_workspaces
+                """);
+        }
+        if (tableExists(db, "device_registration_authorizations")) {
+            db.update("""
+                INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                SELECT 'DEV_AUTH', request_id, '', '', 0, service_ref, device_ref, NULL
+                FROM device_registration_authorizations
+                """);
+        }
+        if (tableExists(db, "l2_inbox_issued")) {
+            db.update("""
+                INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                SELECT 'INBOX_ISS', consumer, delivery_id, '', 0, NULL, NULL, NULL
+                FROM l2_inbox_issued
+                """);
+        }
+        if (tableExists(db, "l2_inbox_reads")) {
+            db.update("""
+                INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                SELECT 'INBOX_READ', mailbox, delivery_id, '', 0, NULL, read_at, NULL
+                FROM l2_inbox_reads
+                """);
+        }
+    }
+
+    private static boolean tableExists(Db db, String table) {
+        return db.queryOne("SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+            rs -> rs.getString(1), table) != null;
+    }
+
+    private static void ensureColumn(Db db, String table, String column, String type) {
+        boolean present = db.query("PRAGMA table_info(" + table + ")", rs -> rs.getString("name"))
+            .stream().anyMatch(name -> name != null && name.equalsIgnoreCase(column));
+        if (!present) {
+            db.ddl("ALTER TABLE " + table + " ADD COLUMN " + column + " " + type);
         }
     }
 }

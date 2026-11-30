@@ -43,6 +43,7 @@ public final class ConnectorHub implements BackendTransport, AutoCloseable {
     private final ServiceCredentialResolver credentials;
     private final Clock clock;
     private final L3Settings settings;
+    private final ExecutorService eventExecutor = Executors.newVirtualThreadPerTaskExecutor();
     ConnectorHub(DeviceRegistry devices,BackendRegistry backends,EventIngestService events,
                  ServiceCredentialResolver credentials,Clock clock,L3Settings settings){
         this.devices=devices;this.backends=backends;this.events=events;this.credentials=credentials;this.clock=clock;this.settings=settings;
@@ -102,11 +103,34 @@ public final class ConnectorHub implements BackendTransport, AutoCloseable {
         String sink=Json.text(headers,"X-Event-Sink-Ref"),authorization=Json.text(headers,"Authorization");
         long epoch=positive(headers,"X-Backend-Resource-Epoch"),revision=positive(headers,"X-Event-Sink-Revision");
         String bearer=authorization.startsWith("Bearer ")?authorization.substring(7):null;
-        IngestResult result=events.ingestFromService(serviceRef,sink,bearer,epoch,revision,Json.write(frame.path("body")));
+        String frameId=Json.text(frame,"id");
+        JsonNode eventBody=frame.path("body");
+        String bodyJson=Json.write(eventBody);
+        if(eventBody.has("observation")){
+            // Host completion observations call back over this same connector socket to verify authorization;
+            // run off the WebSocket reader thread so response frames can still be read without deadlocking.
+            eventExecutor.execute(()->{
+                try{deliverEventAck(c,frameId,serviceRef,sink,bearer,epoch,revision,bodyJson);}
+                catch(IOException ignored){drop(c);}
+            });
+            return;
+        }
+        deliverEventAck(c,frameId,serviceRef,sink,bearer,epoch,revision,bodyJson);
+    }
+    private void deliverEventAck(Connection c,String frameId,String serviceRef,String sink,String bearer,
+                                 long epoch,long revision,String bodyJson)throws IOException{
+        IngestResult result;
+        try {
+            result = events.ingestFromService(serviceRef, sink, bearer, epoch, revision, bodyJson);
+        } catch (ChannelContractException e) {
+            result = IngestResult.rejected(e.toError());
+        } catch (RuntimeException e) {
+            result = IngestResult.rejected(ChannelErrorCode.INTERNAL_ERROR.error("Event intake failed"));
+        }
         int status=result.accepted()?200:switch(result.error().errorCode()){case UNAVAILABLE,INTERNAL_ERROR->503;case REQUEST_CONFLICT->409;case AUTH_REQUIRED->401;case INVALID_ARGUMENT->400;default->403;};
         var body=Json.obj();if(result.accepted())body.put("event_id",result.eventId()).put("status","accepted");
         else body.set("error",Json.obj().put("code",result.error().code()).put("message",result.error().message()));
-        c.send(Json.write(Json.obj().put("type","event_ack").put("id",Json.text(frame,"id"))
+        c.send(Json.write(Json.obj().put("type","event_ack").put("id",frameId)
             .put("generation",c.generation).put("status",status).set("body",body)));
     }
     private static long positive(JsonNode n,String key){String s=Json.text(n,key);if(!s.matches("[0-9]{1,15}"))throw new IllegalArgumentException("Invalid event binding");long v=Long.parseLong(s);if(v<1)throw new IllegalArgumentException("Invalid event binding");return v;}
@@ -156,5 +180,5 @@ public final class ConnectorHub implements BackendTransport, AutoCloseable {
         if(bytes.length>L3Settings.FILE_SIZE_LIMIT_BYTES)throw new IOException("Backend file exceeds limit");
         return new FileReadResult(metadata,bytes);
     }
-    public void close(){for(Connection c:online.values())drop(c);}
+    public void close(){eventExecutor.shutdownNow();for(Connection c:online.values())drop(c);}
 }

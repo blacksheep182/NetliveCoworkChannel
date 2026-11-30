@@ -11,8 +11,13 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * 后端专用 HTTP 客户端（l3-backend.md §3.2、§4、§5.3）。只发送业务请求：平台 ID、目的地、按钮与
@@ -64,9 +69,8 @@ final class PythonBackendClient implements BackendTransport {
         HttpRequest.Builder builder = request(service, "GET", fill(settings.endpoints().file(), "fileId",
             backendFileId))
             .timeout(Duration.ofMillis(Math.max(settings.httpTimeoutMs(), 30_000L)));
-        HttpResponse<InputStream> response = http.send(builder.build(),
-            HttpResponse.BodyHandlers.ofInputStream());
-        try (InputStream body = response.body()) {
+        return readResponse(builder.build(), response -> {
+            InputStream body = response.body();
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 throw new ChannelContractException(statusCode(response.statusCode()),
                     "backend file read failed with HTTP " + response.statusCode());
@@ -84,7 +88,7 @@ final class PythonBackendClient implements BackendTransport {
                 out.write(buffer, 0, read);
             }
             return new FileReadResult(metadata, out.toByteArray());
-        }
+        });
     }
 
     static ChannelErrorCode statusCode(int status) {
@@ -129,10 +133,9 @@ final class PythonBackendClient implements BackendTransport {
             builder.header("Content-Type", "application/json; charset=utf-8");
             builder.method(method, HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8));
         }
-        HttpResponse<java.io.InputStream> response = http.send(builder.build(),
-            HttpResponse.BodyHandlers.ofInputStream());
-        try (java.io.InputStream in = response.body()) {
-            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        return readResponse(builder.build(), response -> {
+            InputStream in = response.body();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int total = 0;
             int n;
@@ -144,6 +147,37 @@ final class PythonBackendClient implements BackendTransport {
                 out.write(buf, 0, n);
             }
             return new Reply(response.statusCode(), out.toString(StandardCharsets.UTF_8), retryAfterMs(response));
+        });
+    }
+
+    @FunctionalInterface
+    private interface ResponseReader<T> {
+        T read(HttpResponse<InputStream> response) throws IOException;
+    }
+
+    private <T> T readResponse(HttpRequest request, ResponseReader<T> reader) throws IOException, InterruptedException {
+        // ofInputStream completes at the headers. Keep the body read inside the same deadline.
+        var task = new FutureTask<T>(() -> {
+            var response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            try (var body = response.body()) {
+                return reader.read(response);
+            }
+        });
+        Thread.startVirtualThread(task);
+        try {
+            return task.get(request.timeout().orElseThrow().toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            throw new HttpTimeoutException("Backend response timed out");
+        } catch (ExecutionException e) {
+            switch (e.getCause()) {
+                case IOException io -> throw io;
+                case InterruptedException interrupted -> throw interrupted;
+                case RuntimeException runtime -> throw runtime;
+                case Error error -> throw error;
+                default -> throw new IOException("Backend response failed", e.getCause());
+            }
+        } finally {
+            task.cancel(true);
         }
     }
 

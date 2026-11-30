@@ -2,6 +2,7 @@ package com.netlivecowork.channel.l2;
 
 import com.netlivecowork.channel.contract.*;
 import com.netlivecowork.channel.contract.adapter.EntryConfig;
+import com.netlivecowork.channel.contract.json.Json;
 import com.netlivecowork.channel.contract.json.PacketJson;
 import com.netlivecowork.channel.infra.*;
 import com.netlivecowork.channel.l2.store.*;
@@ -70,10 +71,9 @@ final class DurableInboxService {
             requireRecipient(d,a);String mail=mailbox(entry,d);
             var consumer=inbox.consumer(mail,request.consumerKey(),Ids.next("iconsumer"));
             long position=consumer.received();
-            var cursor=request.cursor()==null?null:inbox.cursor(request.cursor());
+            var cursor=request.cursor()==null?null:decodeCursor(consumer, request.cursor());
             if(request.cursor()!=null) {
-                requireCursor(cursor,consumer);
-                if(!Instant.parse(cursor.expiry()).isAfter(clock.instant()))return gap(entry,consumer,"cursor_expired");
+                if(!cursor.expiry().isAfter(clock.instant()))return gap(entry,consumer,"cursor_expired");
                 if(cursor.resync()) {
                     if(cursor.end()<consumer.baseline())fail(ChannelErrorCode.INVALID_ARGUMENT,"Recovery baseline is stale");
                     if(cursor.end()>consumer.baseline())inbox.baseline(consumer,Math.max(consumer.received(),cursor.end()),clock.instant().toString());
@@ -91,7 +91,7 @@ final class DurableInboxService {
                 items.add(new DeliveryInbox.Item(Long.toString(row.seq()),PacketJson.decDelivery(row.body()),inbox.readAt(mail,row.delivery())));
                 inbox.issued(consumer.ref(),row.delivery());
             }
-            String next=cursor!=null && !cursor.resync() && position==end && Instant.parse(cursor.expiry()).isAfter(clock.instant().plusSeconds(600))
+            String next=cursor!=null && !cursor.resync() && position==end && cursor.expiry().isAfter(clock.instant().plusSeconds(600))
                 ?request.cursor():cursor(entry,consumer,position,end,false);
             return DeliveryInbox.Result.page(new DeliveryInbox.Page(consumer.ref(),items,next,rows.size()>request.pageSize()));
         }));
@@ -102,8 +102,8 @@ final class DurableInboxService {
             var consumer=inbox.consumer(ack.consumerRef());
             if(consumer==null || !consumer.mailbox().equals(mailbox(entry,d)))fail(ChannelErrorCode.PERMISSION_DENIED,"Consumer belongs to another identity");
             if("received".equals(ack.kind())) {
-                var cursor=inbox.cursor(ack.throughCursor());requireCursor(cursor,consumer);
-                if(cursor.resync() || !Instant.parse(cursor.expiry()).isAfter(clock.instant()) || cursor.baseline()!=consumer.baseline() || cursor.start()>consumer.received())
+                var cursor = decodeCursor(consumer, ack.throughCursor());
+                if(cursor.resync() || !cursor.expiry().isAfter(clock.instant()) || cursor.baseline()!=consumer.baseline() || cursor.start()>consumer.received())
                     fail(ChannelErrorCode.INVALID_ARGUMENT,"Confirm only a contiguous issued inbox page");
                 for(var item:inbox.items(consumer.mailbox(),cursor.start(),101)) {
                     if(item.seq()>cursor.end())break;
@@ -126,11 +126,28 @@ final class DurableInboxService {
         return DeliveryInbox.Result.gap(reason,cursor(e,c,c.received(),baseline,true));
     }
     private String cursor(EntryConfig e,InboxRepository.Consumer c,long start,long end,boolean resync) {
-        String token=Ids.next("icursor");
-        inbox.cursor(token,new InboxRepository.Cursor(c.ref(),start,end,c.baseline(),resync,clock.instant().plusSeconds(setting(e,"cursorTtlSeconds",1800,60,86400)).toString()));return token;
+        Instant expiry = clock.instant().plusSeconds(setting(e, "cursorTtlSeconds", 1800, 60, 86400));
+        var payload = new Cursor(start, end, c.baseline(), resync, expiry);
+        return cursorBox(c).encrypt(Json.write(Json.toNode(payload)), c.ref());
     }
-    private void requireCursor(InboxRepository.Cursor cursor,InboxRepository.Consumer c) {
-        if(cursor==null || !cursor.consumer().equals(c.ref()))fail(ChannelErrorCode.INVALID_ARGUMENT,"Cursor does not belong to this consumer");
+
+    // The consumer key survives restarts. An expired token can still prove ownership after a sweep.
+    private record Cursor(long start, long end, long baseline, boolean resync, Instant expiry) {}
+
+    private static SecretBox cursorBox(InboxRepository.Consumer consumer) {
+        return new SecretBox(consumer.cursorKey(), "inbox-cursor");
+    }
+
+    private static Cursor decodeCursor(InboxRepository.Consumer consumer, String token) {
+        if (token.length() > 512) throw Json.invalid("Invalid inbox cursor");
+        SecretBox box = cursorBox(consumer);
+        String payload;
+        try {
+            payload = box.decrypt(token, box.keyId(), consumer.ref());
+        } catch (IllegalStateException e) {
+            throw Json.invalid("Cursor does not belong to this consumer");
+        }
+        return Json.fromNode(Json.read(payload), Cursor.class);
     }
     private void requireRecipient(DirectoryRepository.DestinationRow d,DirectoryRepository.AdmissionRow a) {
         if(!a.callerRef().equals(d.callerRef()) || !a.identitySubjectKind().equals(d.identitySubjectKind()) || !a.identitySubjectKey().equals(d.identitySubjectKey()))fail(ChannelErrorCode.PERMISSION_DENIED,"Inbox recipient changed");

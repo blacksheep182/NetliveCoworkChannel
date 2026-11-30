@@ -10,6 +10,35 @@ import org.junit.jupiter.api.Test;
 
 /** A body-bearing request must remain HTTP/1.1 for FastAPI/Uvicorn interoperability. */
 class BackendTransportHttpTest {
+    @Test void bodyStallAfterHeadersHonorsRequestDeadline() throws Exception {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var firstByte = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        server.createContext("/stall", exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(200, 2);
+                var body = exchange.getResponseBody();
+                body.write('a');
+                body.flush();
+                firstByte.countDown();
+                if (release.await(5, java.util.concurrent.TimeUnit.SECONDS)) body.write('b');
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        server.start();
+        try {
+            var service = new BackendService("service", "tenant", "workspace", "test",
+                "http://127.0.0.1:" + server.getAddress().getPort(), AccessType.LOCAL, null, true);
+            var client = new PythonBackendClient(TestFixtures.settings(800, 1, false, false), null);
+            assertThrows(java.net.http.HttpTimeoutException.class, () -> client.get(service, "/stall"));
+            assertEquals(0, firstByte.getCount(), "timeout must occur after headers and a partial body");
+        } finally {
+            release.countDown();
+            server.stop(0);
+        }
+    }
+
     @Test void postDoesNotAttemptH2cUpgradeAndPreservesJsonBody() throws Exception {
         HttpServer server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
         AtomicReference<String> upgrade=new AtomicReference<>();

@@ -35,6 +35,26 @@ import org.junit.jupiter.api.Test;
 /** 契约 JSON 的编解码对称性与严格拒绝（data-contracts.md 约定）。 */
 class PacketJsonTest {
 
+    @Test void approvalResponseOrderIsStableOnTheWire() {
+        var prompt = Json.obj().put("kind", "approval");
+        prompt.putArray("content");
+        prompt.putArray("allowedResponses").add("reject").add("approve");
+        assertEquals(Json.arr().add("approve").add("reject"),
+            ContentJson.encode(ContentJson.decodePrompt(prompt)).get("allowedResponses"));
+    }
+
+    @Test void fileSizeMustBeAnIntegerInStandaloneAndNestedMetadata() {
+        var meta = Json.obj().put("name", "a.bin").put("mediaType", "application/octet-stream").put("sizeBytes", "12");
+        var grant = Json.obj().put("backendFileId", "bf-1");
+        grant.set("metadata", meta);
+        assertEquals(ChannelErrorCode.INVALID_ARGUMENT,
+            assertThrows(ChannelContractException.class, () -> ContentJson.decodeMetadata(meta)).code());
+        assertEquals(ChannelErrorCode.INVALID_ARGUMENT,
+            assertThrows(ChannelContractException.class, () -> ContentJson.decodeBackendFile(grant)).code());
+        meta.put("sizeBytes", 12);
+        assertEquals(12L, ContentJson.decodeBackendFile(grant).metadata().sizeBytes());
+    }
+
     private static final Instant NOW = Instant.parse("2026-10-27T08:00:00Z");
     private static final Producer L2 = new Producer(Layer.L2, "test-l2");
 
@@ -201,6 +221,18 @@ class PacketJsonTest {
         }
         ChannelContractException ex = assertThrows(ChannelContractException.class,
             () -> Json.read(deep.toString()));
+        assertEquals(ChannelErrorCode.INVALID_ARGUMENT, ex.code());
+    }
+
+    @Test
+    void allowsLargeBase64StringAndRejectsFloatingPointFileSize() {
+        String largeBase64 = "A".repeat(2 * 1024 * 1024);
+        var parsed = Json.read("{\"bodyBase64\":\"" + largeBase64 + "\"}");
+        assertEquals(largeBase64.length(), parsed.path("bodyBase64").asText().length());
+
+        var floatMeta = Json.read("{\"name\":\"a.bin\",\"mediaType\":\"application/octet-stream\",\"sizeBytes\":12.9}");
+        ChannelContractException ex = assertThrows(ChannelContractException.class,
+            () -> ContentJson.decodeMetadata(floatMeta));
         assertEquals(ChannelErrorCode.INVALID_ARGUMENT, ex.code());
     }
 }

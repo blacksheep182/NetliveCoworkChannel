@@ -18,6 +18,9 @@ import java.util.concurrent.Executors;
  */
 public final class L3Module implements AutoCloseable {
 
+    private final Db db;
+    private final ApplicationIntakePort intake;
+    private final L3Settings settings;
     private final BackendProtocol protocol;
     private final DeviceRegistry devices;
     private final ConnectorHub connectors;
@@ -47,9 +50,12 @@ public final class L3Module implements AutoCloseable {
     public L3Module(Db db,Clock clock,L3Settings settings,ApplicationIntakePort intake,
                     ServiceCredentialResolver credentials,BackendIdentityResolver identities,DeviceSecrets secrets) {
         Objects.requireNonNull(db, "db");
+        this.db = db;
+        this.intake = intake;
         L3Schema.apply(db);
         this.registry = new BackendRegistry(db, Objects.requireNonNull(clock, "clock"));
         L3Settings resolvedSettings = settings == null ? L3Settings.defaults() : settings;
+        this.settings = resolvedSettings;
         this.executor = Executors.newVirtualThreadPerTaskExecutor();
         this.dispatches = new DispatchStore(db, clock);
         this.interactions = new InteractionStore(db, clock, registry);
@@ -94,10 +100,36 @@ public final class L3Module implements AutoCloseable {
         return events;
     }
 
-    /** 周期维护连接器心跳与超时状态。事件已改为单事务直写 L2，无需独立回传泵。 */
+    /** 周期维护连接器心跳并排空升级前遗留在旧表 backend_events 中的待转发事件。 */
     public int forwardOnce(int limit) {
         connectors.tick();
-        return 0;
+        if (limit < 1 || intake == null) {
+            return 0;
+        }
+        if (db.queryOne("SELECT name FROM sqlite_master WHERE type='table' AND name='backend_events'",
+                rs -> rs.getString(1)) == null) {
+            return 0;
+        }
+        var pending = db.query("""
+            SELECT backend_event_ref, verified_json FROM backend_events
+            WHERE forward_status IN ('pending', 'sending') ORDER BY updated_at LIMIT ?
+            """, rs -> new String[]{rs.getString(1), rs.getString(2)}, limit);
+        int acked = 0;
+        for (String[] row : pending) {
+            try {
+                var event = com.netlivecowork.channel.contract.json.PacketJson.decVerifiedEvent(row[1]);
+                var ack = intake.receiveEvent(event).toCompletableFuture()
+                    .get(Math.max(1_000L, settings.httpTimeoutMs()), java.util.concurrent.TimeUnit.MILLISECONDS);
+                if (ack != null && ack.accepted()) {
+                    db.update("UPDATE backend_events SET forward_status='acked', acked_at=? WHERE backend_event_ref=?",
+                        java.time.Instant.now().toString(), row[0]);
+                    acked++;
+                }
+            } catch (Exception ignored) {
+                // Keep row pending for retry on next tick.
+            }
+        }
+        return acked;
     }
 
     public void start() {

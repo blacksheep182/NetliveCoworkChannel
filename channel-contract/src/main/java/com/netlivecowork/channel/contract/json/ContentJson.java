@@ -115,8 +115,15 @@ public final class ContentJson {
 
     public static ObjectNode encode(BackendFileGrant grant) { return Json.toNode(grant); }
     public static ObjectNode encode(FileMetadata metadata) { return Json.toNode(metadata); }
-    public static FileMetadata decodeMetadata(JsonNode node) { return Json.fromNode(node, FileMetadata.class); }
-    public static BackendFileGrant decodeBackendFile(JsonNode node) { return Json.fromNode(node, BackendFileGrant.class); }
+    public static FileMetadata decodeMetadata(JsonNode node) {
+        Json.onlyFields(node, "name", "mediaType", "sizeBytes");
+        return new FileMetadata(Json.text(node, "name"), Json.text(node, "mediaType"), Json.reqLong(node, "sizeBytes"));
+    }
+
+    public static BackendFileGrant decodeBackendFile(JsonNode node) {
+        Json.onlyFields(node, "backendFileId", "metadata");
+        return new BackendFileGrant(Json.text(node, "backendFileId"), decodeMetadata(Json.obj(node, "metadata")));
+    }
 
     public static ObjectNode encode(InteractionPrompt prompt) {
         ObjectNode node = Json.obj();
@@ -161,7 +168,9 @@ public final class ContentJson {
     }
 
     private static ArrayNode encodeContent(List<ContentPart> content) { return Json.mapArray(content, ContentJson::encode); }
-    private static ArrayNode encodeAllowed(Set<InteractionPrompt.AllowedResponse> allowed) { return Json.strArray(allowed.stream().map(InteractionPrompt.AllowedResponse::wire).toList()); }
+    private static ArrayNode encodeAllowed(Set<InteractionPrompt.AllowedResponse> allowed) {
+        return Json.strArray(allowed.stream().map(InteractionPrompt.AllowedResponse::wire).sorted().toList());
+    }
 
     private static Set<InteractionPrompt.AllowedResponse> decodeAllowed(JsonNode array) {
         Set<InteractionPrompt.AllowedResponse> allowed = EnumSet.noneOf(InteractionPrompt.AllowedResponse.class);

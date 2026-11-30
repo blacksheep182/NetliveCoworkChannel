@@ -61,13 +61,14 @@ class DurableInboxTest {
     }
     @Test void restartKeepsContentsAndRevokesTheOldHost() {
         try(var f=new Fixture()) {
+            var cursorBeforeRestart = f.read(CLIENT, null).page().nextCursor();
             var d=f.message("restart","body-restart");var r=f.append(d);f.t.module.close();
             var restarted=new L2Module(f.t.db,f.t.clock,TestModule.settings(),f.t.catalog,f.t.backend,null);
             try {
                 restarted.start();var host=f.t.adapter.host;
                 assertThrows(RuntimeException.class,()->f.host.inbox().append(d.deliveryId()).toCompletableFuture().join());
                 var a=host.ingress().resolve(verified("reconnect","alice")).toCompletableFuture().join();
-                var page=host.inbox().read(a.admissionRef(),new DeliveryInbox.Request(CLIENT,null,20)).toCompletableFuture().join().page();
+                var page=host.inbox().read(a.admissionRef(),new DeliveryInbox.Request(CLIENT,cursorBeforeRestart,20)).toCompletableFuture().join().page();
                 assertEquals(r.sequence(),page.items().getFirst().sequence());assertEquals(d.deliveryId(),page.items().getFirst().delivery().deliveryId());
             } finally { restarted.close(); }
         }
@@ -92,6 +93,29 @@ class DurableInboxTest {
             assertEquals(r.receiptRef(),((DeliveryReceipt.Accepted)f.host.inbox().queryReceipt(d.deliveryId()).toCompletableFuture().join()).receiptRef());
         }
     }
+    @Test void expiredCursorRecoversAfterSweepOnlyForItsOwner() {
+        try (var f = new Fixture()) {
+            var delivery = f.message("offline", "body-offline");
+            f.append(delivery);
+            var page = f.read(CLIENT, null).page();
+            f.t.clock.advanceMillis(1_801_000);
+            f.t.module.tick();
+            var admission = f.host.ingress().resolve(verified("reconnect", "alice")).toCompletableFuture().join();
+            var inbox = f.host.inbox();
+            var expired = new DeliveryInbox.Request(CLIENT, page.nextCursor(), 20);
+            var gap = inbox.read(admission.admissionRef(), expired).toCompletableFuture().join();
+            assertEquals("cursor_expired", gap.reason());
+            var recovered = inbox.read(admission.admissionRef(), new DeliveryInbox.Request(CLIENT, gap.resyncCursor(), 20))
+                .toCompletableFuture().join().page();
+            assertEquals(delivery, recovered.items().getFirst().delivery());
+            assertThrows(RuntimeException.class, () -> inbox.read(admission.admissionRef(),
+                new DeliveryInbox.Request(OTHER, page.nextCursor(), 20)).toCompletableFuture().join());
+            assertThrows(RuntimeException.class, () -> inbox.acknowledge(admission.admissionRef(),
+                new DeliveryInbox.Acknowledgement(page.consumerRef(), "received", page.nextCursor(), null))
+                .toCompletableFuture().join());
+        }
+    }
+
     @Test void completionBeforeMessagesKeepsStableReferencesAndOneNotice() {
         try(var f=new Fixture()) {
             f.t.module.intake().receiveEvent(new VerifiedBackendEvent("be-complete",new EventSource("resource-1","complete"),f.accepted.operationRef(),"target-1",null,EventType.TASK_COMPLETED,f.t.clock.instant(),null,

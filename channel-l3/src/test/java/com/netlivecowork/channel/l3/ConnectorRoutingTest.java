@@ -34,6 +34,56 @@ class ConnectorRoutingTest {
         public void send(String s)throws IOException{sent.add(s);}
         public void close(){closed=true;}
     }
+    @Test void unavailableObservationGetsAnAckAndTheSameConnectionCanRetry() throws Exception {
+        var attempts = new AtomicInteger();
+        var intake = new com.netlivecowork.channel.contract.port.ApplicationIntakePort() {
+            public CompletionStage<IntakeAck> receiveEvent(VerifiedBackendEvent event) {
+                if (attempts.getAndIncrement() == 0) {
+                    throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "subscription check unavailable");
+                }
+                return CompletableFuture.completedFuture(IntakeAck.ok());
+            }
+            public CompletionStage<IntakeAck> receiveReceipt(ReceiptPacket receipt) {
+                return CompletableFuture.completedFuture(IntakeAck.ok());
+            }
+        };
+        try (Db db = Db.memory(); var m = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(), intake,
+                ref -> "secret", TestFixtures.identities(), PROTECTION)) {
+            connector(m);
+            m.events().registerSink(TestFixtures.SINK, TestFixtures.SERVICE, "event-token");
+            var replies = new LinkedBlockingQueue<com.fasterxml.jackson.databind.JsonNode>();
+            var wire = new Wire() {
+                @Override public void send(String text) { replies.add(Json.read(text)); }
+            };
+            var connection = m.connectors().open(credential(m).token(), wire);
+            assertEquals("welcome", replies.remove().path("type").asText());
+            var frame = Json.obj().put("type", "event").put("id", "attempt-1")
+                .put("generation", connection.generation()).put("serviceRef", TestFixtures.SERVICE);
+            frame.putObject("headers").put("X-Event-Sink-Ref", TestFixtures.SINK)
+                .put("Authorization", "Bearer event-token").put("X-Backend-Resource-Epoch", "1")
+                .put("X-Event-Sink-Revision", "1");
+            var body = frame.putObject("body");
+            body.putObject("observation").put("ref", "sub-" + "a".repeat(32)).put("revision", 1);
+            var event = body.putObject("event").put("version", "1").put("eventId", "event-1")
+                .put("type", "task.completed").put("occurredAt", TestFixtures.NOW.toString());
+            event.putObject("resource").put("sessionId", TestFixtures.SESSION).put("taskId", "task-1");
+            event.putObject("payload").put("revision", 1).putArray("resultMessageIds").add("message-1");
+
+            connection.receive(Json.write(frame));
+            var rejected = replies.poll(3, TimeUnit.SECONDS);
+            assertNotNull(rejected);
+            assertEquals("event_ack", rejected.path("type").asText());
+            assertEquals("attempt-1", rejected.path("id").asText());
+            assertEquals(503, rejected.path("status").asInt(), rejected::toString);
+            assertEquals("UNAVAILABLE", rejected.at("/body/error/code").asText());
+            connection.receive(Json.write(frame.put("id", "attempt-2")));
+            var accepted = replies.poll(3, TimeUnit.SECONDS);
+            assertNotNull(accepted);
+            assertEquals(200, accepted.path("status").asInt());
+            assertEquals(2, attempts.get());
+        }
+    }
+
     @Test void cloudAndSameMachineUseRealHttpWithoutDeviceConnections()throws Exception{
         for(AccessType type:List.of(AccessType.CLOUD,AccessType.LOCAL))try(Db db=Db.memory();
             TestBackend backend=new TestBackend(c->TestBackend.Response.json(200,"{\"ok\":true}"));L3Module m=module(db)){

@@ -24,7 +24,8 @@ public final class Json {
     private static final ObjectMapper MAPPER = createMapper();
     private static final ObjectMapper RECORD_MAPPER = createMapper()
         .setSerializationInclusion(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-        .enable(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES);
+        .enable(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
+        .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT);
 
     private static ObjectMapper createMapper() {
         ObjectMapper mapper = new ObjectMapper()
@@ -35,7 +36,7 @@ public final class Json {
         mapper.getFactory().setStreamReadConstraints(
             com.fasterxml.jackson.core.StreamReadConstraints.builder()
                 .maxNestingDepth(64)
-                .maxStringLength(1_048_576)
+                .maxStringLength(48 * 1024 * 1024)
                 .maxNumberLength(64)
                 .maxNameLength(256)
                 .build());
@@ -276,7 +277,7 @@ public final class Json {
 
     /** 未定义字段一律拒绝：契约写明“未定义字段及不符合 schema 的内容一律拒绝”。 */
     public static void onlyFields(JsonNode node, String... allowed) {
-        if (!node.isObject()) {
+        if (node == null || !node.isObject()) {
             throw invalid("object is required");
         }
         Set<String> allowedSet = new HashSet<>(Set.of(allowed));

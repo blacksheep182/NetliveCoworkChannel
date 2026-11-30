@@ -175,4 +175,35 @@ class EventIngestTest {
         assertNotNull(requestKey);
         return requestKey;
     }
+
+    @Test
+    void legacyL3DatabaseMigratesDispatchBindingsAndDrainsPendingBackendEvents() throws Exception {
+        Db db = TestFixtures.db(tempDir);
+        // Simulate pre-71afc9f legacy dispatches, backend_request_bindings, and un-acked backend_events
+        db.ddl(
+            "CREATE TABLE dispatches(operation_ref TEXT PRIMARY KEY,packet_id TEXT,command_type TEXT,target_ref TEXT,service_ref TEXT,session_id TEXT,resource_epoch INTEGER,request_key TEXT,payload_digest TEXT,phase TEXT,attempts INTEGER,owner TEXT,lease_until TEXT,receipt TEXT,last_error TEXT,created_at TEXT,updated_at TEXT)",
+            "CREATE TABLE backend_request_bindings(operation_ref TEXT PRIMARY KEY,tenant_ref TEXT,workspace_ref TEXT,principal_ref TEXT,request_digest TEXT,sink_ref TEXT,backend_id TEXT,client_id TEXT,accepted_receipt TEXT,sink_revision INTEGER,interaction_ref TEXT)",
+            "CREATE TABLE backend_events(backend_event_ref TEXT PRIMARY KEY,resource_ref TEXT,source_event_id TEXT,target_ref TEXT,operation_ref TEXT,request_key TEXT,event_type TEXT,occurred_at TEXT,content_digest TEXT,verified_json TEXT,forward_status TEXT,attempts INTEGER,next_attempt_at INTEGER,lease_until INTEGER,owner TEXT,last_error TEXT,received_at TEXT,acked_at TEXT,updated_at INTEGER)"
+        );
+        db.update("INSERT INTO dispatches VALUES('op-old','p1','INPUT_SUBMIT','target-1','svc-1','session-1',1,'rk-1','pd-1','SENT_UNKNOWN',1,NULL,NULL,NULL,NULL,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')");
+        db.update("INSERT INTO backend_request_bindings VALUES('op-old','t1','w1','alice','rd-1','sink-1','b1','c1','{}',2,NULL)");
+        var legacyVerified = new com.netlivecowork.channel.contract.VerifiedBackendEvent(
+            "backend-event-old", new com.netlivecowork.channel.contract.EventSource("svc-1/session-1/1", "evt-legacy"),
+            "op-old", "target-1", null, com.netlivecowork.channel.contract.EventType.MESSAGE_READY,
+            java.time.Instant.parse("2026-10-27T10:00:00Z"), null,
+            new com.netlivecowork.channel.contract.AgentEventPayload.MessageReady(
+                java.util.List.of(new com.netlivecowork.channel.contract.NormalizedContentPart.Text("p1", "legacy", com.netlivecowork.channel.contract.ContentPart.Text.Format.PLAIN)),
+                "m-legacy", null));
+        db.update("INSERT INTO backend_events VALUES('backend-event-old','svc-1/session-1/1','evt-legacy','target-1','op-old','rk-1','message.ready','2026-10-27T10:00:00Z','cd-1',?,'pending',0,0,NULL,NULL,NULL,'2026-10-27T10:00:00Z',NULL,0)",
+            Json.write(PacketJson.enc(legacyVerified)));
+
+        TestFixtures.RecordingIntake intake = new TestFixtures.RecordingIntake();
+        try (L3Module module = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(), intake)) {
+            assertEquals("rd-1", TestFixtures.scalar(db, "SELECT request_digest FROM dispatches WHERE operation_ref='op-old'"));
+            assertEquals(1, module.forwardOnce(10));
+            assertEquals(1, intake.received().size());
+            assertEquals("evt-legacy", intake.received().get(0).source().sourceEventId());
+            assertEquals("acked", TestFixtures.scalar(db, "SELECT forward_status FROM backend_events WHERE backend_event_ref='backend-event-old'"));
+        }
+    }
 }

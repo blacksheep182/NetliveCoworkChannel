@@ -84,24 +84,27 @@ public final class EventIntakeService implements ApplicationIntakePort {
             return CompletableFuture.completedFuture(receiveObservation(event));
         }
         String digest = Digests.sha256(Json.write(PacketJson.enc(event)));
-        EventRepository.EventRow existing = events.find(event.source().resourceRef(),
-            event.source().sourceEventId());
-        if (existing != null) {
-            if (existing.payloadDigest().equals(digest)) {
-                return CompletableFuture.completedFuture(IntakeAck.ok());
+        IntakeAck precheck = db.tx(connection -> {
+            EventRepository.EventRow existing = events.find(event.source().resourceRef(),
+                event.source().sourceEventId());
+            if (existing != null) {
+                if (existing.payloadDigest().equals(digest)) {
+                    return IntakeAck.ok();
+                }
+                events.markState(existing.resourceRef(), existing.sourceEventId(),
+                    EventRepository.EventState.QUARANTINED, existing.packetId(), existing.packetJson(),
+                    "同一来源事件 ID 出现不同内容，已隔离待核对");
+                return IntakeAck.rejected(ChannelError.of(
+                    ChannelErrorCode.REQUEST_CONFLICT, "source event ID was already received with different content"));
             }
-            events.markState(existing.resourceRef(), existing.sourceEventId(),
-                EventRepository.EventState.QUARANTINED, existing.packetId(), existing.packetJson(),
-                "同一来源事件 ID 出现不同内容，已隔离待核对");
-            return CompletableFuture.completedFuture(IntakeAck.rejected(ChannelError.of(
-                ChannelErrorCode.REQUEST_CONFLICT, "source event ID was already received with different content")));
-        }
-        boolean inserted = events.insert(new EventRepository.EventRow(event.source().resourceRef(),
-            event.source().sourceEventId(), event.backendEventRef(), digest,
-            Json.write(PacketJson.enc(event)), null, null,
-            EventRepository.EventState.PENDING_RELATION, null));
-        if (!inserted) {
-            return CompletableFuture.completedFuture(IntakeAck.ok());
+            boolean inserted = events.insert(new EventRepository.EventRow(event.source().resourceRef(),
+                event.source().sourceEventId(), event.backendEventRef(), digest,
+                Json.write(PacketJson.enc(event)), null, null,
+                EventRepository.EventState.PENDING_RELATION, null));
+            return inserted ? null : IntakeAck.ok();
+        });
+        if (precheck != null) {
+            return CompletableFuture.completedFuture(precheck);
         }
         try {
             normalize(event, digest);
