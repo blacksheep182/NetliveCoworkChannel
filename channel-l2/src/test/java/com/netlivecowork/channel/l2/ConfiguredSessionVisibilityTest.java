@@ -65,4 +65,40 @@ class ConfiguredSessionVisibilityTest {
         var ids=new java.util.HashSet<>(first.items().stream().map(SessionSummary::targetRef).toList());
         second.items().forEach(s->assertTrue(ids.add(s.targetRef()))); assertEquals(24,ids.size()); assertFalse(ids.contains("target-25"));
     }
+    @Test void managedEntryFiltersOutSessionsDeniedByEntryPermissionsInsteadOfFailing() {
+        var t = fixture(2); own(t,"alice","target-1"); own(t,"alice","target-2");
+        String permRef = "ep-0123456789abcdef0123456789abcdef";
+        t.db.update("UPDATE l2_entries SET channel_policy_ref=? WHERE entry_ref=?",
+            "host/svc-1/" + permRef, TestModule.ENTRY);
+        t.db.update("""
+            INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+            VALUES('ACCESS',?,?,'',1,'[]',?,NULL)
+            ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET num_val=excluded.num_val,payload=excluded.payload
+            """, TestModule.TENANT + "\u0000" + TestModule.WORKSPACE, "alice", "[\"target-1\",\"target-2\"]");
+
+        // No sessions granted to the managed entry -> empty list, no PERMISSION_DENIED crash
+        t.backend.entryPermissionHandler = (svc, perm, action, body) -> {
+            assertEquals("snapshot", action);
+            var snap = Json.obj().put("permissionRef", perm).put("generation", 1);
+            snap.set("targets", Json.obj());
+            snap.set("workspaces", Json.arr());
+            snap.set("channelGenerations", Json.obj());
+            return snap;
+        };
+        assertTrue(list(t,"alice",null,20).items().isEmpty());
+
+        // Only target-2 granted to the managed entry -> filters out target-1 cleanly
+        t.backend.entryPermissionHandler = (svc, perm, action, body) -> {
+            assertEquals("snapshot", action);
+            var snap = Json.obj().put("permissionRef", perm).put("generation", 1);
+            snap.set("targets", Json.obj().put("target-2", 0));
+            snap.set("workspaces", Json.arr());
+            snap.set("channelGenerations", Json.obj().put("target-2", 0));
+            return snap;
+        };
+        assertEquals(List.of("target-2"),
+            list(t,"alice",null,20).items().stream().map(SessionSummary::targetRef).toList());
+        assertInstanceOf(ChannelResponse.Rejected.class,
+            submit(t,"alice",new ChannelOperation.SessionSelect("target-1",0)));
+    }
 }

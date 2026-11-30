@@ -246,8 +246,14 @@ final class TestModule {
             new CopyOnWriteArrayList<>();
         volatile Function<CommandPacket, CommandOutcome> outcome = this::acceptCommand;
         volatile java.util.function.Function<TrustedCall,CompletionStage<com.netlivecowork.channel.contract.SessionAccess.Catalog>> catalogProvider = call -> CompletableFuture.failedFuture(new UnsupportedOperationException("catalog not configured"));
+        @FunctionalInterface interface EntryPermissionHandler { JsonNode handle(String serviceRef, String permissionRef, String action, JsonNode body); }
+        volatile EntryPermissionHandler entryPermissionHandler = null;
         @Override public CompletionStage<com.netlivecowork.channel.contract.SessionAccess.Catalog> discoverOwnedSessions(TrustedCall call) { return catalogProvider.apply(call); }
         @Override public CompletionStage<Void> registerCatalogTargets(TrustedCall call,String auth) { return CompletableFuture.completedFuture(null); }
+        @Override public JsonNode entryPermission(String serviceRef, String permissionRef, String action, JsonNode body) {
+            return entryPermissionHandler != null ? entryPermissionHandler.handle(serviceRef, permissionRef, action, body)
+                : BackendAccessPort.super.entryPermission(serviceRef, permissionRef, action, body);
+        }
         private final Clock clock;
 
         RecordingBackend(Clock clock) {

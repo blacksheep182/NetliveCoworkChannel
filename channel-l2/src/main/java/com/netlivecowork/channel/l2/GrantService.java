@@ -150,7 +150,15 @@ public final class GrantService {
         }
         ObjectNode basis = authorizeResource(tenant, workspace, principal, target, task);
         if (basis != null && managed) {
-            JsonNode evidence = hostPermissions.check(entry, target, null, null, null);
+            JsonNode evidence;
+            try {
+                evidence = hostPermissions.check(entry, target, null, null, null);
+            } catch (ChannelContractException denied) {
+                if (denied.code() == ChannelErrorCode.PERMISSION_DENIED) {
+                    return null;
+                }
+                throw denied;
+            }
             if (personalSessions.generation(tenant, workspace, principal, target)
                 != evidence.path("channelGeneration").asLong(0)) {
                 return null;
