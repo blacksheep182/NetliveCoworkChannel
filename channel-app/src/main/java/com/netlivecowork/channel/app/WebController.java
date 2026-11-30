@@ -161,6 +161,23 @@ final class WebController {
         }
     }
 
+    @PostMapping("/{entryRef}/sessions/resume")
+    ResponseEntity<ObjectNode> resumeSession(@PathVariable String entryRef, @RequestBody JsonNode body,
+            @RequestHeader(name = "Authorization", required = false) String authorization) {
+        WebAdapterInstance web = adapter(entryRef);
+        if (web == null) return ResponseEntity.status(503).body(Json.obj().put("status", "rejected"));
+        try {
+            Json.onlyFields(body, "requestId", "targetRef", "viewId");
+            return ResponseEntity.ok(PacketJson.enc(web.resumeSession(
+                pageToken(authorization, null), Json.text(body, "requestId"),
+                Json.text(body, "targetRef"), Json.text(body, "viewId"))));
+        } catch (SecurityException e) { return unauthorized(); }
+        catch (IllegalArgumentException | com.netlivecowork.channel.contract.ChannelContractException e) {
+            return ResponseEntity.badRequest().body(Json.obj().put("status", "rejected").set("error",
+                Json.obj().put("code", "INVALID_ARGUMENT").put("message", "valid requestId, targetRef and viewId are required")));
+        }
+    }
+
     @PostMapping("/{entryRef}/sessions/query")
     ResponseEntity<ObjectNode> sessions(@PathVariable String entryRef, @RequestBody JsonNode body,
             @RequestHeader(name = "Authorization", required = false) String authorization) {

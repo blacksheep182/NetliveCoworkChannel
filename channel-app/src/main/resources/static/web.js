@@ -17,7 +17,7 @@
   try{const saved=JSON.parse(sessionStorage.getItem('channel-navigation'));if(saved?.viewId===viewId)restoredNavigation=saved;}catch(_){}
   const state = {entry:'',token:'',generation:0,after:0,stream:'',timer:null,online:false,connecting:false,busy:false,
     viewId,workspaces:[],workspace:null,selectionRevision:0,navigationPending:restoredNavigation,navigationChecking:false,
-    selected:null,sessions:[],nextCursor:null,catalogReady:false,conversations:new Map(),pending:null,
+    selected:null,sessions:[],nextCursor:null,catalogReady:false,conversations:new Map(),pending:null,resumePending:null,
     inboxCursor:null,consumerRef:null,gap:null,notifications:new Map(),completions:new Map(),seen:new Set(),deliveries:[],failures:0,lastStatusCheck:0,lastCatalogCheck:0};
   const show = (id,text,error=false) => {$(id).textContent=text;$(id).classList.toggle('error',error);};
   const session = ref => state.sessions.find(s=>s.targetRef===ref);
@@ -48,11 +48,14 @@
     if(execution.input) {
       if(execution.input.allowed) return '';
       return ({running:'会话正在运行，请等待本轮完成。',interaction_required:'等待处理待办 · 请在下方完成审批或问题响应，再继续对话。',
-        resume_required:'执行已中断，请先在 CoWork 中恢复。',terminated:'会话执行容器已终止，无法继续发送。'})[execution.input.reason]||'输入状态暂不可用，请刷新状态。';
+        resume_required:'执行已中断，可点击「恢复会话」继续。',terminated:'会话执行容器已终止，无法继续发送。'})[execution.input.reason]||'输入状态暂不可用，请刷新状态。';
     }
     if(['idle','completed','failed','cancelled'].includes(execution.status)) return '';
     return ({waiting:'后端未提供续聊能力，请更新后端后刷新状态。',running:'会话正在运行，请等待本轮完成。',
-      interrupted:'执行已中断，请先在 CoWork 中处理。'})[execution.status]||'后端执行状态未知，请重新查询。';
+      interrupted:'执行已中断，可点击「恢复会话」继续。'})[execution.status]||'后端执行状态未知，请重新查询。';
+  }
+  function canResume(execution) {
+    return !!(execution&&(execution.input?.reason==='resume_required'||(!execution.input&&execution.status==='interrupted')));
   }
   function controls() {
     for(const view of state.conversations.values())for(const card of view.interactions.values())interactionControls(card);
@@ -72,6 +75,13 @@
     $('connect').disabled=state.connecting||state.busy||!!state.pending;
     for(const button of $('session-list').querySelectorAll('button')) button.disabled=state.busy||!!state.pending||!!state.navigationPending||state.navigationChecking||!session(button.dataset.target)?.available;
     const actual=session(state.selected),execution=actual?.execution,hint=executionHint();
+    const resumeBtn=$('resume');
+    if(resumeBtn){
+      const pendingResume=state.resumePending&&state.resumePending.ref===state.selected;
+      resumeBtn.hidden=!(state.online&&state.selected&&(pendingResume||canResume(execution)));
+      resumeBtn.textContent=pendingResume?'核对恢复结果':'恢复会话';
+      resumeBtn.disabled=!state.online||state.busy||!!state.pending||!!state.navigationPending||state.navigationChecking||!state.selected;
+    }
     show('current',actual?.label||'选择一个会话');
     show('execution-status',hint||`${execution.input?.mode==='continue'?'已就绪 · 继续当前任务':execution.input?.mode==='deferred'?'提交后将等待子任务':executionLabel(execution)} · 更新于 ${new Date(execution.observedAt).toLocaleTimeString()}`,Boolean(mobileShell&&state.selected&&!state.online));
     $('execution-status').classList.toggle('waiting',execution?.status==='waiting'&&!execution?.input?.allowed);
@@ -541,6 +551,40 @@
     }
     controls();
   }
+  function resumeOutcome(result,pending) {
+    if(result.status==='accepted'||result.status==='completed'){
+      if(state.resumePending===pending)state.resumePending=null;
+      show('status','已提交恢复，正在同步会话状态…');return true;
+    }
+    if(result.status==='rejected'){
+      if(state.resumePending===pending)state.resumePending=null;
+      show('status',result.error?.message||'当前会话无法恢复，请刷新状态。',true);return true;
+    }
+    show('status','恢复结果尚未确认，请点击「核对恢复结果」，避免重复提交。',true);return false;
+  }
+  async function lookupResume(pending) {
+    const result=await request('requests/'+encodeURIComponent(pending.id));
+    if(resumeOutcome(result,pending)){
+      try{await observe(pending.ref);}catch(_){/* Keep current status visible until next sync. */}
+    }
+    controls();
+  }
+  async function resumeSession() {
+    if(!state.online||!state.selected)return;
+    if(state.resumePending&&state.resumePending.ref===state.selected){await lookupResume(state.resumePending);return;}
+    const generation=state.generation,ref=state.selected;
+    const pending={id:crypto.randomUUID(),ref};
+    show('status','正在恢复会话…');
+    try{
+      const result=await navigationRequest('sessions/resume',{targetRef:ref},pending.id);
+      if(!resumeOutcome(result,pending))state.resumePending=pending;
+      try{await observe(ref);}catch(_){/* Keep status until next sync. */}
+    }catch(error){
+      if(generation!==state.generation)return;
+      state.resumePending=pending;
+      show('status','恢复结果未确认，请点击「核对恢复结果」，避免重复提交。',true);
+    }
+  }
   function queryButton(pending) {
     if(pending.button)return;
     const button=document.createElement('button');button.type='button';button.textContent='查询发送结果';
@@ -583,6 +627,7 @@
       state.online=true;state.failures=0;connection('已连接');controls();
       if(state.navigationPending&&!state.busy)try{await checkNavigation();}catch(_){/* Never resubmit a switch. */}
       if(state.pending)try{await lookup(state.pending);}catch(_){/* Keep the original request available for lookup. */}
+      if(state.resumePending&&!state.busy)try{await lookupResume(state.resumePending);}catch(_){/* Keep original resume request for lookup. */}
       if(!state.busy)for(const view of state.conversations.values())for(const card of view.interactions.values())
         if(card.pending)await lookupInteraction(card);
       if(state.selected&&!state.busy&&!state.pending&&Date.now()-state.lastStatusCheck>=10000)
@@ -656,7 +701,7 @@
     const changed=entry!==state.entry||token!==state.token;
     clearTimeout(state.timer);state.generation++;const generation=state.generation;
     if(changed){state.conversations.clear();state.seen.clear();state.deliveries=[];state.notifications.clear();state.completions.clear();renderNotifications();if(mobileShell)$('create-prompt').value='';}state.inboxCursor=null;state.consumerRef=null;state.gap=null;$('inbox-gap').hidden=true;
-    Object.assign(state,{entry,token,online:false,connecting:true,selected:null,workspace:null,workspaces:[],selectionRevision:0,sessions:[],nextCursor:null,catalogReady:false,stream:'',after:0,failures:0});
+    Object.assign(state,{entry,token,online:false,connecting:true,selected:null,workspace:null,workspaces:[],selectionRevision:0,sessions:[],nextCursor:null,catalogReady:false,stream:'',after:0,failures:0,resumePending:null});
     notice('');renderConversation();connection('正在连接…');
     try{
       await poll(generation);
@@ -674,6 +719,7 @@
   $('more-sessions').addEventListener('click',()=>action(()=>catalog(true)));
   $('search').addEventListener('input',renderSessions);
   $('check').addEventListener('click',()=>action(()=>observe()));
+  $('resume')?.addEventListener('click',()=>action(resumeSession));
   $('history-more').addEventListener('click',()=>loadHistory(state.selected,true));
   $('history-retry').addEventListener('click',()=>loadHistory(state.selected,!!conversation(state.selected)?.historyCursor));
   $('text').addEventListener('input',()=>{if(state.selected)conversation(state.selected).draft=$('text').value;controls();});

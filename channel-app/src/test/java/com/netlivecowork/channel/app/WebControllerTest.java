@@ -103,4 +103,16 @@ class WebControllerTest {
         assertEquals(200, controller.send("web-test", body).getStatusCode().value());
         verify(adapter).submitInbound("secret", "r-1", "你好", "target-confirmed");
     }
+
+    @Test void sessionResumeForwardsAuthenticatedRequestAndRejectsExtraFields() {
+        String viewId = "view-1234567890abcdef";
+        when(adapter.resumeSession("secret", "res-1", "target-1", viewId))
+            .thenReturn(new ChannelResponse.Accepted("res-1", "op-res", null));
+        var body = Json.obj().put("requestId", "res-1").put("targetRef", "target-1").put("viewId", viewId);
+        assertEquals(200, controller.resumeSession("web-test", body, "Bearer secret").getStatusCode().value());
+        verify(adapter).resumeSession("secret", "res-1", "target-1", viewId);
+
+        var extra = Json.obj().put("requestId", "res-2").put("targetRef", "target-1").put("viewId", viewId).put("model", "x");
+        assertEquals(400, controller.resumeSession("web-test", extra, "Bearer secret").getStatusCode().value());
+    }
 }

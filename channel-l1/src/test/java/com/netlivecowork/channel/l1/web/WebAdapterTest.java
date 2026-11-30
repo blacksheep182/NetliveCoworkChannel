@@ -270,4 +270,12 @@ class WebAdapterTest {
         assertTrue(host.submitted.isEmpty(),"configuration must not masquerade as model input");
         assertEquals(3,host.resolved.size(),"each management operation needs fresh admission");
     }
+
+    @Test void resumeSessionSubmitsSessionResumeOperationForAuthenticatedCaller() {
+        String viewId = "view-1234567890abcdef";
+        instance.resumeSession(ALICE_TOKEN, "resume-1", "target-1", viewId);
+        var op = assertInstanceOf(ChannelOperation.SessionResume.class, host.operation(0));
+        assertEquals("target-1", op.targetRef());
+        assertThrows(SecurityException.class, () -> instance.resumeSession("bad-token", "resume-2", "target-1", viewId));
+    }
 }

@@ -96,7 +96,7 @@
     <div class="side-bottom"><button id="connection-settings" type="button" disabled>连接设置</button><div id="connection" role="status">尚未连接</div></div>
   </aside>
   <main>
-    <header class="chat-header"><div><h1 id="current">选择一个会话</h1><p id="execution-status" role="status">连接后，选择已授权的真实会话开始对话。</p></div><button id="check" class="small" type="button" disabled>刷新状态</button></header>
+    <header class="chat-header"><div><h1 id="current">选择一个会话</h1><p id="execution-status" role="status">连接后，选择已授权的真实会话开始对话。</p></div><div style="display:flex;gap:8px;align-items:center;flex-shrink:0"><button id="resume" class="small primary" type="button" hidden disabled>恢复会话</button><button id="check" class="small" type="button" disabled>刷新状态</button></div></header>
 <p id="notice" role="status" hidden></p>
     <div id="inbox-gap" hidden><p role="status">部分收件已过期，重新同步将从仍保留的记录开始。</p><button id="inbox-resync" type="button" disabled>重新同步收件</button></div>
     <div class="conversation" id="conversation">

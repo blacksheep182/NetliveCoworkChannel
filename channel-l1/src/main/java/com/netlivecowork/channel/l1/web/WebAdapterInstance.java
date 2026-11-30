@@ -181,6 +181,9 @@ public final class WebAdapterInstance implements AdapterInstance, DeliveryPort, 
     public ChannelResponse getSession(String token,String requestId,String target,String viewId) {
         return submitOperation(token,requestId,viewId,new ChannelOperation.SessionGet(target));
     }
+    public ChannelResponse resumeSession(String token,String requestId,String target,String viewId) {
+        return submitOperation(token,requestId,viewId,new ChannelOperation.SessionResume(target));
+    }
     public ChannelResponse submitChat(String token,String requestId,String text,String target,String viewId,long revision) {
         if(text==null || text.isBlank())throw new IllegalArgumentException("text is required");
         return submitOperation(token,requestId,viewId,new ChannelOperation.InputSubmit(target,ChannelOperation.Interpretation.LITERAL,
