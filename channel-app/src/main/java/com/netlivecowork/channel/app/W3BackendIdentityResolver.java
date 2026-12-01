@@ -63,7 +63,7 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
             && item.enabled()).findFirst().orElse(null);
         if (service == null || !text(service.backendId()) || !text(service.clientId())
             || !text(service.backendTenantId()) || !text(service.backendWorkspaceId())
-            || !"w3-desktop-session".equals(service.adapterId())) return null;
+            || !supportedAdapter(service.adapterId())) return null;
         return new Registration(service.backendId(), service.clientId(), service.backendTenantId(),
             service.backendWorkspaceId(), service.adapterId());
     }
@@ -86,7 +86,7 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
             && Objects.equals(item.clientId(), binding.clientId())
             && Objects.equals(item.backendTenantId(), binding.tenantId())
             && Objects.equals(item.backendWorkspaceId(), binding.workspaceId())
-            && "w3-desktop-session".equals(item.adapterId())).findFirst().orElse(null);
+            && supportedAdapter(item.adapterId())).findFirst().orElse(null);
         if (service == null) return null;
         var principal = service.principals().stream()
             .filter(item -> item.principalRef().equals(call.principalRef())).findFirst().orElse(null);
@@ -133,6 +133,10 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
         Instant expiry=clock.instant().plusSeconds(30);
         if(call.deadline()!=null && call.deadline().isBefore(expiry)) expiry=call.deadline();
         return new Delegation(opaque,principal.subjectIssuer(),principal.subject(),expiry);
+    }
+
+    private static boolean supportedAdapter(String value) {
+        return "w3-desktop-session".equals(value) || "w3-cloud-delegation".equals(value);
     }
 
     private static boolean text(String value) { return value != null && !value.isBlank(); }

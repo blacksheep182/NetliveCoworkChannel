@@ -32,8 +32,9 @@ channel:
   # 后端服务登记：地址与凭据只在 L3 保存（INV-11）。
   # credential-ref 是 Python 侧校验的服务 Bearer（env: 引用，与
   # NLC_CHANNEL_SERVICE_TOKEN 同源）。backend-*/adapter-id 与 principals 构成
-  # W3 身份链：adapter-id 固定 w3-desktop-session；principal 的 session-proof-ref
-  # 必须指向“用户级会话凭据”文件（channel_provision.py 的输出），不是设备密钥。
+  # 地端使用 w3-desktop-session；云端使用 CLOUD + HTTPS 和 w3-cloud-delegation。
+  # session-proof-ref 指向对应用户的受限凭据。云端由用户授权接口签发，
+  # principal 的 subject 填 JWT 中的 surrogate_id。
   services:
     - service-ref: svc-local
       label: 本机 Agent 服务
