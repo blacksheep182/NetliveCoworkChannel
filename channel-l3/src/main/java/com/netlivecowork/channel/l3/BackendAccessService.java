@@ -53,7 +53,9 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
 
     private DeviceRegistry devices;
     private ConnectorHub connectorHub;
+    private L3LiteClient liteClient;
     void bindDevices(DeviceRegistry devices,ConnectorHub connectors){this.devices=devices;this.connectorHub=connectors;}
+    void bindLite(L3LiteClient liteClient){this.liteClient=liteClient;}
     public CompletionStage<Void> revokeDevice(String deviceRef,TrustedCall call){
         return CompletableFuture.runAsync(()->{devices.requireScope(deviceRef,call.tenantRef(),call.workspaceRef());connectorHub.revoke(deviceRef);},executor);
     }
@@ -106,6 +108,10 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
 
     @Override
     public JsonNode subscriptionEvent(String serviceRef, String ref, long revision, String eventId) {
+        if (liteClient != null && liteClient.isLiteEnabled(serviceRef)) {
+            throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,
+                "Legacy Host subscription callbacks are disabled on L3_LITE_V2 hosts");
+        }
         var service = registry.service(serviceRef);
         if (service == null || !service.enabled())
             throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Cowork subscription host is unavailable");
@@ -127,6 +133,10 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
 
     @Override
     public JsonNode entryPermission(String serviceRef, String permissionRef, String action, JsonNode body) {
+        if (liteClient != null && liteClient.isLiteEnabled(serviceRef)) {
+            throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,
+                "Legacy Host entry-permission callbacks are disabled on L3_LITE_V2 hosts");
+        }
         var service = registry.service(serviceRef);
         if (service == null || !service.enabled()) throw new ChannelContractException(
             ChannelErrorCode.UNAVAILABLE, "The entry's CoWork host is unavailable");

@@ -8,6 +8,7 @@ import com.netlivecowork.channel.contract.json.Json;
 import com.netlivecowork.channel.contract.port.BackendAccessPort;
 import com.netlivecowork.channel.infra.Db;
 import com.netlivecowork.channel.l2.store.DirectoryRepository;
+import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 
@@ -65,8 +66,9 @@ final class HostSubscriptionDeliveries {
 
     void remember(String delivery, Basis basis) {
         db.update("""
-            INSERT OR IGNORE INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
+            INSERT INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
             VALUES('HOST_SUB', ?, ?, ?, 0, ?, ?, NULL)
+            ON CONFLICT DO NOTHING
             """, delivery, basis.subscriptionRef(), Long.toString(basis.revision()),
             basis.callerRef(), Json.write(Json.toNode(basis)));
     }
@@ -83,14 +85,76 @@ final class HostSubscriptionDeliveries {
 
     boolean mayBegin(String delivery, String recipient) {
         for (var basis : bases(delivery, recipient)) {
-            if (current(basis) && basis.equals(lookup(basis.serviceRef(), basis.sinkRef(),
+            if (!current(basis)) continue;
+            Boolean localActive = localSubscriptionActive(basis);
+            if (localActive != null) {
+                if (localActive) return true;
+                continue;
+            }
+            if (basis.equals(lookup(basis.serviceRef(), basis.sinkRef(),
                     basis.subscriptionRef(), basis.revision(), basis.eventId(), null))) return true;
         }
         return false;
     }
 
     boolean mayRead(String delivery, String recipient) {
-        return bases(delivery, recipient).stream().anyMatch(this::current);
+        for (var basis : bases(delivery, recipient)) {
+            if (!current(basis)) continue;
+            Boolean localActive = localSubscriptionActive(basis);
+            if (localActive == null || localActive) return true;
+        }
+        return false;
+    }
+
+    /** Channel-owned local subscription persistence for L3-lite (zero Host subscription callbacks). */
+    void upsertLocalSubscription(Basis basis) {
+        String now = Instant.now().toString();
+        db.update("""
+            INSERT INTO l2_channel_subscriptions(subscription_ref, service_ref, entry_ref, destination_ref,
+              destination_revision, caller_ref, target_ref, permission_ref, generation, target_generation,
+              revision, state, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
+            ON CONFLICT(subscription_ref) DO UPDATE SET
+              destination_revision=excluded.destination_revision, generation=excluded.generation,
+              target_generation=excluded.target_generation, revision=excluded.revision,
+              state='ACTIVE', updated_at=excluded.updated_at
+            """, basis.subscriptionRef(), basis.serviceRef(), basis.entryRef(), basis.destinationRef(),
+            basis.destinationRevision(), basis.callerRef(), basis.targetRef(), basis.permissionRef(),
+            basis.generation(), basis.targetGeneration(), basis.revision(), now);
+    }
+
+    void revokeLocalSubscription(String subscriptionRef) {
+        db.update("UPDATE l2_channel_subscriptions SET state='REVOKED', updated_at=? WHERE subscription_ref=?",
+            Instant.now().toString(), subscriptionRef);
+    }
+
+    List<Basis> activeLocalSubscriptions(String serviceRef, String targetRef) {
+        return db.query("""
+            SELECT subscription_ref, service_ref, entry_ref, destination_ref, destination_revision,
+                   caller_ref, target_ref, permission_ref, generation, target_generation, revision
+            FROM l2_channel_subscriptions
+            WHERE service_ref=? AND target_ref=? AND state='ACTIVE'
+            """, rs -> new Basis(rs.getString(2), "channel-local", rs.getString(1), rs.getLong(11), "",
+            rs.getString(3), rs.getString(4), rs.getLong(5), rs.getString(6), rs.getString(7),
+            rs.getString(8), rs.getLong(9), rs.getLong(10)), serviceRef, targetRef);
+    }
+
+    private Boolean localSubscriptionActive(Basis basis) {
+        return db.queryOne("""
+            SELECT state, service_ref, entry_ref, destination_ref, destination_revision,
+                   caller_ref, target_ref, permission_ref, generation, target_generation, revision
+            FROM l2_channel_subscriptions WHERE subscription_ref=?
+            """, rs -> "ACTIVE".equals(rs.getString(1))
+            && basis.serviceRef().equals(rs.getString(2))
+            && basis.entryRef().equals(rs.getString(3))
+            && basis.destinationRef().equals(rs.getString(4))
+            && basis.destinationRevision() == rs.getLong(5)
+            && basis.callerRef().equals(rs.getString(6))
+            && basis.targetRef().equals(rs.getString(7))
+            && basis.permissionRef().equals(rs.getString(8))
+            && basis.generation() == rs.getLong(9)
+            && basis.targetGeneration() == rs.getLong(10)
+            && basis.revision() == rs.getLong(11), basis.subscriptionRef());
     }
 
     private boolean current(Basis basis) {

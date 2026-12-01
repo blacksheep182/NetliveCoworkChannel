@@ -31,6 +31,7 @@ public final class EventIngestService {
     private final L3Settings settings;
     private final DispatchStore dispatches;
     private final ApplicationIntakePort intake;
+    private final SessionCursorStore cursors;
     private final Map<String, Sink> sinks = new ConcurrentHashMap<>();
 
     EventIngestService(Db db, L3Settings settings, BackendRegistry registry,
@@ -40,6 +41,11 @@ public final class EventIngestService {
         this.registry = registry;
         this.dispatches = dispatches;
         this.intake = intake;
+        this.cursors = new SessionCursorStore(db);
+    }
+
+    SessionCursorStore cursors() {
+        return cursors;
     }
 
     /**
@@ -222,6 +228,70 @@ public final class EventIngestService {
         } catch (RuntimeException e) {
             return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("application intake failed"));
         }
+    }
+
+    /**
+     * L3-lite 有界分页事件入库：在单事务内按原请求因果与显式订阅裁决投递范围，
+     * 接管事件并原子单调推进 (service_ref, session_id, resource_epoch) 游标。
+     */
+    public IngestResult ingestPaginatedEvent(TargetRegistration target, AgentEvent event,
+                                             String eventCursor, boolean hasActiveSubscription) {
+        if (!target.enabled() || !target.sessionId().equals(event.resource().sessionId())) {
+            return IngestResult.rejected(ChannelErrorCode.PERMISSION_DENIED.error("event target is disabled or mismatched"));
+        }
+        String requestKey = event.correlation() == null ? null : event.correlation().requestKey();
+        String operationRef = requestKey == null ? null
+            : dispatches.operationRefForRequest(target.serviceRef(), target.sessionId(), requestKey);
+        if (operationRef == null && requestKey != null) {
+            operationRef = db.queryOne("""
+                SELECT operation_ref FROM backend_session_creations
+                WHERE request_key=? AND service_ref=? AND target_ref=? AND resource_epoch=?
+                """, r -> r.getString(1), requestKey, target.serviceRef(), target.targetRef(), target.resourceEpoch());
+        }
+        // Strictly scope delivery to causal request correlation OR active explicit subscription.
+        if (operationRef == null && !hasActiveSubscription) {
+            db.tx(c -> {
+                cursors.advanceInTx(target.serviceRef(), target.sessionId(), target.resourceEpoch(), eventCursor);
+                return null;
+            });
+            return IngestResult.accepted(event.eventId());
+        }
+        if (intake == null) {
+            return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("application intake is not configured"));
+        }
+        String resourceRef = target.resourceRef();
+        String backendEventRef = "backend-event-" + Digests.sha256(resourceRef + "\u0000" + event.eventId()).substring(0, 32);
+        VerifiedBackendEvent verified = new VerifiedBackendEvent(backendEventRef,
+            new EventSource(resourceRef, event.eventId()), operationRef, target.targetRef(), null,
+            event.eventType(), event.occurredAt(), event.order(), event.payload());
+        return db.tx(c -> {
+            try {
+                IntakeAck ack = intake.receiveEvent(verified).toCompletableFuture()
+                    .get(Math.max(1_000L, settings.httpTimeoutMs()), TimeUnit.MILLISECONDS);
+                if (ack != null && ack.accepted()) {
+                    cursors.advanceInTx(target.serviceRef(), target.sessionId(), target.resourceEpoch(), eventCursor);
+                    return IngestResult.accepted(event.eventId());
+                }
+                return IngestResult.rejected(ack != null && ack.error() != null
+                    ? ack.error()
+                    : ChannelErrorCode.UNAVAILABLE.error("application intake did not accept event"));
+            } catch (ChannelContractException e) {
+                return IngestResult.rejected(e.toError());
+            } catch (TimeoutException e) {
+                return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("application intake acknowledgement timed out"));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("event intake was interrupted"));
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof ChannelContractException contract) {
+                    return IngestResult.rejected(contract.toError());
+                }
+                return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("application intake failed"));
+            } catch (RuntimeException e) {
+                return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("application intake failed"));
+            }
+        });
     }
 
     VerifiedBackendEvent acceptSnapshot(TargetRegistration target, com.netlivecowork.channel.contract.AgentEvent event, String raw) {

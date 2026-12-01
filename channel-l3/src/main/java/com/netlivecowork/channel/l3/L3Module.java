@@ -30,6 +30,8 @@ public final class L3Module implements AutoCloseable {
     private final BackendRegistry registry;
     private final EventIngestService events;
     private final BackendAccessService access;
+    private final L3LiteClient lite;
+    private final HostCutoverService cutover;
     private final InteractionStore interactions;
     private final ExecutorService executor;
 
@@ -66,9 +68,16 @@ public final class L3Module implements AutoCloseable {
         this.protocol = new BackendProtocol(client, identities, clock, db);
         this.access = new BackendAccessService(db, clock, resolvedSettings, registry, dispatches, interactions,
             client, executor, protocol);
+        this.lite = new L3LiteClient(db, client, identities, this.events);
+        this.cutover = new HostCutoverService(db, this.lite);
         this.access.bindInteractionEvents(this.events);
         this.access.bindDevices(this.devices,this.connectors);
+        this.access.bindLite(this.lite);
     }
+
+    public L3LiteClient lite() { return lite; }
+    public HostCutoverService cutover() { return cutover; }
+    public SessionCursorStore cursors() { return events.cursors(); }
 
     public com.fasterxml.jackson.databind.JsonNode registerRemoteSink(String serviceRef, String sinkRef,
             String requestKey, long expectedRevision, String receiverId, String callbackUrl,
@@ -103,7 +112,7 @@ public final class L3Module implements AutoCloseable {
     /** 周期维护连接器心跳并排空升级前遗留在旧表 backend_events 中的待转发事件。 */
     public int forwardOnce(int limit) {
         connectors.tick();
-        if (limit < 1 || intake == null) {
+        if (limit < 1 || intake == null || db.isOpenGauss()) {
             return 0;
         }
         if (db.queryOne("SELECT name FROM sqlite_master WHERE type='table' AND name='backend_events'",

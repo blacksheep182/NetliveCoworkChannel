@@ -1,0 +1,281 @@
+package com.netlivecowork.channel.l3;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.netlivecowork.channel.contract.AgentEvent;
+import com.netlivecowork.channel.contract.ChannelContractException;
+import com.netlivecowork.channel.contract.ChannelErrorCode;
+import com.netlivecowork.channel.contract.json.Json;
+import com.netlivecowork.channel.contract.json.PacketJson;
+import com.netlivecowork.channel.infra.Db;
+import java.io.IOException;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.Map;
+
+/**
+ * Single-user local L3-lite client coexisting with legacy L3 v1 path.
+ * Supports per-Host (service_ref) mutually exclusive protocol routing (L3_V1 vs L3_LITE_V2),
+ * per-operation capability gating (resume stays gated on v1 until native receipts exist),
+ * bound-context native receipt lookup, and bounded paginated event pull with gap calibration.
+ */
+public final class L3LiteClient {
+    public static final String MODE_V1 = "L3_V1";
+    public static final String MODE_LITE_V2 = "L3_LITE_V2";
+    private static final String LITE_FEATURE = "l3-lite-v2";
+
+    public record Capabilities(
+        String backendId,
+        String deploymentMode,
+        boolean sessionRead,
+        boolean sessionCreate,
+        boolean messageSubmit,
+        boolean interactionResponse,
+        boolean sessionResume,
+        boolean eventsPaginated,
+        boolean receiptsLookup
+    ) {}
+
+    public record SessionDetail(
+        String backendId,
+        String tenantId,
+        String workspaceId,
+        String sessionId,
+        long resourceEpoch,
+        String ownerIssuer,
+        String ownerSubject,
+        long revision,
+        String status,
+        JsonNode raw
+    ) {}
+
+    public record ReceiptLookup(
+        String requestKey,
+        String status,
+        String sessionId,
+        JsonNode raw
+    ) {
+        public boolean isAccepted() { return "accepted".equals(status); }
+        public boolean isRejected() { return "rejected".equals(status); }
+        public boolean isUnknown() { return "unknown".equals(status); }
+    }
+
+    public record EventPullResult(
+        boolean cursorExpired,
+        int ingestedCount,
+        String nextCursor,
+        boolean hasMore
+    ) {}
+
+    private final Db db;
+    private final BackendTransport transport;
+    private final BackendIdentityResolver identities;
+    private final EventIngestService ingest;
+    private final SessionCursorStore cursors;
+
+    L3LiteClient(Db db, BackendTransport transport, BackendIdentityResolver identities, EventIngestService ingest) {
+        this.db = db;
+        this.transport = transport;
+        this.identities = identities;
+        this.ingest = ingest;
+        this.cursors = ingest.cursors();
+    }
+
+    public String protocolMode(String serviceRef) {
+        String mode = db.queryOne("SELECT protocol_mode FROM backend_services WHERE service_ref=?",
+            rs -> rs.getString(1), serviceRef);
+        return MODE_LITE_V2.equals(mode) ? MODE_LITE_V2 : MODE_V1;
+    }
+
+    public boolean isLiteEnabled(String serviceRef) {
+        return MODE_LITE_V2.equals(protocolMode(serviceRef));
+    }
+
+    /** Switch a single Host (service_ref) between L3_V1 and L3_LITE_V2 atomically (enables instant rollback). */
+    public void setProtocolMode(String serviceRef, String mode) {
+        if (!MODE_V1.equals(mode) && !MODE_LITE_V2.equals(mode)) {
+            throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Unsupported protocol mode: " + mode);
+        }
+        int updated = db.update("UPDATE backend_services SET protocol_mode=?, updated_at=? WHERE service_ref=?",
+            mode, Instant.now().toString(), serviceRef);
+        if (updated == 0) {
+            throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Unknown backend service: " + serviceRef);
+        }
+    }
+
+    public Capabilities capabilities(BackendService service) throws IOException, InterruptedException {
+        var reply = transport.exchange(service, "GET", BackendProtocol.PREFIX + "/capabilities", null,
+            Map.of("X-Channel-Features", LITE_FEATURE));
+        JsonNode body = requireOk(reply, "L3-lite capabilities request failed");
+        if (!"personal-text-lite-v2".equals(Json.text(body, "profile"))
+                || !"local-single-user".equals(Json.text(body, "deployment_mode"))) {
+            throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Backend does not support single-user local L3-lite");
+        }
+        JsonNode ops = Json.obj(body, "operations");
+        return new Capabilities(
+            Json.text(body, "backend_id"),
+            Json.text(body, "deployment_mode"),
+            ops.path("session_read").asBoolean(false),
+            ops.path("session_create").asBoolean(false),
+            ops.path("message_submit").asBoolean(false),
+            ops.path("interaction_response").asBoolean(false),
+            ops.path("session_resume").asBoolean(false),
+            ops.path("events_paginated").asBoolean(false),
+            ops.path("receipts_lookup").asBoolean(false)
+        );
+    }
+
+    /** Replaces /facts ownership/identity/epoch check with L3-lite session detail contract. */
+    public SessionDetail sessionDetail(BackendService service, TargetRegistration target)
+            throws IOException, InterruptedException {
+        var reg = identities.registration(service.serviceRef());
+        if (reg == null) {
+            throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Backend identity registration is unavailable");
+        }
+        String path = BackendProtocol.PREFIX + "/sessions/" + encode(target.sessionId());
+        var reply = transport.exchange(service, "GET", path, null, Map.of(
+            "X-Channel-Features", LITE_FEATURE,
+            "X-Expected-Resource-Epoch", Long.toString(target.resourceEpoch())
+        ));
+        if (reply.status() == 403) {
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Host allowlist denied session read");
+        }
+        if (reply.status() == 409) {
+            throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT, "Resource epoch mismatch");
+        }
+        JsonNode body = requireOk(reply, "L3-lite session detail failed");
+        String backendId = Json.text(body, "backend_id");
+        String tenantId = Json.text(body, "tenant_id");
+        String workspaceId = Json.text(body, "workspace_id");
+        String sessionId = Json.text(body, "session_id");
+        long epoch = Json.reqLong(body, "resource_epoch");
+        long revision = Json.reqLong(body, "revision");
+        if (!reg.backendId().equals(backendId) || !reg.tenantId().equals(tenantId)
+                || !reg.workspaceId().equals(workspaceId) || !target.sessionId().equals(sessionId)
+                || target.resourceEpoch() != epoch || revision < 1) {
+            throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Backend session identity mismatch");
+        }
+        JsonNode owner = Json.obj(body, "owner");
+        return new SessionDetail(backendId, tenantId, workspaceId, sessionId, epoch,
+            Json.text(owner, "subject_issuer"), Json.text(owner, "subject"),
+            revision, body.path("status").asText("unknown"), body);
+    }
+
+    public JsonNode createSession(BackendService service, String requestKey, String workspace,
+                                  String prompt, String sessionId) throws IOException, InterruptedException {
+        ObjectNode req = Json.obj().put("request_key", requestKey).put("workspace", workspace).put("prompt", prompt);
+        if (sessionId != null && !sessionId.isBlank()) {
+            req.put("session_id", sessionId);
+        }
+        var reply = transport.exchange(service, "POST", BackendProtocol.PREFIX + "/sessions", Json.write(req), Map.of(
+            "X-Channel-Features", LITE_FEATURE,
+            "Content-Type", "application/json"
+        ));
+        if (reply.status() == 403) {
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Host allowlist denied session creation");
+        }
+        return requireOk(reply, "L3-lite session creation failed");
+    }
+
+    public JsonNode submitMessage(BackendService service, String sessionId, long resourceEpoch,
+                                  String requestKey, String content) throws IOException, InterruptedException {
+        ObjectNode req = Json.obj().put("request_key", requestKey).put("content", content);
+        var reply = transport.exchange(service, "POST",
+            BackendProtocol.PREFIX + "/sessions/" + encode(sessionId) + "/messages", Json.write(req), Map.of(
+                "X-Channel-Features", LITE_FEATURE,
+                "X-Expected-Resource-Epoch", Long.toString(resourceEpoch),
+                "Content-Type", "application/json"
+            ));
+        if (reply.status() == 403) {
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Host allowlist denied message submit");
+        }
+        if (reply.status() == 503) {
+            throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN, "Host message submit outcome unknown");
+        }
+        return requireOk(reply, "L3-lite message submit failed");
+    }
+
+    /** Bound-context native receipt lookup for timeout reconciliation; unknown stays unknown. */
+    public ReceiptLookup lookupReceipt(BackendService service, String requestKey, String action,
+                                       String principal, String sessionId, long resourceEpoch)
+            throws IOException, InterruptedException {
+        StringBuilder path = new StringBuilder(BackendProtocol.PREFIX)
+            .append("/receipts/").append(encode(requestKey))
+            .append("?action=").append(encode(action))
+            .append("&principal=").append(encode(principal));
+        if (sessionId != null && !sessionId.isBlank()) {
+            path.append("&session_id=").append(encode(sessionId));
+        }
+        var reply = transport.exchange(service, "GET", path.toString(), null, Map.of(
+            "X-Channel-Features", LITE_FEATURE,
+            "X-Expected-Resource-Epoch", Long.toString(resourceEpoch)
+        ));
+        if (reply.status() == 409) {
+            throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT, "Receipt context conflict");
+        }
+        if (reply.status() == 403) {
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Host allowlist denied receipt lookup");
+        }
+        JsonNode body = requireOk(reply, "Native receipt lookup failed");
+        String status = body.path("status").asText("unknown");
+        String actualSession = body.hasNonNull("session_id") ? body.path("session_id").asText() : sessionId;
+        return new ReceiptLookup(requestKey, status, actualSession, body);
+    }
+
+    /** Bounded paginated event pull compatible with single-frame WSS connector forwarding. */
+    public EventPullResult pullEventsPage(BackendService service, TargetRegistration target,
+                                          int limit, boolean hasActiveSubscription)
+            throws IOException, InterruptedException {
+        var cursorState = cursors.load(service.serviceRef(), target.sessionId(), target.resourceEpoch());
+        String path = BackendProtocol.PREFIX + "/sessions/" + encode(target.sessionId())
+            + "/events?after=" + encode(cursorState.committedCursor()) + "&limit=" + Math.max(1, Math.min(limit, 200));
+        var reply = transport.exchange(service, "GET", path, null, Map.of(
+            "X-Channel-Features", LITE_FEATURE,
+            "X-Expected-Resource-Epoch", Long.toString(target.resourceEpoch())
+        ));
+        if (reply.status() == 410) {
+            // CURSOR_EXPIRED: record gap and enter calibration WITHOUT jumping cursor to head!
+            cursors.markGap(service.serviceRef(), target.sessionId(), target.resourceEpoch(),
+                "Host reported CURSOR_EXPIRED at " + cursorState.committedCursor());
+            return new EventPullResult(true, 0, cursorState.committedCursor(), false);
+        }
+        if (reply.status() == 403) {
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Host allowlist denied event pull");
+        }
+        JsonNode body = requireOk(reply, "L3-lite paginated event pull failed");
+        int ingested = 0;
+        String lastCursor = cursorState.committedCursor();
+        for (JsonNode evNode : body.path("events")) {
+            String evCursor = evNode.path("cursor").asText(lastCursor);
+            ObjectNode cleaned = evNode.deepCopy();
+            cleaned.remove("cursor");
+            AgentEvent event = BackendEventCodec.decode(Json.write(cleaned));
+            IngestResult result = ingest.ingestPaginatedEvent(target, event, evCursor, hasActiveSubscription);
+            if (!result.accepted()) {
+                throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Paginated event intake failed");
+            }
+            lastCursor = evCursor;
+            ingested++;
+        }
+        String nextCursor = body.path("next_cursor").asText(lastCursor);
+        if (ingested == 0 && !nextCursor.equals(cursorState.committedCursor())) {
+            db.tx(c -> {
+                cursors.advanceInTx(service.serviceRef(), target.sessionId(), target.resourceEpoch(), nextCursor);
+                return null;
+            });
+        }
+        return new EventPullResult(false, ingested, nextCursor, body.path("has_more").asBoolean(false));
+    }
+
+    private static JsonNode requireOk(PythonBackendClient.Reply reply, String message) {
+        if (reply.status() < 200 || reply.status() >= 300) {
+            throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, message + " (HTTP " + reply.status() + ")");
+        }
+        return Json.read(reply.body());
+    }
+
+    private static String encode(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8);
+    }
+}
