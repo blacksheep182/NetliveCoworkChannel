@@ -27,7 +27,43 @@ final class OwnedSessionCatalog {
             if(identity==null) continue;
             if(identity.validUntil()==null || !identity.validUntil().isAfter(clock.instant()))
                 throw new ChannelContractException(ChannelErrorCode.AUTH_REQUIRED,"W3 authentication has expired");
-            JsonNode caps=protocol.capabilities(service);
+            JsonNode rawCaps=protocol.rawCapabilities(service);
+            if(protocol.isLite(service, rawCaps)) {
+                var lite=protocol.lite();
+                var registration=protocol.registration(service);
+                var caps=lite.parseCapabilities(rawCaps);
+                if(!registration.backendId().equals(caps.backendId()))
+                    throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Catalog identity does not match the actual caller");
+                if(!caps.sessionRead())
+                    throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,"backend has no authenticated session catalog");
+                var allowed=lite.listAllowed(service);
+                if(!registration.backendId().equals(allowed.backendId()))
+                    throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Catalog identity does not match the actual caller");
+                authenticated=true;
+                for(String session:allowed.sessions()) {
+                    var probeRow=registry.discoveredTarget(call,service,session,allowed.resourceEpoch(),session);
+                    if(!probeRow.enabled()) continue;
+                    var detail=lite.sessionDetail(service,probeRow);
+                    String ownerPrincipal=identities.principalRef(service.serviceRef(),detail.ownerIssuer(),detail.ownerSubject());
+                    if(!call.principalRef().equals(ownerPrincipal))
+                        throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Catalog item ownership is not verified for the actual caller");
+                    String title=detail.raw().path("title").asText("");
+                    if(title.isBlank()) title=session;
+                    String workspaceLabel=detail.raw().path("workspace").path("label").asText("");
+                    if(workspaceLabel.isBlank()) workspaceLabel="未指定工作空间";
+                    var registrationRow=registry.discoveredTarget(call,service,session,detail.resourceEpoch(),title);
+                    String target=registrationRow.targetRef();
+                    TargetOwnership ownership=new TargetOwnership(target,ownerPrincipal,
+                        registration.backendId()+"/"+session+"/"+detail.resourceEpoch()+"/"+detail.revision(),
+                        detail.resourceEpoch(),detail.revision(),clock.instant().plusSeconds(30));
+                    registrations.add(registrationRow);
+                    candidates.add(new SessionAccess.Candidate(new TargetSummary(target,registrationRow.agentRef(),title,
+                        registrationRow.capabilities(),TargetSummary.Availability.ONLINE),ownership,
+                        workspaceLabel,detail.status()));
+                }
+                continue;
+            }
+            JsonNode caps=protocol.validateV1Capabilities(service, rawCaps);
             if(!caps.path("features").path("session_catalog").asBoolean())
                 throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,"backend has no authenticated session catalog");
             String cursor=null; Set<String> cursors=new HashSet<>();

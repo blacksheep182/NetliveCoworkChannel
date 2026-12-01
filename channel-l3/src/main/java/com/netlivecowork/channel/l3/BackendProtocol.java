@@ -16,18 +16,29 @@ final class BackendProtocol {
     private final BackendIdentityResolver identities;
     private final Clock clock;
     private final Db db;
+    private L3LiteClient lite;
     BackendProtocol(BackendTransport client, BackendIdentityResolver identities, Clock clock, Db db) {
         this.client = client; this.identities = identities; this.clock = clock; this.db = db;
     }
+    void bindLite(L3LiteClient lite) { this.lite = lite; }
+    L3LiteClient lite() { return lite; }
     BackendIdentityResolver.Registration registration(BackendService service) {
         var r = identities.registration(service.serviceRef());
         if (r == null) throw failure("backend identity adapter is unavailable");
         return r;
     }
+    JsonNode rawCapabilities(BackendService service) throws IOException, InterruptedException {
+        return successful(client.exchange(service,"GET",PREFIX + "/capabilities",null,
+            Map.of("X-Channel-Features","input-semantics-v1,input-receipts-v1,session-workspaces-v1,interactions-v1,l3-lite-v2")));
+    }
+    boolean isLite(BackendService service, JsonNode rawCaps) {
+        return lite != null && (lite.isLiteEnabled(service.serviceRef()) || L3LiteClient.isLiteCapabilities(rawCaps));
+    }
     JsonNode capabilities(BackendService service) throws IOException, InterruptedException {
+        return validateV1Capabilities(service, rawCapabilities(service));
+    }
+    JsonNode validateV1Capabilities(BackendService service, JsonNode n) {
         var r = registration(service);
-        JsonNode n = successful(client.exchange(service,"GET",PREFIX + "/capabilities",null,
-            Map.of("X-Channel-Features","input-semantics-v1,input-receipts-v1,session-workspaces-v1,interactions-v1")));
         Json.onlyFields(n, "protocol_version", "profile", "backend_id", "features", "limits", "retention", "auth");
         require("1".equals(Json.text(n,"protocol_version")) && "personal-text-v1".equals(Json.text(n,"profile"))
             && r.backendId().equals(Json.text(n,"backend_id")), "backend protocol identity mismatch");
@@ -43,8 +54,19 @@ final class BackendProtocol {
         return n;
     }
     TargetOwnership facts(BackendService service, TargetRegistration target) throws IOException, InterruptedException {
-        capabilities(service);
+        var rawCaps = rawCapabilities(service);
         var r = registration(service);
+        if (isLite(service, rawCaps)) {
+            var caps = lite.parseCapabilities(rawCaps);
+            require(r.backendId().equals(caps.backendId()), "backend protocol identity mismatch");
+            var detail = lite.sessionDetail(service, target);
+            String principal = identities.principalRef(service.serviceRef(), detail.ownerIssuer(), detail.ownerSubject());
+            require(principal != null && !principal.isBlank(), "backend owner cannot be mapped");
+            return new TargetOwnership(target.targetRef(), principal,
+                r.backendId() + "/" + target.sessionId() + "/" + detail.resourceEpoch() + "/" + detail.revision(),
+                detail.resourceEpoch(), detail.revision(), clock.instant().plusSeconds(30));
+        }
+        validateV1Capabilities(service, rawCaps);
         JsonNode n = successful(client.exchange(service,"GET",sessionPath(target.sessionId()) + "/facts",null,
             epoch(target.resourceEpoch())));
         Json.onlyFields(n,"backend_id","tenant_id","workspace_id","session_id","resource_epoch","owner",
@@ -80,7 +102,30 @@ final class BackendProtocol {
     com.netlivecowork.channel.contract.SessionAccess.Manager sessionManager(BackendService service,String proof) throws IOException,InterruptedException {
         if(service==null || !service.enabled() || proof==null || proof.isBlank() || proof.length()>2048)
             throw new com.netlivecowork.channel.contract.ChannelContractException(ChannelErrorCode.AUTH_REQUIRED,"Current CoWork W3 authentication is required");
-        var supported=capabilities(service);
+        var rawCaps=rawCapabilities(service);
+        if(isLite(service, rawCaps)) {
+            var reg=registration(service);
+            var caps=lite.parseCapabilities(rawCaps);
+            require(reg.backendId().equals(caps.backendId()),"backend protocol identity mismatch");
+            String uid;
+            try {
+                var envelope=Json.read(new String(java.util.Base64.getUrlDecoder().decode(proof),java.nio.charset.StandardCharsets.UTF_8));
+                Json.onlyFields(envelope,"uid","session_proof");
+                uid=Json.text(envelope,"uid");
+                String sessionProof=Json.text(envelope,"session_proof");
+                if(uid.isBlank() || sessionProof.isBlank()) throw new IllegalArgumentException();
+            } catch(RuntimeException e) {
+                throw new com.netlivecowork.channel.contract.ChannelContractException(ChannelErrorCode.AUTH_REQUIRED,"Current CoWork W3 authentication is required");
+            }
+            String principal=identities.principalRef(service.serviceRef(),"w3",uid);
+            if(principal==null)
+                throw new com.netlivecowork.channel.contract.ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"This actual CoWork user has no registered Channel identity");
+            var allowed=lite.listAllowed(service);
+            if(!reg.backendId().equals(allowed.backendId()))
+                throw new com.netlivecowork.channel.contract.ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"This actual CoWork user has no registered Channel identity");
+            return new com.netlivecowork.channel.contract.SessionAccess.Manager(principal,com.netlivecowork.channel.infra.Ids.next("cowork-auth"),clock.instant().plusSeconds(30),"w3",uid);
+        }
+        var supported=validateV1Capabilities(service, rawCaps);
         require(supported.path("features").path("session_catalog").asBoolean(false),"backend session catalog is unavailable");
         var reply=client.exchange(service,"GET",PREFIX+"/session-catalog",null,Map.of("X-Channel-Delegation",proof));
         if(reply.status()==401 || reply.status()==403)throw new com.netlivecowork.channel.contract.ChannelContractException(ChannelErrorCode.AUTH_REQUIRED,"Current CoWork W3 authentication is required");

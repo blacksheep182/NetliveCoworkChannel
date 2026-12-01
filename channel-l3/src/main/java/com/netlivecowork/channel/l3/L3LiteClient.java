@@ -12,6 +12,8 @@ import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -24,6 +26,19 @@ public final class L3LiteClient {
     public static final String MODE_V1 = "L3_V1";
     public static final String MODE_LITE_V2 = "L3_LITE_V2";
     private static final String LITE_FEATURE = "l3-lite-v2";
+
+    public record AllowedWorkspace(
+        String workspaceId,
+        String path,
+        String label
+    ) {}
+
+    public record AllowedResources(
+        String backendId,
+        long resourceEpoch,
+        List<String> sessions,
+        List<AllowedWorkspace> workspaces
+    ) {}
 
     public record Capabilities(
         String backendId,
@@ -104,10 +119,19 @@ public final class L3LiteClient {
         }
     }
 
+    public static boolean isLiteCapabilities(JsonNode body) {
+        return body != null
+            && "2".equals(body.path("protocol_version").asText())
+            && "personal-text-lite-v2".equals(body.path("profile").asText());
+    }
+
     public Capabilities capabilities(BackendService service) throws IOException, InterruptedException {
         var reply = transport.exchange(service, "GET", BackendProtocol.PREFIX + "/capabilities", null,
             Map.of("X-Channel-Features", LITE_FEATURE));
-        JsonNode body = requireOk(reply, "L3-lite capabilities request failed");
+        return parseCapabilities(requireOk(reply, "L3-lite capabilities request failed"));
+    }
+
+    public Capabilities parseCapabilities(JsonNode body) {
         if (!"personal-text-lite-v2".equals(Json.text(body, "profile"))
                 || !"local-single-user".equals(Json.text(body, "deployment_mode"))) {
             throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Backend does not support single-user local L3-lite");
@@ -124,6 +148,46 @@ public final class L3LiteClient {
             ops.path("events_paginated").asBoolean(false),
             ops.path("receipts_lookup").asBoolean(false)
         );
+    }
+
+    /** Lists Host-allowed sessions and workspaces exposed by L3-lite GET /sessions. */
+    public AllowedResources listAllowed(BackendService service) throws IOException, InterruptedException {
+        var reply = transport.exchange(service, "GET", BackendProtocol.PREFIX + "/sessions", null,
+            Map.of("X-Channel-Features", LITE_FEATURE));
+        if (reply.status() == 401 || reply.status() == 403) {
+            throw new ChannelContractException(ChannelErrorCode.AUTH_REQUIRED, "Host rejected L3-lite session list");
+        }
+        JsonNode body = requireOk(reply, "L3-lite session list failed");
+        String backendId = Json.text(body, "backend_id");
+        long epoch = Json.reqLong(body, "resource_epoch");
+        if (epoch < 1) {
+            throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Invalid L3-lite resource_epoch");
+        }
+        JsonNode sessionsNode = body.path("sessions");
+        JsonNode workspacesNode = body.path("workspaces");
+        if (!sessionsNode.isArray() || sessionsNode.size() > 500
+                || !workspacesNode.isArray() || workspacesNode.size() > 200) {
+            throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Invalid L3-lite allowed resources payload");
+        }
+        List<String> sessions = new ArrayList<>(sessionsNode.size());
+        for (JsonNode s : sessionsNode) {
+            if (!s.isTextual() || s.asText().isBlank()) {
+                throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Invalid L3-lite session id");
+            }
+            sessions.add(s.asText());
+        }
+        List<AllowedWorkspace> workspaces = new ArrayList<>(workspacesNode.size());
+        for (JsonNode w : workspacesNode) {
+            if (!w.isObject()) {
+                throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Invalid L3-lite workspace entry");
+            }
+            workspaces.add(new AllowedWorkspace(
+                Json.text(w, "workspace_id"),
+                w.path("path").asText(""),
+                Json.text(w, "label")
+            ));
+        }
+        return new AllowedResources(backendId, epoch, List.copyOf(sessions), List.copyOf(workspaces));
     }
 
     /** Replaces /facts ownership/identity/epoch check with L3-lite session detail contract. */

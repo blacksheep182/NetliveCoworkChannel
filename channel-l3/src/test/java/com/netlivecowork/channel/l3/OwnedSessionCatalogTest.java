@@ -79,4 +79,65 @@ class OwnedSessionCatalogTest {
             fails(ChannelErrorCode.AUTH_REQUIRED,()->m.access().verifySessionManager(TestFixtures.SERVICE,"expired-proof").toCompletableFuture().join());
         }
     }
+    @Test void l3LiteV2HostSupportsSessionManagerCatalogWorkspacesAndFacts() throws Exception {
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        String wsId = "ws-0123456789abcdef0123456789abcdef";
+        server.createContext("/", ex -> {
+            String path = ex.getRequestURI().getPath();
+            String body;
+            int status = 200;
+            if (path.equals("/api/v1/channel/v1/capabilities")) {
+                body = """
+                    {"protocol_version":"2","profile":"personal-text-lite-v2","deployment_mode":"local-single-user",
+                     "backend_id":"backend-1","operations":{"session_read":true,"session_create":true,
+                     "message_submit":true,"interaction_response":true,"session_resume":false,
+                     "events_paginated":true,"receipts_lookup":true},
+                     "limits":{"max_body_bytes":1048576,"max_text_bytes":65536,"max_event_page_limit":200}}""";
+            } else if (path.equals("/api/v1/channel/v1/sessions")) {
+                body = """
+                    {"backend_id":"backend-1","resource_epoch":1,"sessions":["ses-lite-1"],
+                     "workspaces":[{"workspace_id":"%s","path":"D:/Work/Demo","label":"Demo"}]}""".formatted(wsId);
+            } else if (path.equals("/api/v1/channel/v1/sessions/ses-lite-1")) {
+                body = """
+                    {"backend_id":"backend-1","tenant_id":"%s","workspace_id":"%s","session_id":"ses-lite-1",
+                     "resource_epoch":1,"owner":{"subject_issuer":"w3","subject":"user-1"},
+                     "title":"Lite 会话","status":"idle","revision":3,"observed_at":"2026-12-01T12:00:00Z",
+                     "workspace":{"workspace_id":"%s","label":"Demo"}}"""
+                    .formatted(TestFixtures.TENANT, TestFixtures.WORKSPACE, wsId);
+            } else {
+                status = 404;
+                body = "{}";
+            }
+            byte[] bytes = body.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(status, bytes.length);
+            try (var os = ex.getResponseBody()) { os.write(bytes); }
+        });
+        server.start();
+        try (var db = TestFixtures.db(temporary);
+             var m = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(), new TestFixtures.RecordingIntake(),
+                 ServiceCredentialResolver.NOOP, TestFixtures.identities())) {
+            TestFixtures.seed(m, "http://127.0.0.1:" + server.getAddress().getPort());
+            String proof = java.util.Base64.getUrlEncoder().withoutPadding()
+                .encodeToString("{\"uid\":\"user-1\",\"session_proof\":\"proof-ok\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            var manager = m.access().verifySessionManager(TestFixtures.SERVICE, proof).toCompletableFuture().join();
+            assertEquals(TestFixtures.call().principalRef(), manager.principalRef());
+            assertEquals("user-1", manager.subject());
+            var view = m.access().discoverOwnedSessions(TestFixtures.call()).toCompletableFuture().join();
+            assertEquals(1, view.candidates().size());
+            var item = view.candidates().getFirst();
+            assertEquals("Lite 会话", item.summary().label());
+            assertEquals("Demo", item.workspaceLabel());
+            assertEquals("idle", item.status());
+            m.access().registerCatalogTargets(TestFixtures.call(), view.authenticationRef()).toCompletableFuture().join();
+            var workspaces = m.access().creationWorkspaces(TestFixtures.call(), TestFixtures.SERVICE).toCompletableFuture().join();
+            assertEquals(1, workspaces.size());
+            assertEquals("Demo", workspaces.getFirst().label());
+            var ownerships = m.access().targetOwnerships(TestFixtures.call()).toCompletableFuture().join();
+            assertTrue(ownerships.stream().anyMatch(o -> o.targetRef().equals(item.summary().targetRef())
+                && o.ownerPrincipalRef().equals(TestFixtures.call().principalRef())));
+        } finally {
+            server.stop(0);
+        }
+    }
 }

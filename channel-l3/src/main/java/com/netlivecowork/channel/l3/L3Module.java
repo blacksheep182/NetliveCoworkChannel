@@ -69,6 +69,7 @@ public final class L3Module implements AutoCloseable {
         this.access = new BackendAccessService(db, clock, resolvedSettings, registry, dispatches, interactions,
             client, executor, protocol);
         this.lite = new L3LiteClient(db, client, identities, this.events);
+        this.protocol.bindLite(this.lite);
         this.cutover = new HostCutoverService(db, this.lite);
         this.access.bindInteractionEvents(this.events);
         this.access.bindDevices(this.devices,this.connectors);

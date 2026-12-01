@@ -33,7 +33,24 @@ final class SessionCreationBackend {
         for(var service:registry.services(call.tenantRef(),call.workspaceRef())) {
             if (serviceRef != null && !serviceRef.equals(service.serviceRef())) continue;
             if(!service.enabled() || identities.catalogIdentity(call,service.serviceRef())==null)continue;
-            if(!protocol.capabilities(service).path("features").path("session_create").asBoolean(false))continue;
+            var rawCaps=protocol.rawCapabilities(service);
+            if(protocol.isLite(service, rawCaps)) {
+                var lite=protocol.lite();
+                var caps=lite.parseCapabilities(rawCaps);
+                if(!protocol.registration(service).backendId().equals(caps.backendId()) || !caps.sessionCreate()) continue;
+                var allowed=lite.listAllowed(service);
+                if(!protocol.registration(service).backendId().equals(allowed.backendId()))
+                    throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid creation workspace catalog");
+                var seen=new HashSet<String>();
+                for(var ws:allowed.workspaces()) {
+                    String id=ws.workspaceId();
+                    if(!id.matches("ws-[a-f0-9]{32}") || !seen.add(id))
+                        throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid workspace identity");
+                    result.add(new Workspace(service,id,protocol.workspace(service,id,ws.label(),true)));
+                }
+                continue;
+            }
+            if(!protocol.validateV1Capabilities(service, rawCaps).path("features").path("session_create").asBoolean(false))continue;
             var body=BackendProtocol.successful(client.exchange(service,"GET",BackendProtocol.PREFIX+"/creation-workspaces",null,headers(service,call)));
             Json.onlyFields(body,"backend_id","items");
             if(!protocol.registration(service).backendId().equals(Json.text(body,"backend_id")) || !body.path("items").isArray() || body.path("items").size()>200)
@@ -86,7 +103,10 @@ final class SessionCreationBackend {
         boolean send=false;
         if(original==null) {
             if(lookupOnly)throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,"No backend dispatch is confirmed; do not resend the creation request");
-            send=db.update("INSERT OR IGNORE INTO backend_session_creations(request_key,service_ref,workspace_id,workspace_ref,digest) VALUES(?,?,?,?,?)",key,chosen.service().serviceRef(),chosen.id(),workspace,digest)==1;
+            send = db.update("""
+                INSERT INTO backend_session_creations(request_key,service_ref,workspace_id,workspace_ref,digest)
+                VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING
+                """, key, chosen.service().serviceRef(), chosen.id(), workspace, digest) == 1;
         }
         var pinned=db.queryOne("SELECT service_ref,workspace_id,workspace_ref,digest FROM backend_session_creations WHERE request_key=?",r->List.of(r.getString(1),r.getString(2),r.getString(3),r.getString(4)),key);
         if(pinned==null || !pinned.equals(List.of(chosen.service().serviceRef(),chosen.id(),workspace,digest)))
