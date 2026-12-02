@@ -122,6 +122,158 @@ final class CoworkSessionAccessController {
             return saved(runtime.l2().lookupSessionAccess(manager,requestId));
         });
     }
+
+    @GetMapping("/managed-entries")
+    ResponseEntity<ObjectNode> listManagedEntries(@PathVariable String serviceRef,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof) {
+        return respond(() -> {
+            var manager = runtime.coworkManager(serviceRef, authorization, proof);
+            var out = Json.obj();
+            out.set("items", runtime.l2().listManagedEntries(manager, serviceRef));
+            return out;
+        });
+    }
+
+    @GetMapping("/managed-entries/{kind}/access")
+    ResponseEntity<ObjectNode> getManagedEntryAccess(@PathVariable String serviceRef, @PathVariable String kind,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof) {
+        return respond(() -> {
+            var manager = runtime.coworkManager(serviceRef, authorization, proof);
+            var sel = runtime.l2().managedEntrySelection(manager, serviceRef, kind);
+            Set<String> savedSessions = new HashSet<>();
+            sel.path("sessionIds").forEach(n -> savedSessions.add(n.asText()));
+            Set<String> savedWorkspaces = new HashSet<>();
+            sel.path("workspaceRefs").forEach(n -> savedWorkspaces.add(n.asText()));
+            JsonNode gens = sel.path("channelGenerations");
+
+            var out = Json.obj().put("revision", sel.path("revision").asLong(0));
+            var items = out.putArray("items");
+            for (var item : runtime.l2().hostEntrySessions(manager).items()) {
+                var target = runtime.l3().registry().target(item.targetRef());
+                if (target == null || !serviceRef.equals(target.serviceRef()) || runtime.l2().groupSession(item.targetRef())) continue;
+                boolean channelAllowed = item.selected();
+                long channelGen = runtime.l2().personalAccessGeneration(manager, item.targetRef(), false);
+                boolean selected = savedSessions.contains(item.targetRef());
+                boolean effective = selected && channelAllowed && gens.path(item.targetRef()).asLong(0) == channelGen;
+                if (channelAllowed || selected) {
+                    items.add(Json.obj().put("targetRef", item.targetRef()).put("label", item.label())
+                        .put("workspaceLabel", item.workspaceLabel()).put("state", item.status())
+                        .put("channelAllowed", channelAllowed).put("channelGeneration", channelGen)
+                        .put("selected", effective).put("suspended", selected && !effective));
+                }
+            }
+            var workspaces = out.putArray("workspaces");
+            Set<String> suspendedWorkspaces = new HashSet<>();
+            sel.path("suspendedWorkspaceRefs").forEach(n -> suspendedWorkspaces.add(n.asText()));
+            for (var ws : runtime.l2().hostEntryWorkspaces(manager, serviceRef)) {
+                if (!ws.canCreate()) continue;
+                String ref = ws.sessionWorkspaceRef();
+                boolean suspended = suspendedWorkspaces.contains(ref);
+                workspaces.add(Json.obj().put("workspaceRef", ref).put("label", ws.label())
+                    .put("selected", savedWorkspaces.contains(ref) && !suspended).put("suspended", suspended));
+            }
+            return out;
+        });
+    }
+
+    @PostMapping("/managed-entries/{kind}/access")
+    ResponseEntity<ObjectNode> saveManagedEntryAccess(@PathVariable String serviceRef, @PathVariable String kind,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof, @RequestBody JsonNode body) {
+        return respond(() -> {
+            Json.onlyFields(body, "requestId", "expectedRevision", "sessionIds", "workspaceRefs");
+            String requestId = Json.text(body, "requestId");
+            if (!body.path("expectedRevision").isIntegralNumber() || !body.path("sessionIds").isArray() || !body.path("workspaceRefs").isArray()) {
+                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Invalid entry selection payload");
+            }
+            long expectedRev = body.path("expectedRevision").asLong();
+            List<String> reqSessions = new ArrayList<>();
+            body.path("sessionIds").forEach(n -> {
+                if (!n.isTextual()) throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Invalid session reference");
+                reqSessions.add(n.asText());
+            });
+            List<String> reqWorkspaces = new ArrayList<>();
+            body.path("workspaceRefs").forEach(n -> {
+                if (!n.isTextual()) throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Invalid workspace reference");
+                reqWorkspaces.add(n.asText());
+            });
+            if (new HashSet<>(reqSessions).size() != reqSessions.size() || new HashSet<>(reqWorkspaces).size() != reqWorkspaces.size()) {
+                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Selections must be unique");
+            }
+            var manager = runtime.coworkManager(serviceRef, authorization, proof);
+            Map<String, Long> allowedSessions = new HashMap<>();
+            for (var item : runtime.l2().hostEntrySessions(manager).items()) {
+                var target = runtime.l3().registry().target(item.targetRef());
+                if (target != null && serviceRef.equals(target.serviceRef()) && !runtime.l2().groupSession(item.targetRef()) && item.selected()) {
+                    allowedSessions.put(item.targetRef(), runtime.l2().personalAccessGeneration(manager, item.targetRef(), false));
+                }
+            }
+            Set<String> allowedWorkspaces = new HashSet<>();
+            for (var ws : runtime.l2().hostEntryWorkspaces(manager, serviceRef)) {
+                if (ws.canCreate()) allowedWorkspaces.add(ws.sessionWorkspaceRef());
+            }
+            if (!allowedSessions.keySet().containsAll(reqSessions) || !allowedWorkspaces.containsAll(reqWorkspaces)) {
+                throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "A selected resource is no longer available");
+            }
+            Map<String, Long> gens = new HashMap<>();
+            reqSessions.forEach(s -> gens.put(s, allowedSessions.get(s)));
+            return runtime.l2().saveManagedEntrySelection(manager, serviceRef, kind, requestId, expectedRev, reqSessions, reqWorkspaces, gens);
+        });
+    }
+
+    @GetMapping("/managed-entries/{kind}/access/requests/{requestId}")
+    ResponseEntity<ObjectNode> lookupManagedEntryAccess(@PathVariable String serviceRef, @PathVariable String kind,
+            @PathVariable String requestId,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof) {
+        return respond(() -> {
+            var manager = runtime.coworkManager(serviceRef, authorization, proof);
+            return runtime.l2().lookupManagedEntrySelection(manager, serviceRef, kind, requestId);
+        });
+    }
+
+    @PostMapping("/managed-entries/{kind}/connect")
+    ResponseEntity<ObjectNode> connectManagedEntry(@PathVariable String serviceRef, @PathVariable String kind,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof) {
+        return respond(() -> {
+            var manager = runtime.coworkManager(serviceRef, authorization, proof);
+            return runtime.l2().connectManagedEntry(manager, serviceRef, kind);
+        });
+    }
+
+    @PostMapping("/managed-entries/{kind}/disconnect")
+    ResponseEntity<ObjectNode> disconnectManagedEntry(@PathVariable String serviceRef, @PathVariable String kind,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof) {
+        return respond(() -> {
+            var manager = runtime.coworkManager(serviceRef, authorization, proof);
+            return runtime.l2().disconnectManagedEntry(manager, serviceRef, kind);
+        });
+    }
+
+    @PostMapping("/managed-entries/browser/{kind}/redeem")
+    ResponseEntity<ObjectNode> redeemManagedBrowser(@PathVariable String serviceRef, @PathVariable String kind,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestBody JsonNode body) {
+        return respond(() -> {
+            runtime.requireServiceToken(serviceRef, authorization);
+            Json.onlyFields(body, "ticket");
+            return runtime.l2().redeemManagedBrowser(serviceRef, kind, Json.text(body, "ticket"));
+        });
+    }
+
+    @GetMapping("/managed-entries/browser/{kind}/connection")
+    ResponseEntity<ObjectNode> verifyManagedBrowser(@PathVariable String serviceRef, @PathVariable String kind,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Browser-Token",required=false) String browserToken) {
+        return respond(() -> {
+            runtime.requireServiceToken(serviceRef, authorization);
+            return runtime.l2().verifyManagedBrowser(serviceRef, kind, browserToken);
+        });
+    }
     private ObjectNode saved(SessionAccess.Saved saved) {
         var body=Json.obj().put("status","committed").put("requestId",saved.requestId()).put("revision",saved.revision());body.set("targetRefs",Json.mapper().valueToTree(saved.targetRefs()));return body;
     }

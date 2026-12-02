@@ -45,11 +45,20 @@ public final class ChannelRuntime implements AutoCloseable {
     private volatile long nextSinkRetry;
     private W3BackendIdentityResolver identities;
     private DeploymentCredentials credentials;
+    void requireServiceToken(String serviceRef, String authorization) {
+        var service = l3.registry().service(serviceRef);
+        String secret = service == null ? null : credentials.resolve(service.credentialRef());
+        if (secret == null || secret.isBlank() || authorization == null
+                || !java.security.MessageDigest.isEqual(("Bearer " + secret).getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    authorization.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+            throw new com.netlivecowork.channel.contract.ChannelContractException(
+                com.netlivecowork.channel.contract.ChannelErrorCode.AUTH_REQUIRED,
+                "CoWork service authentication is required");
+        }
+    }
+
     com.netlivecowork.channel.contract.SessionAccess.Manager coworkManager(String serviceRef,String authorization,String protectedProof) {
-        var service=l3.registry().service(serviceRef);
-        String secret=service==null?null:credentials.resolve(service.credentialRef());
-        if(secret==null || secret.isBlank() || authorization==null || !java.security.MessageDigest.isEqual(("Bearer "+secret).getBytes(java.nio.charset.StandardCharsets.UTF_8),authorization.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
-            throw new com.netlivecowork.channel.contract.ChannelContractException(com.netlivecowork.channel.contract.ChannelErrorCode.AUTH_REQUIRED,"CoWork service and actual W3 authentication are required");
+        requireServiceToken(serviceRef, authorization);
         try {
             var manager=l3.access().verifySessionManager(serviceRef,protectedProof).toCompletableFuture().get(20,java.util.concurrent.TimeUnit.SECONDS);
             identities.useVerifiedDesktopProof(serviceRef,manager,protectedProof);return manager;

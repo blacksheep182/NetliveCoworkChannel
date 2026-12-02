@@ -30,6 +30,58 @@ class ChannelLocalEntryAndSubscriptionAuthTest {
     }
 
     @Test
+    void creationIsGrantedPerEntryAndSuspendedLegacyGrantsStayOff(@TempDir Path tempDir) {
+        try (Db db = Db.file(tempDir.resolve("entry-creation.db"))) {
+            L2Schema.apply(db);
+            Clock clock = Clock.systemUTC();
+            var grants = new GrantService(db, clock, forbiddingHostCallbacks());
+            var managed = new ManagedEntryService(db, clock, grants.entryPermissions());
+            var personal = new PersonalSessionPolicy(db);
+            String now = clock.instant().toString();
+            ManagedEntryService.EntryRegistrar register = (entry, permission, kind, digest) -> {
+                db.update("""
+                    INSERT INTO l2_entries(tenant_ref, workspace_ref, entry_ref, name, adapter_type, config_version,
+                      revision, account_binding_epoch, enabled, settings, credentials, connection_policy,
+                      channel_policy_ref, created_at, updated_at)
+                    VALUES('tenant', 'scope', ?, ?, 'web', 1, 1, 1, 1, '{}', '{}', '{}', ?, ?, ?)
+                    """, entry, kind, "host/svc/" + permission, now, now);
+                db.update("""
+                    INSERT INTO l2_identity_bindings(entry_ref, account_binding_epoch, external_subject_kind,
+                      external_subject_key, caller_ref, binding_revision, created_at)
+                    VALUES(?, 1, 'USER', 'host-web', 'owner', 1, ?)
+                    """, entry, now);
+            };
+
+            var chat = managed.connect("svc", "owner", "chat", register);
+            String entry = chat.path("entryRef").asText();
+            String console = managed.connect("svc", "owner", "console", register).path("entryRef").asText();
+            var workspace = List.of("project");
+            // An existing configuration from before workspace selection moved to the entry.
+            personal.saveCreationRefs("tenant", "scope", "owner", workspace);
+            long generation = personal.creationGeneration("tenant", "scope", "owner", "project");
+            grants.entryPermissions().saveLocalPermission(chat.path("permissionRef").asText(), "svc", "owner",
+                List.of(), workspace, Map.of("workspace:project", generation));
+            db.update("UPDATE l2_kv_store SET num_val=0 WHERE kind='MANAGED_ENTRY' AND k3='chat'");
+            assertTrue(grants.canCreateInWorkspace(entry, "project"));
+            personal.saveCreationRefs("tenant", "scope", "owner", List.of());
+            personal.saveCreationRefs("tenant", "scope", "owner", workspace);
+            assertFalse(grants.canCreateInWorkspace(entry, "project"));
+            personal.saveCreationRefs("tenant", "scope", "owner", List.of());
+            var before = managed.selection("svc", "owner", "chat");
+            assertFalse(before.path("entryScopedCreation").asBoolean());
+
+            var saved = managed.saveSelection("svc", "owner", "chat", "allow-chat", before.path("revision").asLong(),
+                List.of(), workspace, Map.of());
+            assertTrue(grants.canCreateInWorkspace(entry, "project"));
+            assertFalse(grants.canCreateInWorkspace(entry, "other-project"));
+            assertFalse(grants.canCreateInWorkspace(console, "project"));
+            managed.saveSelection("svc", "owner", "chat", "revoke-chat", saved.path("revision").asLong(),
+                List.of(), List.of(), Map.of());
+            assertFalse(grants.canCreateInWorkspace(entry, "project"));
+        }
+    }
+
+    @Test
     void localEntryPermissionsAndSubscriptionsAuthorizeWithoutHostCallbacks(@TempDir Path tempDir) {
         try (Db db = Db.file(tempDir.resolve("l2-local-auth.db"))) {
             L2Schema.apply(db);
@@ -102,6 +154,36 @@ class ChannelLocalEntryAndSubscriptionAuthTest {
             var denied = assertThrows(ChannelContractException.class,
                 () -> entryPerms.check(entryRef, "tgt-new", null, null, null));
             assertEquals(ChannelErrorCode.PERMISSION_DENIED, denied.code());
+
+            // 5. Channel-owned ManagedEntryService full lifecycle (list -> connect -> redeem -> verify -> save -> disconnect)
+            ManagedEntryService managed = new ManagedEntryService(db, clock, entryPerms);
+            var initialList = managed.listEntries("svc-1", "u-1");
+            assertEquals(4, initialList.size());
+            assertEquals("disconnected", initialList.get(0).path("state").asText());
+
+            var connected = managed.connect("svc-1", "u-1", "chat", (eRef, pRef, kind, digest) -> {});
+            String ticket = connected.path("ticket").asText();
+            assertEquals(43, ticket.length());
+            assertEquals("pending", managed.listEntries("svc-1", "u-1").get(0).path("state").asText());
+
+            var redeemed = managed.redeemBrowser("svc-1", "chat", ticket);
+            String browserToken = redeemed.path("browserToken").asText();
+            assertEquals(43, browserToken.length());
+            assertEquals("connected", managed.listEntries("svc-1", "u-1").get(0).path("state").asText());
+            assertEquals(connected.path("entryRef").asText(),
+                managed.verifyBrowser("svc-1", "chat", browserToken).path("entryRef").asText());
+
+            // Ticket is single-use
+            assertThrows(ChannelContractException.class, () -> managed.redeemBrowser("svc-1", "chat", ticket));
+
+            var saved = managed.saveSelection("svc-1", "u-1", "chat", "req-entry-1", 0L,
+                List.of("tgt-1"), List.of("ws-ref-1"), Map.of("tgt-1", 1L));
+            assertEquals(1L, saved.path("revision").asLong());
+            assertEquals(1L, managed.lookupSelection("svc-1", "u-1", "chat", "req-entry-1").path("revision").asLong());
+
+            managed.disconnect("svc-1", "u-1", "chat");
+            assertEquals("disconnected", managed.listEntries("svc-1", "u-1").get(0).path("state").asText());
+            assertThrows(ChannelContractException.class, () -> managed.verifyBrowser("svc-1", "chat", browserToken));
         }
     }
 }

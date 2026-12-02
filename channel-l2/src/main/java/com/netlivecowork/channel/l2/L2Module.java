@@ -43,6 +43,7 @@ public final class L2Module implements AutoCloseable {
     private final SubmitService submit;
     private final GrantService grants;
     private final DurableInboxService durableInbox;
+    private final ManagedEntryService managedEntries;
     private final AdmissionService admission;
 
     public L2Module(Db db, Clock clock, L2Settings settings, AdapterCatalog catalog, BackendAccessPort backend,
@@ -77,6 +78,7 @@ public final class L2Module implements AutoCloseable {
         this.managementClock=clock;
         this.sessionAccess=new UserSessionAccessService(db,clock,directory,backend,grants);
         this.durableInbox=new DurableInboxService(db,clock,deliveries,directory,grants);
+        this.managedEntries=new ManagedEntryService(db,clock,grants.entryPermissions());
         this.hosts = new HostFacilities(clock, admission,
             (entryRef, event) -> managerHolder[0].handleEvent(entryRef, event), entries, directory, deliveries,
             backend, secretBox, dispositionFactory, sessionAccess,
@@ -108,7 +110,11 @@ public final class L2Module implements AutoCloseable {
             var prior=db.queryOne("SELECT meta,payload FROM l2_kv_store WHERE kind='DEV_AUTH' AND k1=? AND k2='' AND k3=''",rs->java.util.List.of(rs.getString(1),rs.getString(2)),requestId);
             if(prior!=null&&(!prior.get(0).equals(serviceRef)||!prior.get(1).equals(deviceRef)))
                 throw new com.netlivecowork.channel.contract.ChannelContractException(com.netlivecowork.channel.contract.ChannelErrorCode.REQUEST_CONFLICT,"Enrollment authorization already has different parameters");
-            db.update("INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('DEV_AUTH',?,'','',0,?,?,NULL)",requestId,serviceRef,deviceRef);return null;
+            db.update("""
+                INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                VALUES('DEV_AUTH',?,'','',0,?,?,NULL) ON CONFLICT DO NOTHING
+                """, requestId, serviceRef, deviceRef);
+            return null;
         });
         return backendAccess.issueDeviceEnrollment(new com.netlivecowork.channel.contract.DeviceAccess.Authorization(
             settings.tenantRef(),settings.workspaceRef(),requestId,serviceRef,deviceRef)).toCompletableFuture().join();
@@ -221,6 +227,65 @@ public final class L2Module implements AutoCloseable {
     public com.netlivecowork.channel.contract.SessionAccess.View hostEntrySessions(
             com.netlivecowork.channel.contract.SessionAccess.Manager manager) {
         return sessionAccess.available(managerCall(manager), () -> requireManager(manager));
+    }
+
+    public com.fasterxml.jackson.databind.node.ArrayNode listManagedEntries(
+            com.netlivecowork.channel.contract.SessionAccess.Manager manager, String serviceRef) {
+        requireManager(manager);
+        return managedEntries.listEntries(serviceRef, manager.principalRef());
+    }
+
+    public com.fasterxml.jackson.databind.node.ObjectNode managedEntrySelection(
+            com.netlivecowork.channel.contract.SessionAccess.Manager manager, String serviceRef, String kind) {
+        requireManager(manager);
+        var selection = managedEntries.selection(serviceRef, manager.principalRef(), kind);
+        var suspended = selection.putArray("suspendedWorkspaceRefs");
+        if (!selection.path("entryScopedCreation").asBoolean()) {
+            for (var workspace : selection.path("workspaceRefs")) {
+                String ref = workspace.asText();
+                long generation = selection.path("channelGenerations").path("workspace:" + ref).asLong(0);
+                if (!grants.legacyWorkspaceAllowed(settings.tenantRef(), settings.workspaceRef(),
+                        manager.principalRef(), ref, generation)) suspended.add(ref);
+            }
+        }
+        return selection;
+    }
+
+    public com.fasterxml.jackson.databind.node.ObjectNode saveManagedEntrySelection(
+            com.netlivecowork.channel.contract.SessionAccess.Manager manager, String serviceRef, String kind,
+            String requestId, long expectedRevision, java.util.List<String> sessionIds,
+            java.util.List<String> workspaceRefs, java.util.Map<String, Long> channelGenerations) {
+        requireManager(manager);
+        return managedEntries.saveSelection(serviceRef, manager.principalRef(), kind, requestId, expectedRevision,
+            sessionIds, workspaceRefs, channelGenerations);
+    }
+
+    public com.fasterxml.jackson.databind.node.ObjectNode lookupManagedEntrySelection(
+            com.netlivecowork.channel.contract.SessionAccess.Manager manager, String serviceRef, String kind, String requestId) {
+        requireManager(manager);
+        return managedEntries.lookupSelection(serviceRef, manager.principalRef(), kind, requestId);
+    }
+
+    public com.fasterxml.jackson.databind.node.ObjectNode connectManagedEntry(
+            com.netlivecowork.channel.contract.SessionAccess.Manager manager, String serviceRef, String kind) {
+        requireManager(manager);
+        return managedEntries.connect(serviceRef, manager.principalRef(), kind,
+            (entryRef, permissionRef, entryKind, relayDigest) ->
+                registerHostEntry(manager, serviceRef, entryRef, permissionRef, entryKind, relayDigest));
+    }
+
+    public com.fasterxml.jackson.databind.node.ObjectNode disconnectManagedEntry(
+            com.netlivecowork.channel.contract.SessionAccess.Manager manager, String serviceRef, String kind) {
+        requireManager(manager);
+        return managedEntries.disconnect(serviceRef, manager.principalRef(), kind);
+    }
+
+    public com.fasterxml.jackson.databind.node.ObjectNode redeemManagedBrowser(String serviceRef, String kind, String ticket) {
+        return managedEntries.redeemBrowser(serviceRef, kind, ticket);
+    }
+
+    public com.fasterxml.jackson.databind.node.ObjectNode verifyManagedBrowser(String serviceRef, String kind, String browserToken) {
+        return managedEntries.verifyBrowser(serviceRef, kind, browserToken);
     }
 
     GrantService grants() {

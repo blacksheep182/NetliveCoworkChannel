@@ -82,6 +82,10 @@ public final class GrantService {
         return authorizeResource(tenant, workspace, principal, target, null) != null;
     }
 
+    EntryPermissionService entryPermissions() {
+        return hostPermissions;
+    }
+
     <T> T withEntryPermissions(String entryRef, boolean refresh, Supplier<T> work) {
         return hostPermissions.scoped(entryRef, refresh, work);
     }
@@ -97,24 +101,32 @@ public final class GrantService {
                 == entryGrant.path("channelGeneration").asLong(0);
     }
 
+    boolean legacyWorkspaceAllowed(String tenant, String scope, String principal, String workspace, long generation) {
+        return personalSessions.creationRefs(tenant, scope, principal).contains(workspace)
+            && personalSessions.creationGeneration(tenant, scope, principal, workspace) == generation;
+    }
+
+    private record CreationBinding(String tenant, String scope, String principal, boolean entryScoped) {}
+
     Long creationPermission(String entry, String workspace, Long generation) {
         if (!hostPermissions.managed(entry)) {
             return null;
         }
-        var allowed = db.queryOne("""
-            SELECT e.tenant_ref, e.workspace_ref, i.caller_ref FROM l2_entries e
+        var binding = db.queryOne("""
+            SELECT e.tenant_ref, e.workspace_ref, i.caller_ref, m.num_val FROM l2_entries e
             JOIN l2_identity_bindings i ON i.entry_ref=e.entry_ref AND i.account_binding_epoch=e.account_binding_epoch
               AND i.external_subject_kind='USER' AND i.external_subject_key='host-web'
-            WHERE e.entry_ref=?
-            """, r -> List.of(r.getString(1), r.getString(2), r.getString(3)), entry);
-        if (allowed == null || !personalSessions.creationRefs(allowed.get(0), allowed.get(1), allowed.get(2))
-            .contains(workspace)) {
+            LEFT JOIN l2_kv_store m ON m.kind='MANAGED_ENTRY' AND e.channel_policy_ref=('host/' || m.k1 || '/' || m.meta)
+            WHERE e.entry_ref=? AND (m.k2 IS NULL OR m.k2=i.caller_ref)
+            """, r -> new CreationBinding(r.getString(1), r.getString(2), r.getString(3),
+                r.getLong(4) == ManagedEntryService.ENTRY_SCOPED_CREATION), entry);
+        if (binding == null) {
             throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
-                "Channel has no permission to create in this workspace");
+                "The entry has no current personal binding");
         }
         var evidence = hostPermissions.check(entry, null, workspace, generation, null);
-        if (personalSessions.creationGeneration(allowed.get(0), allowed.get(1), allowed.get(2), workspace)
-            != evidence.path("channelGeneration").asLong(0)) {
+        if (!binding.entryScoped() && !legacyWorkspaceAllowed(binding.tenant(), binding.scope(), binding.principal(),
+                workspace, evidence.path("channelGeneration").asLong(0))) {
             throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
                 "Re-enable creation for this Channel entry");
         }
