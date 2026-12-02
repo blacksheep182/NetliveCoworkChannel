@@ -36,10 +36,35 @@ final class OwnedSessionCatalog {
                     throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Catalog identity does not match the actual caller");
                 if(!caps.sessionRead())
                     throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,"backend has no authenticated session catalog");
-                var allowed=lite.listAllowed(service);
+                var allowed=lite.listAllowed(service, true);
                 if(!registration.backendId().equals(allowed.backendId()))
                     throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Catalog identity does not match the actual caller");
                 authenticated=true;
+                if(allowed.sessionDetails()!=null) {
+                    for(var detail:allowed.sessionDetails()) {
+                        if(!registration.backendId().equals(detail.backendId())
+                                || !registration.tenantId().equals(detail.tenantId())
+                                || !registration.workspaceId().equals(detail.workspaceId())
+                                || detail.resourceEpoch()!=allowed.resourceEpoch())
+                            throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Backend session identity mismatch");
+                        String ownerPrincipal=identities.principalRef(service.serviceRef(),detail.ownerIssuer(),detail.ownerSubject());
+                        if(!call.principalRef().equals(ownerPrincipal))
+                            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Catalog item ownership is not verified for the actual caller");
+                        String title=detail.title()==null||detail.title().isBlank()?detail.sessionId():detail.title();
+                        String workspaceLabel=detail.workspaceLabel()==null||detail.workspaceLabel().isBlank()?"未指定工作空间":detail.workspaceLabel();
+                        var registrationRow=registry.discoveredTarget(call,service,detail.sessionId(),detail.resourceEpoch(),title);
+                        if(!registrationRow.enabled()) continue;
+                        String target=registrationRow.targetRef();
+                        TargetOwnership ownership=new TargetOwnership(target,ownerPrincipal,
+                            registration.backendId()+"/"+detail.sessionId()+"/"+detail.resourceEpoch()+"/"+detail.revision(),
+                            detail.resourceEpoch(),detail.revision(),clock.instant().plusSeconds(30));
+                        registrations.add(registrationRow);
+                        candidates.add(new SessionAccess.Candidate(new TargetSummary(target,registrationRow.agentRef(),title,
+                            registrationRow.capabilities(),TargetSummary.Availability.ONLINE),ownership,
+                            workspaceLabel,detail.status()));
+                    }
+                    continue;
+                }
                 for(String session:allowed.sessions()) {
                     var probeRow=registry.discoveredTarget(call,service,session,allowed.resourceEpoch(),session);
                     if(!probeRow.enabled()) continue;

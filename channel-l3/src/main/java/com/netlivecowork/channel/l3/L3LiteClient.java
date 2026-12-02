@@ -33,12 +33,31 @@ public final class L3LiteClient {
         String label
     ) {}
 
+    public record SessionSummaryDetail(
+        String backendId,
+        String tenantId,
+        String workspaceId,
+        String sessionId,
+        long resourceEpoch,
+        String ownerIssuer,
+        String ownerSubject,
+        String title,
+        String status,
+        long revision,
+        String workspaceLabel
+    ) {}
+
     public record AllowedResources(
         String backendId,
         long resourceEpoch,
         List<String> sessions,
-        List<AllowedWorkspace> workspaces
-    ) {}
+        List<AllowedWorkspace> workspaces,
+        List<SessionSummaryDetail> sessionDetails
+    ) {
+        public AllowedResources(String backendId, long resourceEpoch, List<String> sessions, List<AllowedWorkspace> workspaces) {
+            this(backendId, resourceEpoch, sessions, workspaces, null);
+        }
+    }
 
     public record Capabilities(
         String backendId,
@@ -152,7 +171,12 @@ public final class L3LiteClient {
 
     /** Lists Host-allowed sessions and workspaces exposed by L3-lite GET /sessions. */
     public AllowedResources listAllowed(BackendService service) throws IOException, InterruptedException {
-        var reply = transport.exchange(service, "GET", BackendProtocol.PREFIX + "/sessions", null,
+        return listAllowed(service, false);
+    }
+
+    public AllowedResources listAllowed(BackendService service, boolean includeDetails) throws IOException, InterruptedException {
+        String path = BackendProtocol.PREFIX + "/sessions" + (includeDetails ? "?include_details=true" : "");
+        var reply = transport.exchange(service, "GET", path, null,
             Map.of("X-Channel-Features", LITE_FEATURE));
         if (reply.status() == 401 || reply.status() == 403) {
             throw new ChannelContractException(ChannelErrorCode.AUTH_REQUIRED, "Host rejected L3-lite session list");
@@ -187,7 +211,30 @@ public final class L3LiteClient {
                 Json.text(w, "label")
             ));
         }
-        return new AllowedResources(backendId, epoch, List.copyOf(sessions), List.copyOf(workspaces));
+        List<SessionSummaryDetail> details = null;
+        if (body.has("session_details") && body.path("session_details").isArray()) {
+            JsonNode detailsNode = body.path("session_details");
+            details = new ArrayList<>(detailsNode.size());
+            for (JsonNode d : detailsNode) {
+                if (!d.isObject()) continue;
+                JsonNode owner = Json.obj(d, "owner");
+                details.add(new SessionSummaryDetail(
+                    Json.text(d, "backend_id"),
+                    Json.text(d, "tenant_id"),
+                    Json.text(d, "workspace_id"),
+                    Json.text(d, "session_id"),
+                    Json.reqLong(d, "resource_epoch"),
+                    Json.text(owner, "subject_issuer"),
+                    Json.text(owner, "subject"),
+                    d.path("title").asText(Json.text(d, "session_id")),
+                    d.path("status").asText("idle"),
+                    Math.max(1L, d.path("revision").asLong(1L)),
+                    d.path("workspace_label").asText("未指定工作空间")
+                ));
+            }
+            details = List.copyOf(details);
+        }
+        return new AllowedResources(backendId, epoch, List.copyOf(sessions), List.copyOf(workspaces), details);
     }
 
     /** Replaces /facts ownership/identity/epoch check with L3-lite session detail contract. */
@@ -285,6 +332,47 @@ public final class L3LiteClient {
         String status = body.path("status").asText("unknown");
         String actualSession = body.hasNonNull("session_id") ? body.path("session_id").asText() : sessionId;
         return new ReceiptLookup(requestKey, status, actualSession, body);
+    }
+
+    com.netlivecowork.channel.contract.CompletionEventPage readCompletionEvents(
+            BackendService service, TargetRegistration target, String cursor)
+            throws IOException, InterruptedException {
+        String path = BackendProtocol.PREFIX + "/sessions/" + encode(target.sessionId())
+            + "/events?completion_only=true&limit=100&after=" + (cursor == null ? "head" : encode(cursor));
+        var reply = transport.exchange(service, "GET", path, null, Map.of(
+            "X-Channel-Features", LITE_FEATURE,
+            "X-Expected-Resource-Epoch", Long.toString(target.resourceEpoch())
+        ));
+        if (reply.status() == 410 && cursor != null)
+            return new com.netlivecowork.channel.contract.CompletionEventPage(cursor, List.of(), true);
+        if (reply.status() == 403 || reply.status() == 404 || reply.status() == 409)
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "The Host denied completion history for this session");
+        var body = requireOk(reply, "Completion history request failed");
+        var events = body.path("events");
+        if (!target.sessionId().equals(Json.text(body, "session_id"))
+                || target.resourceEpoch() != Json.reqLong(body, "resource_epoch")
+                || !events.isArray() || events.size() > 100 || cursor == null && !events.isEmpty()) {
+            throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Invalid completion history response");
+        }
+        String nextCursor = Json.text(body, "next_cursor");
+        long next = SessionCursorStore.parseSeq(nextCursor);
+        long previous = cursor == null ? 0 : SessionCursorStore.parseSeq(cursor);
+        if (next < previous || cursor != null && next - previous > 100)
+            throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Invalid completion history cursor");
+        var verified = new ArrayList<com.netlivecowork.channel.contract.VerifiedBackendEvent>();
+        for (var item : events) {
+            long position = SessionCursorStore.parseSeq(Json.text(item, "cursor"));
+            if (position <= previous || position > next)
+                throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Completion events are out of order");
+            var wire = ((ObjectNode) item).deepCopy();
+            wire.remove("cursor");
+            var event = BackendEventCodec.decodeSnapshot(Json.write(wire));
+            if (event.eventType() != com.netlivecowork.channel.contract.EventType.TASK_COMPLETED)
+                throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Unexpected completion event type");
+            verified.add(ingest.acceptSnapshot(target, event, Json.write(wire)));
+            previous = position;
+        }
+        return new com.netlivecowork.channel.contract.CompletionEventPage(nextCursor, verified, false);
     }
 
     /** Bounded paginated event pull compatible with single-frame WSS connector forwarding. */

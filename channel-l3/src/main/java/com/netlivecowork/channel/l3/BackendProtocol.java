@@ -12,10 +12,12 @@ import java.util.Map;
 /** Dedicated personal-text-v1 adapter; service metadata and actual actor are independently verified. */
 final class BackendProtocol {
     static final String PREFIX = "/api/v1/channel/v1";
+    private record CachedCaps(JsonNode node, Instant expiresAt) {}
     private final BackendTransport client;
     private final BackendIdentityResolver identities;
     private final Clock clock;
     private final Db db;
+    private final java.util.concurrent.ConcurrentHashMap<String, CachedCaps> capsCache = new java.util.concurrent.ConcurrentHashMap<>();
     private L3LiteClient lite;
     BackendProtocol(BackendTransport client, BackendIdentityResolver identities, Clock clock, Db db) {
         this.client = client; this.identities = identities; this.clock = clock; this.db = db;
@@ -28,8 +30,16 @@ final class BackendProtocol {
         return r;
     }
     JsonNode rawCapabilities(BackendService service) throws IOException, InterruptedException {
-        return successful(client.exchange(service,"GET",PREFIX + "/capabilities",null,
+        String cacheKey = service.serviceRef() + "\0" + (service.baseUrl() == null ? "" : service.baseUrl()) + "\0" + service.accessType();
+        Instant now = clock.instant();
+        CachedCaps cached = capsCache.get(cacheKey);
+        if (cached != null && cached.expiresAt().isAfter(now)) {
+            return cached.node();
+        }
+        JsonNode fresh = successful(client.exchange(service,"GET",PREFIX + "/capabilities",null,
             Map.of("X-Channel-Features","input-semantics-v1,input-receipts-v1,session-workspaces-v1,interactions-v1,l3-lite-v2")));
+        capsCache.put(cacheKey, new CachedCaps(fresh, now.plusSeconds(30)));
+        return fresh;
     }
     boolean isLite(BackendService service, JsonNode rawCaps) {
         return lite != null && (lite.isLiteEnabled(service.serviceRef()) || L3LiteClient.isLiteCapabilities(rawCaps));
@@ -54,7 +64,9 @@ final class BackendProtocol {
         return n;
     }
     TargetOwnership facts(BackendService service, TargetRegistration target) throws IOException, InterruptedException {
-        var rawCaps = rawCapabilities(service);
+        return facts(service, target, rawCapabilities(service));
+    }
+    TargetOwnership facts(BackendService service, TargetRegistration target, JsonNode rawCaps) throws IOException, InterruptedException {
         var r = registration(service);
         if (isLite(service, rawCaps)) {
             var caps = lite.parseCapabilities(rawCaps);
@@ -119,9 +131,6 @@ final class BackendProtocol {
             }
             String principal=identities.principalRef(service.serviceRef(),"w3",uid);
             if(principal==null)
-                throw new com.netlivecowork.channel.contract.ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"This actual CoWork user has no registered Channel identity");
-            var allowed=lite.listAllowed(service);
-            if(!reg.backendId().equals(allowed.backendId()))
                 throw new com.netlivecowork.channel.contract.ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"This actual CoWork user has no registered Channel identity");
             return new com.netlivecowork.channel.contract.SessionAccess.Manager(principal,com.netlivecowork.channel.infra.Ids.next("cowork-auth"),clock.instant().plusSeconds(30),"w3",uid);
         }
