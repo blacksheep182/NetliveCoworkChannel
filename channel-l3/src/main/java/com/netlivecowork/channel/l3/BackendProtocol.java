@@ -75,8 +75,8 @@ final class BackendProtocol {
             String principal = identities.principalRef(service.serviceRef(), detail.ownerIssuer(), detail.ownerSubject());
             require(principal != null && !principal.isBlank(), "backend owner cannot be mapped");
             return new TargetOwnership(target.targetRef(), principal,
-                r.backendId() + "/" + target.sessionId() + "/" + detail.resourceEpoch() + "/" + detail.revision(),
-                detail.resourceEpoch(), detail.revision(), clock.instant().plusSeconds(30));
+                r.backendId() + "/" + target.sessionId() + "/" + detail.resourceEpoch(),
+                detail.resourceEpoch(), detail.resourceEpoch(), clock.instant().plusSeconds(30));
         }
         validateV1Capabilities(service, rawCaps);
         JsonNode n = successful(client.exchange(service,"GET",sessionPath(target.sessionId()) + "/facts",null,

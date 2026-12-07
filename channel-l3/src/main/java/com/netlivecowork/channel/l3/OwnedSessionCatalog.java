@@ -56,8 +56,8 @@ final class OwnedSessionCatalog {
                         if(!registrationRow.enabled()) continue;
                         String target=registrationRow.targetRef();
                         TargetOwnership ownership=new TargetOwnership(target,ownerPrincipal,
-                            registration.backendId()+"/"+detail.sessionId()+"/"+detail.resourceEpoch()+"/"+detail.revision(),
-                            detail.resourceEpoch(),detail.revision(),clock.instant().plusSeconds(30));
+                            registration.backendId()+"/"+detail.sessionId()+"/"+detail.resourceEpoch(),
+                            detail.resourceEpoch(),detail.resourceEpoch(),clock.instant().plusSeconds(30));
                         registrations.add(registrationRow);
                         candidates.add(new SessionAccess.Candidate(new TargetSummary(target,registrationRow.agentRef(),title,
                             registrationRow.capabilities(),TargetSummary.Availability.ONLINE),ownership,
@@ -79,8 +79,8 @@ final class OwnedSessionCatalog {
                     var registrationRow=registry.discoveredTarget(call,service,session,detail.resourceEpoch(),title);
                     String target=registrationRow.targetRef();
                     TargetOwnership ownership=new TargetOwnership(target,ownerPrincipal,
-                        registration.backendId()+"/"+session+"/"+detail.resourceEpoch()+"/"+detail.revision(),
-                        detail.resourceEpoch(),detail.revision(),clock.instant().plusSeconds(30));
+                        registration.backendId()+"/"+session+"/"+detail.resourceEpoch(),
+                        detail.resourceEpoch(),detail.resourceEpoch(),clock.instant().plusSeconds(30));
                     registrations.add(registrationRow);
                     candidates.add(new SessionAccess.Candidate(new TargetSummary(target,registrationRow.agentRef(),title,
                         registrationRow.capabilities(),TargetSummary.Availability.ONLINE),ownership,
