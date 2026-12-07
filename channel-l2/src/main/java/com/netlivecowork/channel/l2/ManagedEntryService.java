@@ -307,6 +307,43 @@ final class ManagedEntryService {
         });
     }
 
+    /** Direct browser redemption when web.html is hosted on Channel itself (no local proxy). */
+    ObjectNode redeemBrowserDirect(String kind, String ticket) {
+        requireBrowserKind(kind);
+        requireToken43(ticket);
+        String ticketHash = Digests.sha256(ticket);
+        String now = clock.instant().toString();
+        String browserToken = randomToken43();
+        String browserExpires = clock.instant().plusSeconds(BROWSER_TTL_SECONDS).toString();
+        return db.tx(c -> {
+            var row = db.queryOne("""
+                SELECT k1, payload FROM l2_kv_store
+                WHERE kind='ENTRY_TICKET' AND k2=? AND k3=? AND (expires_at IS NULL OR expires_at > ?)
+                LIMIT 1
+                """, rs -> List.of(rs.getString(1), rs.getString(2)), kind, ticketHash, now);
+            if (row == null) {
+                throw new ChannelContractException(ChannelErrorCode.AUTH_REQUIRED, "Open this entry again in CoWork");
+            }
+            String serviceRef = row.get(0);
+            String payload = row.get(1);
+            db.update("DELETE FROM l2_kv_store WHERE kind='ENTRY_TICKET' AND k1=? AND k2=? AND k3=?",
+                serviceRef, kind, ticketHash);
+            JsonNode info = Json.read(payload);
+            String permissionRef = Json.text(info, "permissionRef");
+            if (!isEnabled(permissionRef)) {
+                throw new ChannelContractException(ChannelErrorCode.AUTH_REQUIRED, "Open this entry again in CoWork");
+            }
+            db.update("""
+                INSERT INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
+                VALUES('ENTRY_BROWSER', ?, ?, ?, 0, ?, ?, ?)
+                """, serviceRef, kind, Digests.sha256(browserToken), permissionRef, payload, browserExpires);
+            return Json.obj()
+                .put("entryRef", Json.text(info, "entryRef"))
+                .put("token", Json.text(info, "relayToken"))
+                .put("kind", kind);
+        });
+    }
+
     ObjectNode verifyBrowser(String serviceRef, String kind, String browserToken) {
         requireBrowserKind(kind);
         requireToken43(browserToken);

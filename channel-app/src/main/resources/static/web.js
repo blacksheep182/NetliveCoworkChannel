@@ -9,9 +9,18 @@
     $('welcome-note').textContent='请通过 HTTPS 打开手机工作台，再连接 CoWork。';
     return;
   }
+  function randomId() {
+    if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+    const b = new Uint8Array(16);
+    if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(b);
+    else for (let i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
+    b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    const h = [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+    return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
+  }
   // A fresh tab gets a fresh scope; a reload recovers this tab's existing scope.
   const reload=performance.getEntriesByType('navigation')[0]?.type==='reload';
-  const viewId=reload&&sessionStorage.getItem('channel-view')||crypto.randomUUID();
+  const viewId=reload&&sessionStorage.getItem('channel-view')||randomId();
   sessionStorage.setItem('channel-view',viewId);
   let restoredNavigation=null;
   try{const saved=JSON.parse(sessionStorage.getItem('channel-navigation'));if(saved?.viewId===viewId)restoredNavigation=saved;}catch(_){}
@@ -195,7 +204,7 @@
     if(!response.ok){const error=new Error(response.status===401?'连接凭证失效，请重新连接。':payload.error?.message||`请求失败（HTTP ${response.status}），请稍后重试。`);error.status=response.status;throw error;}
     return payload;
   }
-  async function navigationRequest(path,parameters,requestId=crypto.randomUUID()) {
+  async function navigationRequest(path,parameters,requestId=randomId()) {
     return request(path,{requestId,viewId:state.viewId,...parameters});
   }
   function applySelection(selection) {
@@ -258,7 +267,7 @@
   }
   async function changeSelection(type,payload,kind) {
     if(state.navigationPending)return;
-    const pending={requestId:crypto.randomUUID(),viewId:state.viewId,entry:state.entry,...(kind?{kind}:{})};
+    const pending={requestId:randomId(),viewId:state.viewId,entry:state.entry,...(kind?{kind}:{})};
     state.navigationPending=pending;sessionStorage.setItem('channel-navigation',JSON.stringify(pending));controls();
     navigationStatus(kind==='create'?'正在创建会话…':'正在确认切换…');
     try{await finishNavigation(await navigationRequest(type,{...payload,expectedBindingRevision:state.selectionRevision},pending.requestId));}
@@ -270,7 +279,7 @@
     finally{controls();}
   }
   async function readOperation(path,body) {
-    const generation=state.generation,requestId=crypto.randomUUID();
+    const generation=state.generation,requestId=randomId();
     let result=await navigationRequest(path,body,requestId);
     for(let attempt=0;result.status==='accepted'&&attempt<12;attempt++){
       await new Promise(resolve=>setTimeout(resolve,250));result=await request('requests/'+encodeURIComponent(requestId),null,generation);
@@ -473,7 +482,7 @@
   }
   async function submitInteraction(card,response) {
     if(card.pending||card.closed)return;
-    const pending={id:crypto.randomUUID(),revision:card.revision};card.pending=pending;
+    const pending={id:randomId(),revision:card.revision};card.pending=pending;
     interactionStorage(card,pending);card.feedback.classList.remove('error');card.feedback.textContent='正在提交回应…';interactionControls(card);
     try {
       const result=await navigationRequest('interactions/respond',{interactionRef:card.ref,expectedRevision:pending.revision,response},pending.id);
@@ -573,7 +582,7 @@
     if(!state.online||!state.selected)return;
     if(state.resumePending&&state.resumePending.ref===state.selected){await lookupResume(state.resumePending);return;}
     const generation=state.generation,ref=state.selected;
-    const pending={id:crypto.randomUUID(),ref};
+    const pending={id:randomId(),ref};
     show('status','正在恢复会话…');
     try{
       const result=await navigationRequest('sessions/resume',{targetRef:ref},pending.id);
@@ -732,7 +741,7 @@
     $('text').removeAttribute('aria-invalid');
     action(async()=>{
       const generation=state.generation,ref=state.selected;
-      const pending={id:crypto.randomUUID(),ref,text,card:item(ref,'你 · 发送中',text,true)};
+      const pending={id:randomId(),ref,text,card:item(ref,'你 · 发送中',text,true)};
       show('status','正在发送…');
       try{
         const result=await navigationRequest('chat/messages',{targetRef:ref,expectedBindingRevision:state.selectionRevision,text},pending.id);
@@ -746,5 +755,25 @@
     });
   });
   $('close-settings').disabled=false;$('toggle').disabled=false;
-  renderSessions();if(!mobileShell)$('connection-dialog').showModal();
+  renderSessions();
+  const connectMatch = /^#channel-connect=([A-Za-z0-9_-]{43})$/.exec(location.hash || '');
+  if (connectMatch) {
+    const ticket = connectMatch[1];
+    const kind = new URLSearchParams(location.search).get('entryKind') === 'console' ? 'console' : 'chat';
+    history.replaceState(null, '', location.pathname + location.search);
+    connection('正在验证 CoWork 入口票据…');
+    fetch(`/web/managed-entries/${encodeURIComponent(kind)}/redeem`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket }),
+    }).then(async r => {
+      const data = await r.json();
+      if (!r.ok || !data.entryRef || !data.token) throw new Error(data.error?.message || '入口票据无效或已过期，请从 CoWork 重新打开。');
+      $('entry').value = data.entryRef; $('token').value = data.token;
+      $('settings').requestSubmit();
+    }).catch(err => {
+      connection(err.message || '入口票据无效或已过期，请从 CoWork 重新打开。', true);
+      if (!mobileShell) $('connection-dialog').showModal();
+    });
+  } else if (!mobileShell) {
+    $('connection-dialog').showModal();
+  }
 })();

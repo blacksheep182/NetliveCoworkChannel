@@ -36,6 +36,31 @@ final class WebController {
         return instance instanceof WebAdapterInstance web ? web : null;
     }
 
+    @PostMapping("/managed-entries/{kind}/redeem")
+    ResponseEntity<ObjectNode> redeemManagedEntry(@PathVariable String kind, @RequestBody JsonNode body) {
+        try {
+            Json.onlyFields(body, "ticket");
+            return ResponseEntity.ok()
+                .header("Cache-Control", "no-store")
+                .body(runtime.l2().redeemManagedBrowserDirect(kind, Json.text(body, "ticket")));
+        } catch (com.netlivecowork.channel.contract.ChannelContractException e) {
+            int status = switch (e.code()) {
+                case AUTH_REQUIRED -> 401;
+                case INVALID_ARGUMENT -> 400;
+                default -> 403;
+            };
+            return ResponseEntity.status(status)
+                .header("Cache-Control", "no-store")
+                .body(Json.obj().put("status", "rejected")
+                    .set("error", Json.obj().put("code", e.code().name()).put("message", e.getMessage())));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest()
+                .header("Cache-Control", "no-store")
+                .body(Json.obj().put("status", "rejected")
+                    .set("error", Json.obj().put("code", "INVALID_ARGUMENT").put("message", "Invalid ticket")));
+        }
+    }
+
     @PostMapping("/{entryRef}/selection/query")
     ResponseEntity<ObjectNode> selection(@PathVariable String entryRef,@RequestBody JsonNode body,
             @RequestHeader(name="Authorization",required=false) String authorization) {

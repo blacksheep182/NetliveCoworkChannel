@@ -184,6 +184,17 @@ class ChannelLocalEntryAndSubscriptionAuthTest {
             managed.disconnect("svc-1", "u-1", "chat");
             assertEquals("disconnected", managed.listEntries("svc-1", "u-1").get(0).path("state").asText());
             assertThrows(ChannelContractException.class, () -> managed.verifyBrowser("svc-1", "chat", browserToken));
+
+            // 6. Direct web.html ticket redemption (without local proxy) connects entry and is single-use
+            var connectedConsole = managed.connect("svc-1", "u-1", "console", (eRef, pRef, kind, digest) -> {});
+            String consoleTicket = connectedConsole.path("ticket").asText();
+            assertEquals("pending", managed.listEntries("svc-1", "u-1").get(1).path("state").asText());
+            var direct = managed.redeemBrowserDirect("console", consoleTicket);
+            assertEquals(connectedConsole.path("entryRef").asText(), direct.path("entryRef").asText());
+            assertEquals("console", direct.path("kind").asText());
+            assertFalse(direct.path("token").asText().isBlank());
+            assertEquals("connected", managed.listEntries("svc-1", "u-1").get(1).path("state").asText());
+            assertThrows(ChannelContractException.class, () -> managed.redeemBrowserDirect("console", consoleTicket));
         }
     }
 }
