@@ -129,9 +129,6 @@ final class L3Schema {
 
     static void apply(Db db) {
         db.ddl(DDL);
-        if (db.isOpenGauss()) {
-            return;
-        }
         ensureColumn(db, "backend_services", "device_ref", "TEXT");
         ensureColumn(db, "backend_services", "revoked_before", "TEXT");
         ensureColumn(db, "dispatches", "tenant_ref", "TEXT");
@@ -163,7 +160,9 @@ final class L3Schema {
               PRIMARY KEY(service_ref, session_id, resource_epoch))
             """,
             "CREATE INDEX IF NOT EXISTS idx_l3_cursors_gap ON session_event_cursors(service_ref, gap_state, updated_at)");
-        migrateLegacy(db);
+        if (!db.isOpenGauss()) {
+            migrateLegacy(db);
+        }
     }
 
     private static void migrateLegacy(Db db) {
@@ -221,13 +220,22 @@ final class L3Schema {
     }
 
     private static boolean tableExists(Db db, String table) {
+        if (db.isOpenGauss()) {
+            return db.queryOne(
+                "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND lower(table_name) = lower(?)",
+                rs -> rs.getInt(1), table) != null;
+        }
         return db.queryOne("SELECT name FROM sqlite_master WHERE type='table' AND name=?",
             rs -> rs.getString(1), table) != null;
     }
 
     private static void ensureColumn(Db db, String table, String column, String type) {
-        boolean present = db.query("PRAGMA table_info(" + table + ")", rs -> rs.getString("name"))
-            .stream().anyMatch(name -> name != null && name.equalsIgnoreCase(column));
+        boolean present = db.isOpenGauss()
+            ? db.queryOne(
+                "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND lower(table_name) = lower(?) AND lower(column_name) = lower(?)",
+                rs -> rs.getInt(1), table, column) != null
+            : db.query("PRAGMA table_info(" + table + ")", rs -> rs.getString("name"))
+                .stream().anyMatch(name -> name != null && name.equalsIgnoreCase(column));
         if (!present) {
             db.ddl("ALTER TABLE " + table + " ADD COLUMN " + column + " " + type);
         }

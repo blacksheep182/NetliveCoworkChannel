@@ -56,10 +56,11 @@ final class DispatchStore {
                     call.tenantRef(), call.workspaceRef(), now, now, op);
             } else {
                 db.update("""
-                    INSERT OR IGNORE INTO dispatches(operation_ref, packet_id, command_type, target_ref, service_ref,
+                    INSERT INTO dispatches(operation_ref, packet_id, command_type, target_ref, service_ref,
                       session_id, resource_epoch, request_key, payload_digest, phase, attempts, created_at, updated_at,
                       tenant_ref, workspace_ref, closed_at)
                     VALUES (?,?,?,?,'','',0,'',?,'CLOSED',0,?,?,?,?,?)
+                    ON CONFLICT DO NOTHING
                     """, op, command.packetId(), command.type().name(), command.context().targetRef(),
                     payloadDigest(command), now, now, call.tenantRef(), call.workspaceRef(), now);
             }
@@ -88,9 +89,10 @@ final class DispatchStore {
         String sessionId = resolved.target().sessionId();
         Instant now = clock.instant();
         db.update("""
-            INSERT OR IGNORE INTO dispatches(operation_ref, packet_id, command_type, target_ref, service_ref,
+            INSERT INTO dispatches(operation_ref, packet_id, command_type, target_ref, service_ref,
               session_id, resource_epoch, request_key, payload_digest, phase, attempts, created_at, updated_at)
             VALUES (?,?,?,?,?,?,?,?,?,'REGISTERED',0,?,?)
+            ON CONFLICT DO NOTHING
             """,
             operationRef, command.packetId(), command.type().name(), resolved.target().targetRef(), serviceRef,
             sessionId, resolved.target().resourceEpoch(), requestKey(serviceRef, sessionId, operationRef),

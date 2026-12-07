@@ -1,0 +1,7 @@
+# 单独启动 Channel 并验证 /health 时使用此文件。
+# 接入 Host 或地端设备时，复制为 channel.yml 并配置对应的登记。
+channel:
+  services: []
+  targets: []
+  sinks: []
+  entries: []

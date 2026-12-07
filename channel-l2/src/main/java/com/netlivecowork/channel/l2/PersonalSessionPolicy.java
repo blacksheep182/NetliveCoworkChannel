@@ -9,7 +9,7 @@ final class PersonalSessionPolicy {
     private final Db db;
     PersonalSessionPolicy(Db db) { this.db = db; }
     record State(long revision, List<String> targets) {}
-    private static String scope(String tenant, String workspace) { return tenant + "\u0000" + workspace; }
+    private String scope(String tenant, String workspace) { return db.storageKey(tenant + "\u0000" + workspace); }
 
     State state(String tenant, String workspace, String principal) {
         return db.queryOne("SELECT num_val, payload FROM l2_kv_store WHERE kind='ACCESS' AND k1=? AND k2=? AND k3='' AND payload IS NOT NULL",
@@ -21,7 +21,7 @@ final class PersonalSessionPolicy {
         String json = Json.write(Json.mapper().valueToTree(targets));
         db.update("""
             INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('ACCESS',?,?,'',0,'[]',?,NULL)
-            ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET payload=COALESCE(payload,excluded.payload)
+            ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET payload=COALESCE(l2_kv_store.payload,excluded.payload)
             """, scope(tenant, workspace), principal, json);
     }
 
@@ -63,7 +63,7 @@ final class PersonalSessionPolicy {
     private void bumpDenial(String tenant, String workspace, String principal, String target) {
         db.update("""
             INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('DENIAL',?,?,?,1,NULL,NULL,NULL)
-            ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET num_val=num_val+1
+            ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET num_val=l2_kv_store.num_val+1
             """, scope(tenant, workspace), principal, target);
     }
 

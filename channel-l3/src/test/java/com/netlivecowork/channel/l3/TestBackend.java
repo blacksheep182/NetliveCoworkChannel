@@ -53,6 +53,7 @@ final class TestBackend implements AutoCloseable {
     volatile boolean workspaces;
     volatile boolean creation;
     volatile boolean interactions;
+    volatile boolean liteInteractions;
     final List<String> workspaceHeaders=new CopyOnWriteArrayList<>();
 
     TestBackend(Handler handler) throws IOException {
@@ -135,6 +136,12 @@ final class TestBackend implements AutoCloseable {
             return null;
         }
         if ((PREFIX + "/capabilities").equals(path)) {
+            if (liteInteractions) {
+                return """
+                    {"protocol_version":"2","profile":"personal-text-lite-v2","deployment_mode":"local-single-user",
+                     "backend_id":"%s","operations":{"session_read":true,"interaction_response":true,"receipts_lookup":true}}
+                    """.formatted(BACKEND_ID);
+            }
             return """
                 {"protocol_version":"1","profile":"personal-text-v1","backend_id":"%s",\
                 "features":{"resource_facts":true,"delegated_calls":true,"session_read":true,\
@@ -142,6 +149,15 @@ final class TestBackend implements AutoCloseable {
                 "limits":{},"retention":{"request_min_seconds":60,"acked_event_min_seconds":60},\
                 "auth":{"service":"bearer","delegation":"backend-adapter","adapter_id":"%s"}}
                 """.formatted(BACKEND_ID, workspaces, interactions, creation, ADAPTER_ID);
+        }
+        if (liteInteractions && path.matches(PREFIX + "/sessions/[^/]+")) {
+            String session = path.substring((PREFIX + "/sessions/").length());
+            String epoch = exchange.getRequestHeaders().getFirst("X-Expected-Resource-Epoch");
+            return """
+                {"backend_id":"%s","tenant_id":"tenant-1","workspace_id":"ws-1","session_id":"%s",
+                 "resource_epoch":%s,"owner":{"subject_issuer":"w3","subject":"user-1"},
+                 "title":"Session","status":"waiting","revision":1,"observed_at":"%s"}
+                """.formatted(BACKEND_ID, session, epoch, Instant.now());
         }
         if (path.startsWith(PREFIX + "/sessions/") && path.endsWith("/facts")) {
             String session = path.substring((PREFIX + "/sessions/").length(), path.length() - "/facts".length());

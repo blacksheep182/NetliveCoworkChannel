@@ -24,13 +24,13 @@ L1 Web / Fake → L2 请求、授权、会话导航、outbox / inbox
 | 目录 | 职责 |
 | --- | --- |
 | `channel-contract` | 公共 DTO、协议和层间端口 |
-| `channel-infra` | SQLite、加密与共享基础设施 |
+| `channel-infra` | 数据库、加密与共享基础设施 |
 | `channel-l1` | Web 和 Fake 协议适配 |
 | `channel-l2` | 授权、导航、请求账本、关联、可靠投递和持久 inbox |
 | `channel-l3` | 宿主登记、认证派发、事件回传、设备连接 |
 | `channel-app` | Spring Boot 装配和 HTTP/WebSocket 入口 |
 
-Maven Enforcer 和边界测试约束模块依赖。L2/L3 通过公共端口协作，各自访问自己的业务表；当前在一个 Java 进程和一个 SQLite 文件内运行。Python 侧另有 `channel-backend.db` 保存接入账本；原会话、核心任务和原始事件仍由宿主原有存储负责。
+Maven Enforcer 和边界测试约束模块依赖。L2/L3 通过公共端口协作，各自访问自己的业务表，由一个 Java 进程使用同一个数据库。默认使用 SQLite，云端可配置独立 openGauss。Python 侧另有 `channel-backend.db` 保存接入账本。原会话、核心任务和原始事件仍由宿主原有存储负责。
 
 ## 1. 构建和启动服务
 
@@ -79,6 +79,38 @@ Invoke-RestMethod -Headers $headers http://127.0.0.1:17927/api/v1/channel/entrie
 ```
 
 数据库默认在 `data/channel.db`，本机配置、凭据和数据目录已忽略提交。Windows 若 JDK 临时目录不可写，先创建可写目录，再给 Java 加 `-Djava.io.tmpdir=<绝对路径>`；Unix-domain 临时目录问题可另加 `-Djdk.net.unixdomain.tmpdir=<绝对路径>`。
+
+### Docker 部署
+
+Compose 在已有的 `netlivecowork-services` 网络中运行一个 Linux amd64 Channel 容器。反向代理可以通过该网络访问 `http://channel:17927`。如使用其他已有网络，设置 `CHANNEL_DOCKER_NETWORK`。SQLite 保存在 `channel-data` 卷，容器内路径为 `/data/channel.db`。
+
+将 `deploy/docker/channel.env.example` 复制为 `deploy/docker/channel.env`，填入独立的 `CHANNEL_ADMIN_TOKEN` 和 `CHANNEL_MASTER_KEY`，并将文件权限设为 `600`。`openssl rand -base64 32` 可生成这两种值，每种生成一次。已有数据库需要配套使用原主密钥和 key ID。
+
+在仓库根目录执行：
+
+```bash
+docker compose config --quiet
+docker compose build channel
+docker compose up -d channel
+docker compose ps channel
+docker compose exec -T channel curl -fsS http://127.0.0.1:17927/health
+```
+
+默认配置用于启动和探活。接入 Host 或地端设备时，把 `deploy/docker/channel.example.yml` 复制为 `deploy/docker/channel.yml`，填写服务、回传和入口登记，设置 `CHANNEL_CONFIG_FILE=./deploy/docker/channel.yml` 再启动。地端字段见 `application-connector-example.yml`。文件凭据引用填写容器内路径，并确保容器用户（UID 10001）能读取挂载的配置和引用文件。发布时可通过 `CHANNEL_IMAGE` 指定已构建的镜像及标签。
+
+#### 连接独立 openGauss
+
+先按 `deploy/docker/opengauss/README.md` 准备独立实例，在该实例中以 `DBCOMPATIBILITY 'PG'` 创建 `cowork_channel`，将它交给业务账号 `channel_app`。管理员连接 `cowork_channel` 后，执行 `GRANT USAGE, CREATE ON SCHEMA public TO channel_app`，为 Java Channel 首次启动创建业务表提供权限。把业务密码保存在部署机的 `channel-app.env`，变量名为 `CHANNEL_DB_PASSWORD`，并保持文件权限为 `600`。已有 SQLite 数据的部署切换前需要另行迁移和校验。
+
+在应用的仓库根目录执行：
+
+```bash
+export CHANNEL_APP_DB_ENV_FILE=/path/to/channel-app.env
+docker compose -f compose.yml -f deploy/docker/compose.opengauss.yml config --quiet
+docker compose -f compose.yml -f deploy/docker/compose.opengauss.yml up -d --build --wait channel
+```
+
+这份 Compose 配置将 Java Channel 限为 1 核 CPU、2 GiB 内存，并同时接入服务内网与数据库专用内网。默认连接 `jdbc:opengauss://channel-db:5432/cowork_channel`，连接池上限为 6。启动其他部署方式时，也可以通过 `CHANNEL_DB_JDBC_URL`、`CHANNEL_DB_USER`、`CHANNEL_DB_PASSWORD` 和 `CHANNEL_DB_POOL_SIZE` 配置同一套连接参数。
 
 ## 2. 和 Python 宿主通信
 

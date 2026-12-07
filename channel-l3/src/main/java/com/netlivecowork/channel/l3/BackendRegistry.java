@@ -65,6 +65,16 @@ public final class BackendRegistry {
             BackendRegistry::mapService,tenant,workspace);
     }
 
+    public List<BackendService> liteServices() {
+        return db.query("SELECT * FROM backend_services WHERE enabled=1 AND protocol_mode='L3_LITE_V2' ORDER BY service_ref",
+            BackendRegistry::mapService);
+    }
+
+    public List<TargetRegistration> enabledTargetsForService(String serviceRef) {
+        return db.query("SELECT * FROM targets WHERE service_ref=? AND enabled=1 ORDER BY target_ref",
+            BackendRegistry::mapTarget, serviceRef);
+    }
+
     // ---- targets ----------------------------------------------------------------------
 
     /** Shared candidate mapping for catalog discovery and creation; registering it still requires live ownership facts. */
@@ -129,7 +139,7 @@ public final class BackendRegistry {
                                               String agentRef) {
         List<TargetRegistration> rows = db.query("""
             SELECT * FROM targets
-            WHERE tenant_ref=? AND workspace_ref=? AND enabled=1 AND (? IS NULL OR agent_ref=?)
+            WHERE tenant_ref=? AND workspace_ref=? AND enabled=1 AND (CAST(? AS TEXT) IS NULL OR agent_ref=?)
             ORDER BY label, target_ref
             """, BackendRegistry::mapTarget, tenantRef, workspaceRef, agentRef, agentRef);
         List<TargetSummary> summaries = new ArrayList<>(rows.size());

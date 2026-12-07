@@ -13,7 +13,7 @@ import org.springframework.boot.context.properties.bind.ConstructorBinding;
 public record ChannelProperties(String adminToken, String dataFile, String tenantRef, String workspaceRef,
                                 boolean autoProvisionIdentities, String masterKeyId, L3 l3,
                                 List<Service> services, List<Target> targets, List<Sink> sinks,
-                                List<Entry> entries) {
+                                List<Entry> entries, Database database) {
 
     public ChannelProperties {
         dataFile = blankTo(dataFile, "./data/channel.db");
@@ -29,6 +29,21 @@ public record ChannelProperties(String adminToken, String dataFile, String tenan
 
     private static String blankTo(String value, String fallback) {
         return value == null || value.isBlank() ? fallback : value;
+    }
+
+    public record Database(String jdbcUrl, String user, String password, int poolSize) {
+        public Database {
+            poolSize = poolSize == 0 ? 6 : poolSize;
+        }
+
+        boolean configured() {
+            return blankTo(jdbcUrl, null) != null || blankTo(user, null) != null || blankTo(password, null) != null;
+        }
+
+        @Override
+        public String toString() {
+            return "Database[configured=" + configured() + ", poolSize=" + poolSize + "]";
+        }
     }
 
     /** L3 运行参数。sink 是后端主动回传的接收端登记；token 由部署独立提供。 */

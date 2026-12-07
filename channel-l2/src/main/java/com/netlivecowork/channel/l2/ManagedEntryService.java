@@ -27,7 +27,7 @@ final class ManagedEntryService {
         void register(String entryRef, String permissionRef, String kind, String relayDigest);
     }
 
-    private record EntryRecord(String entryRef, String permissionRef, String relayToken) {}
+    record EntryRecord(String entryRef, String permissionRef, String relayToken) {}
 
     private final Db db;
     private final Clock clock;
@@ -145,6 +145,14 @@ final class ManagedEntryService {
         items.add(Json.obj().put("kind", "h5").put("label", "H5").put("available", false)
             .put("state", "disconnected"));
         return items;
+    }
+
+    EntryRecord connectedEntry(String serviceRef, String owner, String kind) {
+        requireBrowserKind(kind);
+        if (!"connected".equals(stateOf(serviceRef, owner, kind))) {
+            throw new ChannelContractException(ChannelErrorCode.DESTINATION_STALE, "Open and connect the Web entry before enabling reminders");
+        }
+        return findRecord(serviceRef, owner, kind);
     }
 
     ObjectNode selection(String serviceRef, String owner, String kind) {

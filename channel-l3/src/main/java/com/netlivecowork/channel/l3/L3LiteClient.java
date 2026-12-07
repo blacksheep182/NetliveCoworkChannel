@@ -307,6 +307,36 @@ public final class L3LiteClient {
         return requireOk(reply, "L3-lite message submit failed");
     }
 
+    Map<String, String> interactionHeaders(long resourceEpoch) {
+        return Map.of("X-Channel-Features", LITE_FEATURE, "Content-Type", "application/json",
+            "X-Expected-Resource-Epoch", Long.toString(resourceEpoch));
+    }
+
+    JsonNode interactionSnapshot(BackendService service, TargetRegistration target)
+            throws IOException, InterruptedException {
+        return requireOk(transport.exchange(service, "GET",
+            BackendProtocol.sessionPath(target.sessionId()) + "/interactions", null,
+            interactionHeaders(target.resourceEpoch())), "L3-lite interaction snapshot failed");
+    }
+
+    JsonNode messageHistory(BackendService service, TargetRegistration target, int limit, String before)
+            throws IOException, InterruptedException {
+        StringBuilder path = new StringBuilder(BackendProtocol.sessionPath(target.sessionId()))
+            .append("/history?messages_only=true&limit=").append(limit);
+        if (before != null && !before.isBlank()) {
+            path.append("&before=").append(encode(before));
+        }
+        var reply = transport.exchange(service, "GET", path.toString(), null, Map.of(
+            "X-Channel-Features", LITE_FEATURE,
+            "X-Expected-Resource-Epoch", Long.toString(target.resourceEpoch())
+        ));
+        if (!reply.success()) {
+            throw new ChannelContractException(PythonBackendClient.statusCode(reply.status()),
+                "History query was rejected by the backend (HTTP " + reply.status() + ")");
+        }
+        return Json.read(reply.body());
+    }
+
     /** Bound-context native receipt lookup for timeout reconciliation; unknown stays unknown. */
     public ReceiptLookup lookupReceipt(BackendService service, String requestKey, String action,
                                        String principal, String sessionId, long resourceEpoch)
@@ -402,7 +432,12 @@ public final class L3LiteClient {
             String evCursor = evNode.path("cursor").asText(lastCursor);
             ObjectNode cleaned = evNode.deepCopy();
             cleaned.remove("cursor");
-            AgentEvent event = BackendEventCodec.decode(Json.write(cleaned));
+            if (cleaned.path("resource").isObject()
+                    && cleaned.path("resource").has("taskId")
+                    && cleaned.path("resource").path("taskId").asText("").isBlank()) {
+                ((ObjectNode) cleaned.get("resource")).remove("taskId");
+            }
+            AgentEvent event = BackendEventCodec.decodeSnapshot(Json.write(cleaned));
             IngestResult result = ingest.ingestPaginatedEvent(target, event, evCursor, hasActiveSubscription);
             if (!result.accepted()) {
                 throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Paginated event intake failed");

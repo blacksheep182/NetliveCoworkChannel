@@ -110,7 +110,7 @@ class ChannelRuntimeE2ETest {
             List.of(new ChannelProperties.Sink("l3-sink-1", "svc-local", "sink-token")),
             List.of(new ChannelProperties.Entry("fake-1", "测试入口", "fake", 1, 1, true, null, Map.of(),
                 Map.of(), null, "default"),new ChannelProperties.Entry("web-persistent", "持久网页", "web", 1, 1, true, null,
-                Map.of("users",Map.of("alice","e2e-web-token")),Map.of(),null,"default")));
+                Map.of("users",Map.of("alice","e2e-web-token")),Map.of(),null,"default")), null);
 
         ChannelRuntime runtime = ChannelRuntime.create(properties);
         try {

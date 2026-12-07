@@ -1,0 +1,38 @@
+services:
+  channel:
+    image: ${CHANNEL_IMAGE:-netlivecowork-channel:local}
+    build: .
+    platform: linux/amd64
+    restart: unless-stopped
+    env_file: ${CHANNEL_ENV_FILE:-./deploy/docker/channel.env}
+    environment:
+      SPRING_CONFIG_ADDITIONAL_LOCATION: file:/etc/channel/application.yml
+    volumes:
+      - channel-data:/data
+      - type: bind
+        source: ${CHANNEL_CONFIG_FILE:-./deploy/docker/channel.example.yml}
+        target: /etc/channel/application.yml
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, --show-error, 'http://127.0.0.1:17927/health']
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    networks:
+      - services
+
+networks:
+  services:
+    external: true
+    name: ${CHANNEL_DOCKER_NETWORK:-netlivecowork-services}
+
+volumes:
+  channel-data:

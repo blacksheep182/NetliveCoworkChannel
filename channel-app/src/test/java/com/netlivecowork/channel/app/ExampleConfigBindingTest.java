@@ -43,8 +43,9 @@ class ExampleConfigBindingTest {
         assertEquals("w3", principal.subjectIssuer());
         assertTrue(principal.subject().startsWith("REPLACE_WITH"));
         assertTrue(principal.sessionProofRef().startsWith("file:"));
-        assertTrue(Path.of(principal.sessionProofRef().substring(5)).isAbsolute(),
-            "example proof path must satisfy DeploymentCredentials");
+        String proofPath = principal.sessionProofRef().substring("file:".length());
+        assertTrue(proofPath.startsWith("/") || proofPath.matches("[A-Za-z]:/.*"),
+            "the example must show an absolute Unix or drive-qualified Windows path");
 
         ChannelProperties.Sink sink = properties.sinks().get(0);
         assertEquals("channel-l3", sink.receiverId());
@@ -73,6 +74,24 @@ class ExampleConfigBindingTest {
         assertEquals(1, properties.services().size());
         assertEquals(1, properties.entries().size());
         assertEquals("web", properties.entries().get(0).adapterType());
+    }
+
+    @Test
+    void openGaussDeploymentEnvironmentBindsConnectionSettings() throws Exception {
+        var environment = new org.springframework.mock.env.MockEnvironment()
+            .withProperty("CHANNEL_DB_JDBC_URL", "jdbc:opengauss://channel-db:5432/cowork_channel")
+            .withProperty("CHANNEL_DB_USER", "channel_app")
+            .withProperty("CHANNEL_DB_PASSWORD", "test-password");
+        var source = new org.springframework.core.io.ClassPathResource("application.yml");
+        for (var properties : new org.springframework.boot.env.YamlPropertySourceLoader().load("app", source)) {
+            environment.getPropertySources().addLast(properties);
+        }
+        var database = Binder.get(environment).bind("channel", ChannelProperties.class).get().database();
+        assertTrue(database.configured());
+        assertEquals("jdbc:opengauss://channel-db:5432/cowork_channel", database.jdbcUrl());
+        assertEquals("channel_app", database.user());
+        assertEquals("test-password", database.password());
+        assertEquals(6, database.poolSize());
     }
 
 }

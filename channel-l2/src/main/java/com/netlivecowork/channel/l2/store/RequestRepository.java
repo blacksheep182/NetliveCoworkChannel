@@ -46,7 +46,7 @@ public final class RequestRepository {
     }
 
     public InboxRow inboxByDedupe(String dedupeKey) {
-        return db.queryOne("SELECT * FROM l2_inbox_operations WHERE dedupe_key=?", this::mapInbox, dedupeKey);
+        return db.queryOne("SELECT * FROM l2_inbox_operations WHERE dedupe_key=?", this::mapInbox, db.storageKey(dedupeKey));
     }
 
     public InboxRow inboxByOperation(String operationRef) {
@@ -70,7 +70,7 @@ public final class RequestRepository {
               identity_binding_revision, updated_at)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
-            row.dedupeKey(), row.tenantRef(), row.workspaceRef(), row.entryRef(), row.accountBindingEpoch(),
+            db.storageKey(row.dedupeKey()), row.tenantRef(), row.workspaceRef(), row.entryRef(), row.accountBindingEpoch(),
             row.callerRef(), row.requestId(), row.requestDigest(), row.packetId(), row.operationRef(),
             row.flowId(), row.commandType(), row.commandJson(), row.status().name(), row.responseJson(),
             row.dispatchAttempts(), row.nextDispatchAt() == null ? null : row.nextDispatchAt().toString(),
@@ -446,7 +446,7 @@ public final class RequestRepository {
     public boolean finishInteraction(String interactionRef, String status, long revision) {
         // 终态不可复活、旧版本不能覆盖新版本：只允许从 PENDING/SUBMITTING 且 revision<= 当前版本迁移。
         boolean updated = db.update("""
-            UPDATE l2_interactions SET status=?, revision=MAX(revision, ?), updated_at=?
+            UPDATE l2_interactions SET status=?, revision=?, updated_at=?
             WHERE interaction_ref=? AND status IN ('PENDING','SUBMITTING') AND revision<=?
             """, status, revision, clock.instant().toString(), interactionRef, revision) == 1;
         if (updated && !"PENDING".equals(status) && !"SUBMITTING".equals(status)) {
@@ -478,8 +478,9 @@ public final class RequestRepository {
             .put("revision", action.revision()).put("responseKind", action.responseKind())
             .put("entryRef", action.entryRef()).put("scopeRef", action.scopeRef()).put("destinationRef", action.destinationRef()));
         db.update("""
-            INSERT OR IGNORE INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
+            INSERT INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
             VALUES('ITX_ACT', ?, ?, '', ?, NULL, ?, ?)
+            ON CONFLICT DO NOTHING
             """, action.actionRef(), action.interactionRef(), action.consumed() ? 1 : 0, json,
             action.expiresAt() == null ? null : action.expiresAt().toString());
     }

@@ -194,12 +194,38 @@ final class BackendProtocol {
         db.update("UPDATE dispatches SET interaction_ref=? WHERE operation_ref=? AND (interaction_ref IS NULL OR interaction_ref=?)", interaction, operation, interaction);
     }
 
+    L3LiteClient.SessionDetail requireLiteOwner(BackendService service, TargetRegistration target, TrustedCall call)
+            throws IOException, InterruptedException {
+        var detail = lite.sessionDetail(service, target);
+        if (!call.principalRef().equals(identities.principalRef(service.serviceRef(),
+                detail.ownerIssuer(), detail.ownerSubject()))) {
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "The CoWork session owner changed");
+        }
+        return detail;
+    }
+
+    Authorized authorizeLiteInteraction(L3LiteClient.SessionDetail owner, String path, JsonNode body) {
+        var bound = Json.obj().put("backend_id", owner.backendId()).put("session_id", owner.sessionId())
+            .put("resource_epoch", owner.resourceEpoch()).put("subject_issuer", owner.ownerIssuer())
+            .put("subject", owner.ownerSubject()).put("path", path);
+        bound.set("body", body);
+        return new Authorized(lite.interactionHeaders(owner.resourceEpoch()), "lite:" + ProtocolJson.digest(bound));
+    }
+
     OperationLookup lookupInteraction(BackendService service,TargetRegistration target,Dispatch row,TrustedCall call,DispatchStore dispatches)
             throws IOException,InterruptedException {
         require(target!=null && target.resourceEpoch()==row.resourceEpoch(),"Original interaction resource changed");
         require(target!=null&&row.targetRef().equals(target.targetRef())&&row.sessionId().equals(target.sessionId())&&row.resourceEpoch()==target.resourceEpoch(),"Original interaction resource changed");
         var registration=registration(service);
         require(registration.backendId().equals(binding(row.operationRef(),call,"backend_id"))&&registration.clientId().equals(binding(row.operationRef(),call,"client_id")),"Original backend identity changed");
+        String digest = binding(row.operationRef(), call, "request_digest");
+        if (digest != null && digest.startsWith("lite:")) {
+            require(isLite(service, rawCapabilities(service)), "Original L3-lite interaction protocol changed");
+            var owner = requireLiteOwner(service, target, call);
+            var receipt = lite.lookupReceipt(service, row.requestKey(), "interaction.respond",
+                owner.ownerSubject(), row.sessionId(), row.resourceEpoch());
+            return liteInteractionResult(receipt.raw(), row, call, owner.ownerSubject(), dispatches);
+        }
         var path=sessionPath(row.sessionId())+"/interaction-responses/"+PythonBackendClient.encode(row.requestKey());
         var auth=authorize(service,target,call,"session.read","GET",path,Json.obj(),null);
         return interactionResult(successful(client.exchange(service,"GET",path,null,auth.headers())),row,call,dispatches);
@@ -240,6 +266,45 @@ final class BackendProtocol {
         if(!"applied".equals(status))return unknown(row.operationRef());
         require(java.util.Objects.equals(binding(row.operationRef(),call,"request_digest"),Json.text(node,"request_digest")),"Interaction result digest mismatch");
         require(Json.text(node,"source_event_id").matches("[A-Za-z0-9._~-]{1,128}"),"Interaction decision evidence is missing");
+        return completeInteraction(row, call, dispatches);
+    }
+
+    OperationLookup liteInteractionResult(JsonNode node, Dispatch row, TrustedCall call, String subject,
+            DispatchStore dispatches) {
+        require(row.requestKey().equals(Json.text(node, "request_key"))
+            && "interaction.respond".equals(Json.text(node, "action"))
+            && row.resourceEpoch() == Json.reqLong(node, "resource_epoch"), "Interaction receipt binding changed");
+        String status = Json.text(node, "status");
+        if ("unknown".equals(status)) return unknown(row.operationRef());
+        require(row.sessionId().equals(Json.text(node, "session_id"))
+            && subject.equals(Json.text(node, "principal")), "Interaction receipt owner or session changed");
+        JsonNode receipt = Json.obj(node, "receipt");
+        require(("channel:" + row.requestKey()).equals(Json.text(receipt, "request_id"))
+            && "interaction.respond".equals(Json.text(receipt, "action"))
+            && row.sessionId().equals(Json.text(receipt, "session_id"))
+            && subject.equals(Json.text(receipt, "owner")), "Native interaction receipt binding changed");
+        if ("rejected".equals(status)) {
+            require("rejected".equals(Json.text(receipt, "state")), "Native interaction rejection is missing");
+            var error = rejectionError(Json.obj(receipt, "error"));
+            var original = ReceiptCodec.decode(binding(row.operationRef(), call, "accepted_receipt"));
+            var rejected = new ReceiptPacket(original.version(), com.netlivecowork.channel.infra.Ids.next("receipt"),
+                clock.instant(), original.correlation(), original.context(), original.producer(),
+                new ReceiptPayload.Rejected(error));
+            dispatches.recordRejected(row.operationRef(), rejected, error.message());
+            return new OperationLookup(row.operationRef(), DispatchStatus.NOT_SENT, rejected, error);
+        }
+        String reference = binding(row.operationRef(), call, "interaction_ref");
+        var expected = db.queryOne("SELECT backend_interaction_id FROM interactions WHERE interaction_ref=? AND target_ref=?",
+            rs -> Db.str(rs, "backend_interaction_id"), reference, row.targetRef());
+        require("applied".equals(status) && "accepted".equals(Json.text(receipt, "state"))
+            && java.util.Set.of("accepted", "rejected").contains(Json.text(receipt, "outcome"))
+            && expected != null && expected.equals(Json.text(receipt, "interaction_id"))
+            && Json.text(receipt, "source_event_id").matches("[A-Za-z0-9._~-]{1,128}")
+            && Json.reqLong(receipt, "interaction_revision") > 0, "Native interaction decision is not confirmed");
+        return completeInteraction(row, call, dispatches);
+    }
+
+    private OperationLookup completeInteraction(Dispatch row, TrustedCall call, DispatchStore dispatches) {
         var ref=binding(row.operationRef(),call,"interaction_ref");require(ref!=null,"Original interaction binding is missing");
         var original=ReceiptCodec.decode(binding(row.operationRef(),call,"accepted_receipt"));
         var receipt=new ReceiptPacket(original.version(),com.netlivecowork.channel.infra.Ids.next("receipt"),clock.instant(),original.correlation(),original.context(),original.producer(),
@@ -316,11 +381,20 @@ final class BackendProtocol {
     }
     static boolean accepted(PythonBackendClient.Reply reply, String requestKey) {
         try {
-            if (reply.status() != 202) return false;
-            JsonNode n = Json.read(reply.body());
-            Json.onlyFields(n,"request_key","status","accepted_at","retain_until");
-            return requestKey.equals(Json.text(n,"request_key")) && "accepted".equals(Json.text(n,"status"))
-                && !Instant.parse(Json.text(n,"retain_until")).isBefore(Instant.parse(Json.text(n,"accepted_at")));
+            if (reply.status() == 202) {
+                JsonNode n = Json.read(reply.body());
+                Json.onlyFields(n,"request_key","status","accepted_at","retain_until");
+                return requestKey.equals(Json.text(n,"request_key")) && "accepted".equals(Json.text(n,"status"))
+                    && !Instant.parse(Json.text(n,"retain_until")).isBefore(Instant.parse(Json.text(n,"accepted_at")));
+            }
+            if (reply.status() == 200) {
+                JsonNode n = Json.read(reply.body());
+                return requestKey.equals(Json.text(n, "request_key"))
+                    && "accepted".equals(Json.text(n, "status"))
+                    && "message.submit".equals(Json.text(n, "action"))
+                    && "accepted".equals(n.path("receipt").path("state").asText(""));
+            }
+            return false;
         } catch (RuntimeException e) { return false; }
     }
     static boolean definiteRejection(PythonBackendClient.Reply reply, String requestKey) {

@@ -5,6 +5,9 @@ data/
 *.log
 # 本机配置与秘密
 application-local.yml
+/deploy/docker/channel.env
+/deploy/docker/channel.yml
+/deploy/docker/opengauss/channel-db.env
 # 编辑器
 .idea/
 .vscode/

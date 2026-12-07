@@ -56,15 +56,22 @@ public final class AdmissionService {
         String callerRef;
         long bindingRevision;
         if (binding == null) {
-            if (!settings.autoProvisionIdentities()) {
+            boolean jwtEntry = "jwt".equalsIgnoreCase(entry.settings().path("authMode").asText(""));
+            if (jwtEntry) {
+                callerRef = "user-" + input.externalSubject().key();
+                directory.bindIdentity(entry.entryRef(), entry.accountBindingEpoch(),
+                    input.externalSubject().kind().name(), input.externalSubject().key(), callerRef);
+                bindingRevision = 1L;
+            } else if (!settings.autoProvisionIdentities()) {
                 throw new ChannelContractException(ChannelErrorCode.IDENTITY_UNBOUND,
                     "external identity is not bound to an internal caller");
+            } else {
+                callerRef = "caller-" + shortHash(entry.entryRef(), String.valueOf(entry.accountBindingEpoch()),
+                    input.externalSubject().kind().name(), input.externalSubject().key());
+                directory.bindIdentity(entry.entryRef(), entry.accountBindingEpoch(),
+                    input.externalSubject().kind().name(), input.externalSubject().key(), callerRef);
+                bindingRevision = 1L;
             }
-            callerRef = "caller-" + shortHash(entry.entryRef(), String.valueOf(entry.accountBindingEpoch()),
-                input.externalSubject().kind().name(), input.externalSubject().key());
-            directory.bindIdentity(entry.entryRef(), entry.accountBindingEpoch(),
-                input.externalSubject().kind().name(), input.externalSubject().key(), callerRef);
-            bindingRevision = 1L;
         } else {
             callerRef = binding.callerRef();
             bindingRevision = binding.revision();

@@ -87,7 +87,19 @@ public final class ChannelRuntime implements AutoCloseable {
     }
 
     public static ChannelRuntime create(ChannelProperties properties) {
-        Db db = Db.file(Path.of(properties.dataFile()));
+        ChannelProperties.Database database = properties.database();
+        Db db = database != null && database.configured()
+            ? Db.openGauss(database.jdbcUrl(), database.user(), database.password(), database.poolSize())
+            : Db.file(Path.of(properties.dataFile()));
+        try {
+            return create(properties, db);
+        } catch (RuntimeException | Error e) {
+            db.close();
+            throw e;
+        }
+    }
+
+    private static ChannelRuntime create(ChannelProperties properties, Db db) {
         Clock clock = Clock.systemUTC();
         L1Registry l1 = new L1Registry(List.of(new WebAdapterFactory(), new FakeAdapterFactory()));
         SecretBox secretBox = SecretBox.fromEnvironment("CHANNEL_MASTER_KEY", properties.masterKeyId());

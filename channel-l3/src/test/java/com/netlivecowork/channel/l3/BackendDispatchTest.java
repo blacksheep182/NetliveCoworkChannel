@@ -431,4 +431,67 @@ class BackendDispatchTest {
             assertEquals(DispatchStatus.NOT_SENT,result.status());assertEquals("INTERACTION_STALE",result.error().code());
         }
     }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void liteInteractionDiscoversAndConfirmsTheOriginalDecision(boolean loseResponse) throws Exception {
+        var key = new java.util.concurrent.atomic.AtomicReference<String>();
+        var epoch = new java.util.concurrent.atomic.AtomicReference<Long>();
+        var db = TestFixtures.db(tempDir);
+        try (var backend = new TestBackend(call -> {
+            if (call.method().equals("GET") && call.path().endsWith("/interactions")) {
+                String session = call.path().substring(TestBackend.PREFIX.length() + "/sessions/".length(),
+                    call.path().length() - "/interactions".length());
+                return TestBackend.Response.json(200, """
+                    {"session_id":"%s","resource_epoch":%s,"events":[{
+                      "version":"1","eventId":"event-hitl","type":"interaction.required",
+                      "occurredAt":"2026-12-02T01:00:00Z","resource":{"sessionId":"%s","taskId":"task-1"},
+                      "payload":{"interaction":{"backendInteractionId":"hitl-lite","revision":7,
+                        "prompt":{"kind":"approval","content":[{"partId":"text","type":"text","text":"Approve?",
+                          "format":"plain"}],"allowedResponses":["approve","reject"]}}}
+                    }]}
+                    """.formatted(session, epoch.get(), session));
+            }
+            if (call.method().equals("POST")) {
+                var request = com.netlivecowork.channel.contract.json.Json.read(call.body());
+                key.set(request.path("request_key").asText());
+                assertFalse(request.has("event_sink_ref"));
+                assertEquals(7, request.path("expected_revision").asInt());
+                if (loseResponse) return TestBackend.Response.status(503);
+            } else {
+                assertTrue(call.path().endsWith("/receipts/" + key.get()));
+                assertTrue(call.query().contains("action=interaction.respond"));
+                assertTrue(call.query().contains("principal=user-1"));
+            }
+            String session = db.queryOne("SELECT session_id FROM dispatches WHERE operation_ref=?",
+                rs -> rs.getString(1), "op-lite");
+            return TestBackend.Response.json(200, """
+                {"request_key":"%s","status":"applied","action":"interaction.respond","resource_epoch":%s,
+                 "principal":"user-1","session_id":"%s","receipt":{"request_id":"channel:%s",
+                   "action":"interaction.respond","session_id":"%s","owner":"user-1","state":"accepted",
+                   "interaction_id":"hitl-lite","interaction_revision":7,"source_event_id":"decision-1",
+                   "outcome":"accepted"}}
+                """.formatted(key.get(), epoch.get(), session, key.get(), session));
+        }); var module = module(TestFixtures.settings(), backend, db)) {
+            backend.liteInteractions = true;
+            epoch.set(module.registry().target(TestFixtures.TARGET).resourceEpoch());
+            var query = TestFixtures.command("op-lite-query", TestFixtures.TARGET,
+                com.netlivecowork.channel.contract.CommandType.SESSION_GET,
+                new com.netlivecowork.channel.contract.CommandPayload.SessionGet());
+            assertInstanceOf(ReceiptPayload.Completed.class,
+                module.access().query(query, TestFixtures.call()).toCompletableFuture().get().payload());
+            var events = module.access().readInteractionEvents(TestFixtures.TARGET, TestFixtures.call())
+                .toCompletableFuture().get();
+            assertEquals(1, events.size());
+            module.registerInteraction("interaction-lite", TestFixtures.TARGET, "hitl-lite", 7L);
+            var command = TestFixtures.interactionRespond("op-lite", "interaction-lite", 7,
+                InteractionResponse.Approve.plain());
+            var submitted = module.access().submitCommand(command, TestFixtures.call()).toCompletableFuture().get();
+            assertEquals(loseResponse ? DispatchStatus.OUTCOME_UNKNOWN : DispatchStatus.AGENT_ACCEPTED, submitted.status());
+            var result = module.access().lookupOperation("op-lite", TestFixtures.call()).toCompletableFuture().get();
+            assertEquals(DispatchStatus.AGENT_ACCEPTED, result.status());
+            assertInstanceOf(ReceiptPayload.Completed.class, result.receipt().payload());
+            assertEquals(1, backend.calls().stream().filter(call -> call.method().equals("POST")).count());
+        }
+    }
 }

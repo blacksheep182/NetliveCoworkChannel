@@ -154,7 +154,7 @@ public final class DirectoryRepository {
             var n = Json.read(Db.str(rs, "payload"));
             return new BindingRow(tenantRef, workspaceRef, scopeRef, Db.str(rs, "meta"), rs.getLong("num_val"),
                 n.path("updatedBy").asText(null), n.path("sessionWorkspaceRef").isTextual() ? n.path("sessionWorkspaceRef").asText() : null);
-        }, tenantRef + "\u0000" + workspaceRef, scopeRef);
+        }, db.storageKey(tenantRef + "\u0000" + workspaceRef), scopeRef);
     }
 
     /** 原子替换绑定：版本不符返回 false，由调用方返回 BINDING_CONFLICT。 */
@@ -166,7 +166,7 @@ public final class DirectoryRepository {
 
     public boolean compareAndSetSelection(String tenantRef, String workspaceRef, String scopeRef,
             String sessionWorkspaceRef, String targetRef, long expectedRevision, String updatedBy) {
-        String k1 = tenantRef + "\u0000" + workspaceRef;
+        String k1 = db.storageKey(tenantRef + "\u0000" + workspaceRef);
         return db.tx(connection -> {
             BindingRow existing = binding(tenantRef, workspaceRef, scopeRef);
             var payload = Json.obj().put("updatedBy", updatedBy);
@@ -460,7 +460,7 @@ public final class DirectoryRepository {
                              FileMetadata metadata) {
         return db.tx(connection -> {
             String existing = db.queryOne("""
-                SELECT file_ref FROM l2_files WHERE target_ref IS ? AND backend_file_id=?
+                SELECT file_ref FROM l2_files WHERE target_ref IS NOT DISTINCT FROM ? AND backend_file_id=?
                 """, rs -> Db.str(rs, "file_ref"), targetRef, backendFileId);
             if (existing != null) {
                 return existing;

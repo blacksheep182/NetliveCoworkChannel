@@ -1,0 +1,10 @@
+.git
+.codegraph
+**/target
+work
+data
+**/*.log
+**/.env*
+**/*.env
+application-local.yml
+deploy/docker/channel.yml

@@ -1,5 +1,7 @@
 package com.netlivecowork.channel.infra;
 
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -12,12 +14,13 @@ import java.util.List;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * 单文件 SQLite 事务设施。写路径串行化以规避 SQLite 单写者限制；
- * 网络调用一律在事务之外执行（INV-20），仓储只做本地原子提交。
+ * Channel 数据库事务设施。写路径在单实例内串行化，保留仓储先读后写的原子性。
+ * 业务网络调用在事务之外执行（INV-20）。
  */
 public final class Db implements AutoCloseable {
 
     private final String url;
+    private final HikariDataSource pool;
     private final ReentrantLock writeLock = new ReentrantLock();
     private final ThreadLocal<Connection> current = new ThreadLocal<>();
     private final ThreadLocal<Integer> depth = ThreadLocal.withInitial(() -> 0);
@@ -26,7 +29,12 @@ public final class Db implements AutoCloseable {
     private Connection anchor;
 
     private Db(String url) {
+        this(url, null);
+    }
+
+    private Db(String url, HikariDataSource pool) {
         this.url = url;
+        this.pool = pool;
     }
 
     /** 连接参数：busy_timeout 缓解短暂写锁竞争，写事务默认采用 IMMEDIATE 避免读升级死锁。 */
@@ -45,6 +53,43 @@ public final class Db implements AutoCloseable {
         } catch (java.io.IOException e) {
             throw new DbException("cannot create database directory", e);
         }
+    }
+
+    /** openGauss deployment for one Channel instance, using the PG compatibility mode. */
+    public static Db openGauss(String url, String user, String password, int poolSize) {
+        if (url == null || !url.startsWith("jdbc:opengauss://") || user == null || user.isBlank()
+            || password == null || password.isBlank()) {
+            throw new IllegalArgumentException("openGauss requires a jdbc:opengauss URL, user and password");
+        }
+        HikariConfig config = new HikariConfig();
+        config.setPoolName("channel-opengauss");
+        config.setDriverClassName("org.opengauss.Driver");
+        config.setJdbcUrl(url);
+        config.setUsername(user);
+        config.setPassword(password);
+        config.setMaximumPoolSize(poolSize);
+        config.setMinimumIdle(0);
+        config.setConnectionTimeout(5_000);
+        config.addDataSourceProperty("connectTimeout", "5");
+        Db db = new Db(url, new HikariDataSource(config));
+        try {
+            if (!"PG".equalsIgnoreCase(db.queryOne("SHOW sql_compatibility", rs -> rs.getString(1)))) {
+                throw new IllegalStateException("Channel requires an openGauss database created with DBCOMPATIBILITY 'PG'");
+            }
+            return db;
+        } catch (RuntimeException e) {
+            db.close();
+            throw e;
+        }
+    }
+
+    public boolean isOpenGauss() {
+        return pool != null;
+    }
+
+    /** SQLite stores NUL-delimited keys verbatim. openGauss text cannot contain NUL. */
+    public String storageKey(String key) {
+        return isOpenGauss() ? Digests.sha256(key) : key;
     }
 
     private void enableWalOnce() {
@@ -76,6 +121,9 @@ public final class Db implements AutoCloseable {
 
     @Override
     public void close() {
+        if (pool != null) {
+            pool.close();
+        }
         Connection connection = anchor;
         anchor = null;
         if (connection != null) {
@@ -257,7 +305,7 @@ public final class Db implements AutoCloseable {
 
     private Connection open() {
         try {
-            return DriverManager.getConnection(url);
+            return pool == null ? DriverManager.getConnection(url) : pool.getConnection();
         } catch (SQLException e) {
             throw new DbException("cannot open database connection", e);
         }

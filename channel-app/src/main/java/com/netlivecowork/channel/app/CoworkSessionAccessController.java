@@ -135,6 +135,74 @@ final class CoworkSessionAccessController {
         });
     }
 
+    @GetMapping("/subscriptions")
+    ResponseEntity<ObjectNode> listCompletionSubscriptions(@PathVariable String serviceRef,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof,
+            @RequestParam(required=false) String after) {
+        return respond(() -> runtime.l2().listCompletionSubscriptions(runtime.coworkManager(serviceRef, authorization, proof),
+            serviceRef, after == null ? null : subscriptionRef(after)));
+    }
+
+    @GetMapping("/subscriptions/{ref}")
+    ResponseEntity<ObjectNode> getCompletionSubscription(@PathVariable String serviceRef, @PathVariable String ref,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof) {
+        return respond(() -> runtime.l2().getCompletionSubscription(runtime.coworkManager(serviceRef, authorization, proof),
+            serviceRef, subscriptionRef(ref)));
+    }
+
+    @PostMapping("/subscriptions")
+    ResponseEntity<ObjectNode> createCompletionSubscription(@PathVariable String serviceRef,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof, @RequestBody JsonNode body) {
+        return respond(() -> {
+            var manager = runtime.coworkManager(serviceRef, authorization, proof);
+            Json.onlyFields(body, "requestId", "targetRef", "entryKind");
+            String targetRef = Json.text(body, "targetRef");
+            var target = runtime.l3().registry().target(targetRef);
+            if (target == null || !target.enabled() || !serviceRef.equals(target.serviceRef()) || runtime.l2().groupSession(targetRef))
+                throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "The session is outside this Cowork host");
+            return runtime.l2().createCompletionSubscription(manager, serviceRef, Json.text(body, "entryKind"),
+                targetRef, target.resourceEpoch(), subscriptionRequest(body));
+        });
+    }
+
+    @DeleteMapping("/subscriptions/{ref}")
+    ResponseEntity<ObjectNode> cancelCompletionSubscription(@PathVariable String serviceRef, @PathVariable String ref,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof, @RequestBody JsonNode body) {
+        return changeCompletionSubscription(serviceRef, ref, authorization, proof, body, false);
+    }
+
+    @PostMapping("/subscriptions/{ref}/recover")
+    ResponseEntity<ObjectNode> recoverCompletionSubscription(@PathVariable String serviceRef, @PathVariable String ref,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof, @RequestBody JsonNode body) {
+        return changeCompletionSubscription(serviceRef, ref, authorization, proof, body, true);
+    }
+
+    private ResponseEntity<ObjectNode> changeCompletionSubscription(String serviceRef, String ref, String authorization,
+            String proof, JsonNode body, boolean recover) {
+        return respond(() -> {
+            var manager = runtime.coworkManager(serviceRef, authorization, proof);
+            Json.onlyFields(body, "requestId", "expectedRevision");
+            return runtime.l2().changeCompletionSubscription(manager, serviceRef, subscriptionRef(ref),
+                subscriptionRequest(body), Json.reqLong(body, "expectedRevision"), recover);
+        });
+    }
+
+    private static String subscriptionRef(String ref) {
+        if (!ref.matches("sub-[a-f0-9]{32}")) throw Json.invalid("Invalid reminder subscription reference");
+        return ref;
+    }
+
+    private static String subscriptionRequest(JsonNode body) {
+        String request = Json.text(body, "requestId");
+        if (!request.matches("[A-Za-z0-9][A-Za-z0-9._~-]{0,127}")) throw Json.invalid("Invalid reminder request ID");
+        return request;
+    }
+
     @GetMapping("/managed-entries/{kind}/access")
     ResponseEntity<ObjectNode> getManagedEntryAccess(@PathVariable String serviceRef, @PathVariable String kind,
             @RequestHeader(value="Authorization",required=false) String authorization,
@@ -282,7 +350,7 @@ final class CoworkSessionAccessController {
         catch(RuntimeException error) {
             Throwable actual=error;while(actual instanceof java.util.concurrent.CompletionException && actual.getCause()!=null)actual=actual.getCause();
             var code=actual instanceof ChannelContractException c?c.code():ChannelErrorCode.OUTCOME_UNKNOWN;
-            int status=switch(code){case AUTH_REQUIRED,IDENTITY_UNBOUND->401;case PERMISSION_DENIED->403;case GRANT_REVISION_CONFLICT,BINDING_CONFLICT,REQUEST_CONFLICT->409;case INVALID_ARGUMENT->400;case REQUEST_NOT_FOUND->404;default->503;};
+            int status=switch(code){case AUTH_REQUIRED,IDENTITY_UNBOUND->401;case PERMISSION_DENIED->403;case GRANT_REVISION_CONFLICT,GRANT_STATE_CONFLICT,DESTINATION_STALE,BINDING_CONFLICT,REQUEST_CONFLICT->409;case INVALID_ARGUMENT->400;case REQUEST_NOT_FOUND->404;default->503;};
             return ResponseEntity.status(status).body(Json.obj().put("status",code==ChannelErrorCode.OUTCOME_UNKNOWN?"unknown":"rejected").set("error",Json.obj().put("code",code.name()).put("message",actual instanceof ChannelContractException?actual.getMessage():"Cannot confirm the configuration operation; look up the original request")));
         }
     }

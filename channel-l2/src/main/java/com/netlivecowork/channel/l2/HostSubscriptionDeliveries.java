@@ -12,11 +12,22 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 
-/** Keeps the original delivery authorization without managing subscriptions on Channel. */
+/** Revalidates the original delivery authorization for local and legacy Host subscriptions. */
 final class HostSubscriptionDeliveries {
     record Basis(String serviceRef, String sinkRef, String subscriptionRef, long revision, String eventId,
                  String entryRef, String destinationRef, long destinationRevision, String callerRef,
-                 String targetRef, String permissionRef, long generation, long targetGeneration) {}
+                 String targetRef, String permissionRef, long generation, long targetGeneration,
+                 Long resourceEpoch, Long channelGeneration) {
+        Basis(String serviceRef, String sinkRef, String subscriptionRef, long revision, String eventId,
+              String entryRef, String destinationRef, long destinationRevision, String callerRef,
+              String targetRef, String permissionRef, long generation, long targetGeneration) {
+            this(serviceRef, sinkRef, subscriptionRef, revision, eventId, entryRef, destinationRef, destinationRevision,
+                callerRef, targetRef, permissionRef, generation, targetGeneration, null, null);
+        }
+    }
+    record Cursor(long resourceEpoch, long channelGeneration, String position) {}
+
+    static final String LOCAL_SINK = "channel-local";
 
     private final Db db;
     private final DirectoryRepository directory;
@@ -86,12 +97,12 @@ final class HostSubscriptionDeliveries {
     boolean mayBegin(String delivery, String recipient) {
         for (var basis : bases(delivery, recipient)) {
             if (!current(basis)) continue;
-            Boolean localActive = localSubscriptionActive(basis);
-            if (localActive != null) {
-                if (localActive) return true;
+            String state = localSubscriptionState(basis, true);
+            if (state != null) {
+                if ("ACTIVE".equals(state)) return true;
                 continue;
             }
-            if (basis.equals(lookup(basis.serviceRef(), basis.sinkRef(),
+            if (basis.resourceEpoch() == null && basis.equals(lookup(basis.serviceRef(), basis.sinkRef(),
                     basis.subscriptionRef(), basis.revision(), basis.eventId(), null))) return true;
         }
         return false;
@@ -100,27 +111,30 @@ final class HostSubscriptionDeliveries {
     boolean mayRead(String delivery, String recipient) {
         for (var basis : bases(delivery, recipient)) {
             if (!current(basis)) continue;
-            Boolean localActive = localSubscriptionActive(basis);
-            if (localActive == null || localActive) return true;
+            String state = localSubscriptionState(basis, false);
+            if ((state == null && basis.resourceEpoch() == null) || "ACTIVE".equals(state)
+                    || "CANCELLED".equals(state) || "GAP".equals(state)) return true;
         }
         return false;
     }
 
     /** Channel-owned local subscription persistence for L3-lite (zero Host subscription callbacks). */
-    void upsertLocalSubscription(Basis basis) {
+    boolean upsertLocalSubscription(Basis basis) {
         String now = Instant.now().toString();
-        db.update("""
+        return db.update("""
             INSERT INTO l2_channel_subscriptions(subscription_ref, service_ref, entry_ref, destination_ref,
               destination_revision, caller_ref, target_ref, permission_ref, generation, target_generation,
               revision, state, updated_at)
             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
             ON CONFLICT(subscription_ref) DO UPDATE SET
-              destination_revision=excluded.destination_revision, generation=excluded.generation,
+              destination_ref=excluded.destination_ref, destination_revision=excluded.destination_revision,
+              permission_ref=excluded.permission_ref, generation=excluded.generation,
               target_generation=excluded.target_generation, revision=excluded.revision,
               state='ACTIVE', updated_at=excluded.updated_at
+            WHERE l2_channel_subscriptions.revision < excluded.revision
             """, basis.subscriptionRef(), basis.serviceRef(), basis.entryRef(), basis.destinationRef(),
             basis.destinationRevision(), basis.callerRef(), basis.targetRef(), basis.permissionRef(),
-            basis.generation(), basis.targetGeneration(), basis.revision(), now);
+            basis.generation(), basis.targetGeneration(), basis.revision(), now) == 1;
     }
 
     void revokeLocalSubscription(String subscriptionRef) {
@@ -139,13 +153,12 @@ final class HostSubscriptionDeliveries {
             rs.getString(8), rs.getLong(9), rs.getLong(10)), serviceRef, targetRef);
     }
 
-    private Boolean localSubscriptionActive(Basis basis) {
+    private String localSubscriptionState(Basis basis, boolean requireOriginalRevision) {
         return db.queryOne("""
             SELECT state, service_ref, entry_ref, destination_ref, destination_revision,
                    caller_ref, target_ref, permission_ref, generation, target_generation, revision
             FROM l2_channel_subscriptions WHERE subscription_ref=?
-            """, rs -> "ACTIVE".equals(rs.getString(1))
-            && basis.serviceRef().equals(rs.getString(2))
+            """, rs -> basis.serviceRef().equals(rs.getString(2))
             && basis.entryRef().equals(rs.getString(3))
             && basis.destinationRef().equals(rs.getString(4))
             && basis.destinationRevision() == rs.getLong(5)
@@ -154,16 +167,30 @@ final class HostSubscriptionDeliveries {
             && basis.permissionRef().equals(rs.getString(8))
             && basis.generation() == rs.getLong(9)
             && basis.targetGeneration() == rs.getLong(10)
-            && basis.revision() == rs.getLong(11), basis.subscriptionRef());
+            && (requireOriginalRevision ? basis.revision() == rs.getLong(11) : basis.revision() <= rs.getLong(11))
+                ? rs.getString(1) : "REVOKED", basis.subscriptionRef());
     }
 
-    private boolean current(Basis basis) {
+    void saveCursor(String ref, Cursor cursor) {
+        db.update("""
+            INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+            VALUES('LOCAL_SUB_CURSOR',?,'','',?,?,?,NULL)
+            ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET
+              num_val=excluded.num_val, meta=excluded.meta, payload=excluded.payload
+            """, ref, cursor.resourceEpoch(), Long.toString(cursor.channelGeneration()), cursor.position());
+    }
+
+    boolean current(Basis basis) {
         if (!destinationCurrent(basis)) return false;
         var destination=directory.destination(basis.destinationRef());
         try {
             return grants.withEntryPermissions(basis.entryRef(), false, () -> {
                 var grant = grants.currentHostEntry(basis.entryRef(), basis.targetRef(),
                     basis.generation(), basis.targetGeneration());
+                if (basis.resourceEpoch() != null && (basis.channelGeneration() == null
+                        || basis.channelGeneration() != grant.path("channelGeneration").asLong(0)
+                        || !grants.sameTargetResource(destination.tenantRef(), destination.workspaceRef(),
+                            basis.targetRef(), basis.callerRef(), basis.resourceEpoch()))) return false;
                 return basis.permissionRef().equals(Json.text(grant, "permissionRef"))
                     && grants.currentPersonalSession(destination.tenantRef(), destination.workspaceRef(),
                         basis.callerRef(), basis.targetRef(), grant);

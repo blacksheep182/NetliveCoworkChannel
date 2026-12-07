@@ -216,6 +216,7 @@ public final class L2Schema {
             db.tx(connection -> {
                 db.ddl(DDL);
                 createInbox(db);
+                ensureColumns(db);
                 db.ddl(INDEXES);
                 return null;
             });
@@ -223,6 +224,15 @@ public final class L2Schema {
         }
         db.ddl(DDL);
         createInbox(db);
+        ensureColumns(db);
+        db.ddl(INDEXES);
+        migrateLegacy(db);
+        if (db.userVersion() < 3) {
+            db.setUserVersion(3);
+        }
+    }
+
+    private static void ensureColumns(Db db) {
         ensureColumn(db, "l2_outbox", "handover", "TEXT");
         ensureColumn(db, "l2_targets", "resource_epoch", "INTEGER NOT NULL DEFAULT 0");
         ensureColumn(db, "l2_targets", "authority_generation", "INTEGER NOT NULL DEFAULT 0");
@@ -247,11 +257,6 @@ public final class L2Schema {
         ensureColumn(db, "l2_session_creations", "effective_owner", "TEXT");
         ensureColumn(db, "l2_session_creations", "group_grant_ref", "TEXT");
         ensureColumn(db, "l2_session_creations", "entry_generation", "INTEGER");
-        db.ddl(INDEXES);
-        migrateLegacy(db);
-        if (db.userVersion() < 3) {
-            db.setUserVersion(3);
-        }
     }
 
     private static void createInbox(Db db) {
@@ -385,13 +390,22 @@ public final class L2Schema {
     }
 
     private static boolean tableExists(Db db, String table) {
+        if (db.isOpenGauss()) {
+            return db.queryOne(
+                "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND lower(table_name) = lower(?)",
+                rs -> rs.getInt(1), table) != null;
+        }
         return db.queryOne("SELECT name FROM sqlite_master WHERE type='table' AND name=?",
             rs -> rs.getString(1), table) != null;
     }
 
     private static void ensureColumn(Db db, String table, String column, String type) {
-        boolean present = db.query("PRAGMA table_info(" + table + ")", rs -> rs.getString("name"))
-            .stream().anyMatch(name -> name != null && name.equalsIgnoreCase(column));
+        boolean present = db.isOpenGauss()
+            ? db.queryOne(
+                "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND lower(table_name) = lower(?) AND lower(column_name) = lower(?)",
+                rs -> rs.getInt(1), table, column) != null
+            : db.query("PRAGMA table_info(" + table + ")", rs -> rs.getString("name"))
+                .stream().anyMatch(name -> name != null && name.equalsIgnoreCase(column));
         if (!present) {
             db.ddl("ALTER TABLE " + table + " ADD COLUMN " + column + " " + type);
         }

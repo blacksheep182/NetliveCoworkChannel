@@ -29,7 +29,9 @@ public final class DeviceRegistry {
         db.tx(c->{
             if(db.queryOne("SELECT request_id FROM connector_enrollments WHERE request_id=?",rs->rs.getString(1),grant.requestId())!=null)
                 throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT,"Enrollment was already issued; no second ticket is created");
-            db.update("INSERT OR IGNORE INTO connector_devices(device_ref,tenant_ref,workspace_ref) VALUES(?,?,?)",
+            db.update("""
+                INSERT INTO connector_devices(device_ref,tenant_ref,workspace_ref) VALUES(?,?,?) ON CONFLICT DO NOTHING
+                """,
                 grant.deviceRef(),grant.tenantRef(),grant.workspaceRef());
             var domain=db.queryOne("SELECT tenant_ref,workspace_ref FROM connector_devices WHERE device_ref=?",
                 rs->java.util.List.of(rs.getString(1),rs.getString(2)),grant.deviceRef());

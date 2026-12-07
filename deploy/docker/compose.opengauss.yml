@@ -1,0 +1,17 @@
+services:
+  channel:
+    cpus: 1.0
+    mem_limit: 2g
+    memswap_limit: 2g
+    env_file:
+      - ${CHANNEL_APP_DB_ENV_FILE:?Set CHANNEL_APP_DB_ENV_FILE to the Channel business password file}
+    environment:
+      CHANNEL_DB_JDBC_URL: ${CHANNEL_DB_JDBC_URL:-jdbc:opengauss://channel-db:5432/cowork_channel}
+      CHANNEL_DB_USER: ${CHANNEL_DB_USER:-channel_app}
+    networks:
+      - channel-database
+
+networks:
+  channel-database:
+    external: true
+    name: netlivecowork-channel-db-net

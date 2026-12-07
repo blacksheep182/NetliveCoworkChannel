@@ -1,0 +1,47 @@
+name: netlivecowork-channel-db
+
+services:
+  channel-db:
+    image: opengauss:7.0.0-amd64
+    platform: linux/amd64
+    pull_policy: never
+    cpus: 2.0
+    mem_limit: 4g
+    memswap_limit: 4g
+    shm_size: 1g
+    env_file: ${CHANNEL_DB_ENV_FILE:-./channel-db.env}
+    environment:
+      GS_DB: postgres
+      GS_HOST_AUTH_METHOD: sha256
+      OTHER_PG_CONF: |
+        password_encryption_type = 2
+        max_connections = 30
+        max_process_memory = '3GB'
+        shared_buffers = '256MB'
+        work_mem = '8MB'
+        maintenance_work_mem = '128MB'
+    volumes:
+      - db-data:/var/lib/opengauss
+    networks:
+      - db
+    restart: unless-stopped
+    stop_grace_period: 1m
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    healthcheck:
+      test: [CMD-SHELL, "gosu omm env LD_LIBRARY_PATH=/usr/local/opengauss/lib /usr/local/opengauss/bin/gsql -d postgres -p 5432 -Atc 'SELECT 1' | grep -qx 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 30s
+
+networks:
+  db:
+    name: netlivecowork-channel-db-net
+    internal: true
+
+volumes:
+  db-data:

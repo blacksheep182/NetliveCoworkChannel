@@ -123,6 +123,10 @@ public final class EventIntakeService implements ApplicationIntakePort {
                 "Cowork completion subscriptions are unavailable"));
         var basis = hostSubscriptions.authorize(observed);
         if (basis == null) return IntakeAck.ok();
+        return receiveCompletion(observed, basis);
+    }
+
+    IntakeAck receiveCompletion(VerifiedBackendEvent observed, HostSubscriptionDeliveries.Basis basis) {
         var target = directory.target(observed.targetRef());
         if (target == null) return IntakeAck.ok();
         return db.tx(connection -> {
@@ -336,13 +340,20 @@ public final class EventIntakeService implements ApplicationIntakePort {
 
     /** Recovery returns the same persisted EventPackets as active delivery, never another UI DTO. */
     List<EventPacket> pendingInteractions(String target) {
+        boolean openGauss = db.isOpenGauss();
+        String interactionRef = openGauss ? "json_extract_path_text(CAST(e.packet_json AS JSON),'payload','interactionRef')"
+            : "json_extract(e.packet_json,'$.payload.interactionRef')";
+        String type = openGauss ? "json_extract_path_text(CAST(e.packet_json AS JSON),'type')"
+            : "json_extract(e.packet_json,'$.type')";
+        String revisionMatches = openGauss
+            ? "json_extract_path_text(CAST(e.packet_json AS JSON),'payload','revision')=CAST(i.revision AS TEXT)"
+            : "json_extract(e.packet_json,'$.payload.revision')=i.revision";
         return db.query("""
-            SELECT e.packet_json FROM l2_backend_events e JOIN l2_interactions i
-              ON json_extract(e.packet_json,'$.payload.interactionRef')=i.interaction_ref
-            WHERE json_extract(e.packet_json,'$.type')='interaction.required'
-              AND json_extract(e.packet_json,'$.payload.revision')=i.revision AND i.target_ref=? AND i.status IN ('PENDING','SUBMITTING') AND e.state='PACKETIZED'
+            SELECT e.packet_json FROM l2_backend_events e JOIN l2_interactions i ON %s=i.interaction_ref
+            WHERE %s='interaction.required' AND %s AND i.target_ref=?
+              AND i.status IN ('PENDING','SUBMITTING') AND e.state='PACKETIZED'
             ORDER BY e.created_at
-            """,r->PacketJson.decEvent(r.getString(1)),target);
+            """.formatted(interactionRef, type, revisionMatches), r -> PacketJson.decEvent(r.getString(1)), target);
     }
 
     private String derivedFlow(String targetRef, String seed) {

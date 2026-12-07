@@ -396,6 +396,9 @@ public final class WebAdapterInstance implements AdapterInstance, DeliveryPort, 
                 return WebAdapterFactory.RELAY_SUBJECT;
             throw new SecurityException("invalid host relay");
         }
+        if ("jwt".equalsIgnoreCase(config.settings().path(WebAdapterFactory.SETTINGS_AUTH_MODE).asText(""))) {
+            return com.netlivecowork.channel.infra.SubstrateJwtVerifier.verify(presentedToken).principalSubject();
+        }
         byte[] presented = presentedToken.getBytes(StandardCharsets.UTF_8);
         for (Map.Entry<String, String> entry : users().entrySet()) {
             if (MessageDigest.isEqual(presented, entry.getValue().getBytes(StandardCharsets.UTF_8))) {

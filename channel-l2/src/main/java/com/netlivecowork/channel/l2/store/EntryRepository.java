@@ -220,13 +220,13 @@ public final class EntryRepository {
             WHERE kind='ADAPTER_ST' AND k1=? AND k2=? AND k3=?
             """,
             rs -> new ProtocolStateEntry(rs.getLong("num_val"), Json.read(Db.str(rs, "payload"))),
-            entryRef, generation + "\u0000" + adapterVersion, key);
+            entryRef, db.storageKey(generation + "\u0000" + adapterVersion), key);
     }
 
     /** expectedRevision=null 表示仅允许首次写入；返回新版本。 */
     public long putState(String entryRef, long generation, String adapterVersion, String key,
                          Long expectedRevision, JsonNode value) {
-        String k2 = generation + "\u0000" + adapterVersion;
+        String k2 = db.storageKey(generation + "\u0000" + adapterVersion);
         return db.tx(connection -> {
             ProtocolStateEntry existing = state(entryRef, generation, adapterVersion, key);
             if (existing == null) {
@@ -257,7 +257,7 @@ public final class EntryRepository {
         int rows = db.update("""
             DELETE FROM l2_kv_store
             WHERE kind='ADAPTER_ST' AND k1=? AND k2=? AND k3=? AND num_val=?
-            """, entryRef, generation + "\u0000" + adapterVersion, key, expectedRevision);
+            """, entryRef, db.storageKey(generation + "\u0000" + adapterVersion), key, expectedRevision);
         if (rows == 0) {
             throw new ChannelContractException(ChannelErrorCode.INTERNAL_ERROR,
                 "protocol state revision conflict on remove: " + key);

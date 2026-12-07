@@ -1,10 +1,12 @@
 package com.netlivecowork.channel.l2.store;
 
 import com.netlivecowork.channel.infra.Db;
+import java.security.SecureRandom;
 import java.util.List;
 
 /** Receiver ledger survives host replacement; expired bodies retain custody tombstones. */
 public final class InboxRepository {
+    private static final SecureRandom RANDOM = new SecureRandom();
     private final Db db;
     public InboxRepository(Db db) { this.db = db; }
     public record Item(long seq, String mailbox, String delivery, String receipt, String body, String expiry) {}
@@ -26,21 +28,31 @@ public final class InboxRepository {
     public long count(String mailbox) { return db.queryOne("SELECT COUNT(*) FROM l2_delivery_inbox WHERE mailbox=? AND body IS NOT NULL",r->r.getLong(1),mailbox); }
     public void expire(String now) { db.update("UPDATE l2_delivery_inbox SET body=NULL WHERE expires_at<=? AND body IS NOT NULL",now); }
     public Consumer consumer(String mailbox,String key,String ref) {
-        db.update("INSERT OR IGNORE INTO l2_inbox_consumers(ref,mailbox,client_key) VALUES(?,?,?)",ref,mailbox,key);
+        byte[] cursorKey = new byte[32];
+        RANDOM.nextBytes(cursorKey);
+        db.update("""
+            INSERT INTO l2_inbox_consumers(ref,mailbox,client_key,cursor_key) VALUES(?,?,?,?)
+            ON CONFLICT DO NOTHING
+            """, ref, mailbox, key, cursorKey);
         return db.queryOne("SELECT * FROM l2_inbox_consumers WHERE mailbox=? AND client_key=?",this::consumer,mailbox,key);
     }
     private Consumer consumer(java.sql.ResultSet r) throws java.sql.SQLException {
         return new Consumer(r.getString("ref"),r.getString("mailbox"),r.getLong("received"),r.getLong("baseline"),r.getBytes("cursor_key"));
     }
     public Consumer consumer(String ref) { return db.queryOne("SELECT * FROM l2_inbox_consumers WHERE ref=?",this::consumer,ref); }
-    public void received(Consumer c,long position) { db.update("UPDATE l2_inbox_consumers SET received=MAX(received,?) WHERE ref=?",position,c.ref()); }
+    public void received(Consumer c,long position) {
+        db.update("UPDATE l2_inbox_consumers SET received=? WHERE ref=? AND received<?", position, c.ref(), position);
+    }
     public void baseline(Consumer c,long position,String now) {
-        db.update("INSERT OR REPLACE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('INBOX_GAP',?,?,?,0,NULL,?,NULL)",
+        db.update("""
+            INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('INBOX_GAP',?,?,?,0,NULL,?,NULL)
+            ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET num_val=0,meta=NULL,payload=excluded.payload,expires_at=NULL
+            """,
             c.ref(), now+":"+position, "", c.received()+":"+position);
         db.update("UPDATE l2_inbox_consumers SET baseline=?,received=? WHERE ref=?",position,position,c.ref());
     }
-    public void issued(String consumer,String delivery) { db.update("INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('INBOX_ISS',?,?,'',0,NULL,NULL,NULL)",consumer,delivery); }
+    public void issued(String consumer,String delivery) { db.update("INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('INBOX_ISS',?,?,'',0,NULL,NULL,NULL) ON CONFLICT DO NOTHING",consumer,delivery); }
     public boolean wasIssued(String consumer,String delivery) { return db.queryOne("SELECT 1 FROM l2_kv_store WHERE kind='INBOX_ISS' AND k1=? AND k2=? AND k3=''",r->true,consumer,delivery)!=null; }
-    public void markRead(String mailbox,String delivery,String now) { db.update("INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('INBOX_READ',?,?,'',0,NULL,?,NULL)",mailbox,delivery,now); }
+    public void markRead(String mailbox,String delivery,String now) { db.update("INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('INBOX_READ',?,?,'',0,NULL,?,NULL) ON CONFLICT DO NOTHING",mailbox,delivery,now); }
     public String readAt(String mailbox,String delivery) { return db.queryOne("SELECT payload FROM l2_kv_store WHERE kind='INBOX_READ' AND k1=? AND k2=? AND k3=''",r->r.getString(1),mailbox,delivery); }
 }

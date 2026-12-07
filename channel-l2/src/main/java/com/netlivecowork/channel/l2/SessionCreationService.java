@@ -54,10 +54,11 @@ final class SessionCreationService {
             if(destination==null || !entry.entryRef().equals(destination.entryRef()) || !entry.tenantRef().equals(destination.tenantRef()) || !entry.workspaceRef().equals(destination.workspaceRef()) || !"PERSONAL".equals(destination.audience()))
                 throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"The reply destination does not match the session scope");
             return db.update("""
-                INSERT OR IGNORE INTO l2_session_creations(request_key,entry_ref,epoch,caller,request_id,digest,
+                INSERT INTO l2_session_creations(request_key,entry_ref,epoch,caller,request_id,digest,
                   scope_ref,workspace,prompt,revision,subject_kind,subject_key,identity_revision,destination,
                   destination_revision,response,effective_owner,group_grant_ref,entry_generation)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,NULL,?)
+                ON CONFLICT DO NOTHING
                 """,key,entry.entryRef(),entry.accountBindingEpoch(),admission.callerRef(),request.requestId(),digest,
                 scope,create.sessionWorkspaceRef(),create.userPrompt(),create.expectedBindingRevision(),admission.identitySubjectKind(),admission.identitySubjectKey(),admission.identityBindingRevision(),replyTarget,destination.destinationRevision(),
                 admission.callerRef(),entryGeneration)==1;

@@ -44,6 +44,7 @@ public final class L2Module implements AutoCloseable {
     private final GrantService grants;
     private final DurableInboxService durableInbox;
     private final ManagedEntryService managedEntries;
+    private final CompletionSubscriptions completionSubscriptions;
     private final AdmissionService admission;
 
     public L2Module(Db db, Clock clock, L2Settings settings, AdapterCatalog catalog, BackendAccessPort backend,
@@ -91,6 +92,7 @@ public final class L2Module implements AutoCloseable {
             backend);
         this.intake.bindCatalog(catalog);
         this.intake.bindHostSubscriptions(hostSubscriptions);
+        this.completionSubscriptions = new CompletionSubscriptions(db, clock, backend, hostSubscriptions, deliveries, intake);
         this.dispatcher.bindInteractionIntake(this.intake);
         this.management = new ManagementService(db, clock, settings, entries, directory, deliveries, catalog,
             connections, backend, hosts);
@@ -235,6 +237,35 @@ public final class L2Module implements AutoCloseable {
         return managedEntries.listEntries(serviceRef, manager.principalRef());
     }
 
+    public com.fasterxml.jackson.databind.node.ObjectNode listCompletionSubscriptions(
+            com.netlivecowork.channel.contract.SessionAccess.Manager manager, String service, String after) {
+        requireManager(manager);
+        return completionSubscriptions.list(service, manager.principalRef(), after);
+    }
+
+    public com.fasterxml.jackson.databind.node.ObjectNode getCompletionSubscription(
+            com.netlivecowork.channel.contract.SessionAccess.Manager manager, String service, String ref) {
+        requireManager(manager);
+        return completionSubscriptions.get(service, manager.principalRef(), ref);
+    }
+
+    public com.fasterxml.jackson.databind.node.ObjectNode createCompletionSubscription(
+            com.netlivecowork.channel.contract.SessionAccess.Manager manager, String service, String kind,
+            String target, long epoch, String requestId) {
+        return completionSubscriptions.create(managerCall(manager), service, kind, target, epoch, requestId, () -> {
+            var entry = managedEntries.connectedEntry(service, manager.principalRef(), kind);
+            var destination = completionDestination(manager, service, entry.entryRef(), entry.permissionRef(), target, kind);
+            var grant = grants.currentHostEntry(entry.entryRef(), target, null, null);
+            return new CompletionSubscriptions.AuthorizedDestination(destination, grant);
+        });
+    }
+
+    public com.fasterxml.jackson.databind.node.ObjectNode changeCompletionSubscription(
+            com.netlivecowork.channel.contract.SessionAccess.Manager manager, String service, String ref,
+            String requestId, long revision, boolean recover) {
+        return completionSubscriptions.change(managerCall(manager), service, ref, requestId, revision, recover);
+    }
+
     public com.fasterxml.jackson.databind.node.ObjectNode managedEntrySelection(
             com.netlivecowork.channel.contract.SessionAccess.Manager manager, String serviceRef, String kind) {
         requireManager(manager);
@@ -356,6 +387,7 @@ public final class L2Module implements AutoCloseable {
         actions += outbox.deliverPending(settings.outboxBatch());
         actions += outbox.reconcileUnknown(10);
         actions += ownershipRefresh.pump();
+        completionSubscriptions.poll();
         actions += intake.reprocessPending(10);
         connections.tick();
         String now = clock.instant().toString();
@@ -369,6 +401,7 @@ public final class L2Module implements AutoCloseable {
 
     @Override
     public void close() {
+        completionSubscriptions.close();
         connections.stopAll(StopReason.SHUTDOWN);
         dispatcher.shutdown();
     }

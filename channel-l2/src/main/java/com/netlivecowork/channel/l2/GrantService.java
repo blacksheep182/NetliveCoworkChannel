@@ -69,6 +69,12 @@ public final class GrantService {
             && (owner == null || a.owner().equals(owner)) && clock.instant().isBefore(a.validUntil());
     }
 
+    boolean sameTargetResource(String tenant, String workspace, String target, String owner, long epoch) {
+        var a = authority(target);
+        return a != null && a.epoch() == epoch && Objects.equals(a.tenant(), tenant)
+            && Objects.equals(a.workspace(), workspace) && owner.equals(a.owner());
+    }
+
     public boolean canAct(String tenant, String workspace, String principal, String target, String action) {
         return canAct(tenant, workspace, null, principal, target, action);
     }

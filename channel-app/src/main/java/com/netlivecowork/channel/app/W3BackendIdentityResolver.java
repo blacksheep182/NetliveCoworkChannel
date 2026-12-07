@@ -70,11 +70,33 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
 
     @Override
     public String principalRef(String serviceRef, String issuer, String subject) {
-        return properties.services().stream().filter(item -> item.enabled() && item.serviceRef().equals(serviceRef))
-            .flatMap(service -> service.principals().stream())
+        var service = properties.services().stream()
+            .filter(item -> item.enabled() && item.serviceRef().equals(serviceRef))
+            .findFirst().orElse(null);
+        if (service == null) return null;
+        String mapped = service.principals().stream()
             .filter(principal -> Objects.equals(principal.subjectIssuer(), issuer)
                 && Objects.equals(principal.subject(), subject))
             .map(ChannelProperties.Principal::principalRef).findFirst().orElse(null);
+        if (mapped != null) return mapped;
+        // Dynamic W3 identity mapping: when no static principals whitelist is configured,
+        // verified W3 desktop sessions map directly to user-<uid>.
+        if (service.principals().isEmpty() && "w3-desktop-session".equals(service.adapterId())
+                && "w3".equals(issuer) && text(subject)) {
+            return "user-" + subject.trim();
+        }
+        return null;
+    }
+
+    private ChannelProperties.Principal resolvePrincipal(ChannelProperties.Service service, String principalRef) {
+        var configured = service.principals().stream()
+            .filter(item -> item.principalRef().equals(principalRef)).findFirst().orElse(null);
+        if (configured != null) return configured;
+        if (service.principals().isEmpty() && principalRef != null && principalRef.startsWith("user-")
+                && verifiedDesktopProofs.containsKey(service.serviceRef() + "\u0000" + principalRef)) {
+            return new ChannelProperties.Principal(principalRef, "w3", principalRef.substring(5), "desktop-runtime");
+        }
+        return null;
     }
 
     @Override
@@ -88,8 +110,7 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
             && Objects.equals(item.backendWorkspaceId(), binding.workspaceId())
             && "w3-desktop-session".equals(item.adapterId())).findFirst().orElse(null);
         if (service == null) return null;
-        var principal = service.principals().stream()
-            .filter(item -> item.principalRef().equals(call.principalRef())).findFirst().orElse(null);
+        var principal = resolvePrincipal(service, call.principalRef());
         if (principal == null || !text(principal.sessionProofRef())) return null;
         Instant expires = clock.instant().plusSeconds(45);
         if (call.deadline() != null && call.deadline().isBefore(expires)) expires = call.deadline();
@@ -124,7 +145,7 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
         var service=properties.services().stream().filter(s->s.enabled() && s.serviceRef().equals(serviceRef)
             && registration(serviceRef)!=null).findFirst().orElse(null);
         if(service==null) return null;
-        var principal=service.principals().stream().filter(p->p.principalRef().equals(call.principalRef())).findFirst().orElse(null);
+        var principal = resolvePrincipal(service, call.principalRef());
         if(principal==null || !text(principal.sessionProofRef())) return null;
         String proof=proof(serviceRef,principal);
         if(!text(proof)) return null;

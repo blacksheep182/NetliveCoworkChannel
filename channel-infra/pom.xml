@@ -9,7 +9,7 @@
   </parent>
   <artifactId>channel-infra</artifactId>
   <name>channel-infra</name>
-  <description>层共享基础设施：SQLite 事务、JSON、标识、摘要。无业务逻辑，不属于任何层</description>
+  <description>层共享基础设施：数据库事务、JSON、标识、摘要。无业务逻辑，不属于任何层</description>
 
   <dependencies>
     <dependency>
@@ -24,6 +24,16 @@
       <groupId>org.xerial</groupId>
       <artifactId>sqlite-jdbc</artifactId>
       <version>${sqlite-jdbc.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.zaxxer</groupId>
+      <artifactId>HikariCP</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.opengauss</groupId>
+      <artifactId>opengauss-jdbc</artifactId>
+      <version>${opengauss-jdbc.version}</version>
+      <scope>runtime</scope>
     </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>

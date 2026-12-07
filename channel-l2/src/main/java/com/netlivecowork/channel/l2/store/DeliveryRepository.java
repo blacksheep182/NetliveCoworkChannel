@@ -59,10 +59,11 @@ public final class DeliveryRepository {
     public boolean insertDelivery(DeliveryRow row) {
         String now = clock.instant().toString();
         int rows = db.update("""
-            INSERT OR IGNORE INTO l2_outbox(delivery_id, tenant_ref, workspace_ref, entry_ref, destination_ref,
+            INSERT INTO l2_outbox(delivery_id, tenant_ref, workspace_ref, entry_ref, destination_ref,
               destination_revision, packet_id, delivery_json, status, attempt_count, next_attempt_at,
               lease_until, owner, receipt_ref, last_error, created_at, updated_at)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT DO NOTHING
             """, row.deliveryId(), row.tenantRef(), row.workspaceRef(), row.entryRef(), row.destinationRef(),
             row.destinationRevision(), row.packetId(), row.deliveryJson(), row.status().name(),
             row.attemptCount(), instant(row.nextAttemptAt()), instant(row.leaseUntil()), row.owner(),
@@ -85,8 +86,9 @@ public final class DeliveryRepository {
 
     public void addRelation(RelationRow relation) {
         db.update("""
-            INSERT OR IGNORE INTO l2_outbox_relations(delivery_id, relation_type, relation_ref, generation,
+            INSERT INTO l2_outbox_relations(delivery_id, relation_type, relation_ref, generation,
               authorized_by, active) VALUES(?,?,?,?,?,?)
+            ON CONFLICT DO NOTHING
             """, relation.deliveryId(), relation.type().name(), relation.relationRef(), relation.generation(),
             relation.authorizedBy(), relation.active());
     }

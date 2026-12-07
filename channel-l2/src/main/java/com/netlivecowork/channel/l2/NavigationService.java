@@ -14,8 +14,8 @@ final class NavigationService {
     NavigationService(Db db, DirectoryRepository directory, GrantService grants, BackendDispatcher dispatcher) {
         this.db=db;this.directory=directory;this.grants=grants;this.dispatcher=dispatcher;
     }
-    private static String workspaceKey(String tenant, String deployment, String principal) {
-        return tenant + "\u0000" + deployment + "\u0000" + principal;
+    private String workspaceKey(String tenant, String deployment, String principal) {
+        return db.storageKey(tenant + "\u0000" + deployment + "\u0000" + principal);
     }
     List<SessionSummary> read(EntryConfig entry, String caller, String target) {
         var allowed=dispatcher.creationWorkspaces(entry,caller);

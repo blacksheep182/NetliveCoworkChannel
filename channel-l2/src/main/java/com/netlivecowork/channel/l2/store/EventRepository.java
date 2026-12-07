@@ -41,9 +41,10 @@ public final class EventRepository {
     public boolean insert(EventRow row) {
         String now = clock.instant().toString();
         int rows = db.update("""
-            INSERT OR IGNORE INTO l2_backend_events(resource_ref, source_event_id, backend_event_ref,
+            INSERT INTO l2_backend_events(resource_ref, source_event_id, backend_event_ref,
               payload_digest, event_json, packet_id, packet_json, state, last_error, created_at, updated_at)
             VALUES(?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT DO NOTHING
             """, row.resourceRef(), row.sourceEventId(), row.backendEventRef(), row.payloadDigest(),
             row.eventJson(), row.packetId(), row.packetJson(), row.state().name(), row.lastError(), now, now);
         return rows == 1;

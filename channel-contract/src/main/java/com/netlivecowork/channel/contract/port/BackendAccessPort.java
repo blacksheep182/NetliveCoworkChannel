@@ -17,6 +17,13 @@ import java.util.concurrent.CompletionStage;
  * 不新增通用包装；L3 不修改已受理的 CommandPacket。
  */
 public interface BackendAccessPort {
+
+    /** A null cursor establishes the current head without replaying history. */
+    default CompletionStage<com.netlivecowork.channel.contract.CompletionEventPage> readCompletionEvents(
+            TrustedCall call, String serviceRef, String targetRef, long resourceEpoch, String cursor) {
+        return java.util.concurrent.CompletableFuture.failedFuture(new com.netlivecowork.channel.contract.ChannelContractException(
+            com.netlivecowork.channel.contract.ChannelErrorCode.UNSUPPORTED_CAPABILITY, "Session completion events are unavailable"));
+    }
     /** Recheck the current Cowork disclosure basis for one observed event. */
     default com.fasterxml.jackson.databind.JsonNode subscriptionEvent(String serviceRef, String ref, long revision,
                                                                      String eventId) {

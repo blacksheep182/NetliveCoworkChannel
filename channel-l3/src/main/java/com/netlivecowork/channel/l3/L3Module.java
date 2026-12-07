@@ -34,6 +34,8 @@ public final class L3Module implements AutoCloseable {
     private final HostCutoverService cutover;
     private final InteractionStore interactions;
     private final ExecutorService executor;
+    private final java.util.concurrent.atomic.AtomicBoolean litePolling = new java.util.concurrent.atomic.AtomicBoolean();
+    private volatile long lastLitePollMs = 0L;
 
     public L3Module(Db db, Clock clock, L3Settings settings, ApplicationIntakePort intake) {
         this(db, clock, settings, intake, ServiceCredentialResolver.NOOP);
@@ -110,9 +112,10 @@ public final class L3Module implements AutoCloseable {
         return events;
     }
 
-    /** 周期维护连接器心跳并排空升级前遗留在旧表 backend_events 中的待转发事件。 */
+    /** 周期维护连接器心跳、拉取 L3-Lite 会话事件并排空升级前遗留在旧表 backend_events 中的待转发事件。 */
     public int forwardOnce(int limit) {
         connectors.tick();
+        triggerLiteEventPoll();
         if (limit < 1 || intake == null || db.isOpenGauss()) {
             return 0;
         }
@@ -140,6 +143,40 @@ public final class L3Module implements AutoCloseable {
             }
         }
         return acked;
+    }
+
+    private void triggerLiteEventPoll() {
+        if (intake == null) return;
+        long now = System.currentTimeMillis();
+        if (now - lastLitePollMs < 1500L) return;
+        if (!litePolling.compareAndSet(false, true)) return;
+        lastLitePollMs = now;
+        executor.execute(() -> {
+            try {
+                for (BackendService service : registry.liteServices()) {
+                    if (service.accessType() == AccessType.CONNECTOR
+                            && !"online".equals(connectors.state(service.deviceRef()))) {
+                        continue;
+                    }
+                    for (TargetRegistration target : registry.enabledTargetsForService(service.serviceRef())) {
+                        try {
+                            for (int page = 0; page < 10; page++) {
+                                var pulled = lite.pullEventsPage(service, target, 100, false);
+                                if (!pulled.hasMore() || pulled.cursorExpired()) break;
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        } catch (Exception e) {
+                            System.err.println("[L3-lite poll] service=" + service.serviceRef()
+                                + " target=" + target.targetRef() + " failed: " + e);
+                        }
+                    }
+                }
+            } finally {
+                litePolling.set(false);
+            }
+        });
     }
 
     public void start() {

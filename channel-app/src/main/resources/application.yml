@@ -12,6 +12,11 @@ channel:
   # 管理端密钥：所有 /api/v1/channel/** 都要求 Authorization: Bearer <token>；未配置时拒绝管理请求。
   admin-token: ${CHANNEL_ADMIN_TOKEN:}
   data-file: ${CHANNEL_DATA_FILE:./data/channel.db}
+  database:
+    jdbc-url: ${CHANNEL_DB_JDBC_URL:}
+    user: ${CHANNEL_DB_USER:}
+    password: ${CHANNEL_DB_PASSWORD:}
+    pool-size: ${CHANNEL_DB_POOL_SIZE:6}
   tenant-ref: ${CHANNEL_TENANT_REF:tenant-local}
   workspace-ref: ${CHANNEL_WORKSPACE_REF:workspace-local}
   # 未绑定外部身份时是否自动签发最小内部主体；未知身份默认拒绝（INV-03）。
