@@ -68,6 +68,31 @@ public final class DeviceRegistry {
             return new Credential(row.device(),token);
         });
     }
+
+    /** Self-service zero-config enrollment after W3 JWT verification at the app boundary. */
+    public Credential autoEnroll(String serviceRef, String deviceRef, String tenantRef, String workspaceRef) {
+        BackendService service = backends.service(serviceRef);
+        if (service == null || !service.enabled() || service.accessType() != AccessType.CONNECTOR
+                || !deviceRef.equals(service.deviceRef())
+                || !tenantRef.equals(service.tenantRef()) || !workspaceRef.equals(service.workspaceRef())) {
+            throw denied("Auto-enrollment does not match the trusted connector service");
+        }
+        String token = random();
+        db.tx(c -> {
+            db.update("""
+                INSERT INTO connector_devices(device_ref,tenant_ref,workspace_ref) VALUES(?,?,?) ON CONFLICT DO NOTHING
+                """, deviceRef, tenantRef, workspaceRef);
+            var domain = db.queryOne("SELECT tenant_ref,workspace_ref FROM connector_devices WHERE device_ref=?",
+                rs -> java.util.List.of(rs.getString(1), rs.getString(2)), deviceRef);
+            if (!domain.get(0).equals(tenantRef) || !domain.get(1).equals(workspaceRef)) {
+                throw denied("Device belongs to another trusted resource domain");
+            }
+            db.update("UPDATE connector_devices SET token_digest=?,credential_epoch=credential_epoch+1,revoked=0 WHERE device_ref=?",
+                Digests.sha256(token), deviceRef);
+            return null;
+        });
+        return new Credential(deviceRef, token);
+    }
     public String authenticate(String token) {
         if(token==null || token.length()>256)throw denied("Device authentication is required");
         String device=db.queryOne("SELECT device_ref FROM connector_devices WHERE token_digest=? AND revoked=0",

@@ -24,6 +24,29 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
     private final ServiceCredentialResolver credentials;
     private final Clock clock;
     private final java.util.concurrent.ConcurrentHashMap<String,String> verifiedDesktopProofs=new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String,ChannelProperties.Service> dynamicServices=new java.util.concurrent.ConcurrentHashMap<>();
+
+    void registerDynamicService(ChannelProperties.Service service) {
+        if (service != null && text(service.serviceRef())) {
+            dynamicServices.put(service.serviceRef(), service);
+        }
+    }
+
+    private ChannelProperties.Service findEnabledService(String serviceRef) {
+        var configured = properties.services().stream()
+            .filter(item -> item.enabled() && item.serviceRef().equals(serviceRef))
+            .findFirst().orElse(null);
+        if (configured != null) return configured;
+        var dyn = dynamicServices.get(serviceRef);
+        return dyn != null && dyn.enabled() ? dyn : null;
+    }
+
+    private java.util.stream.Stream<ChannelProperties.Service> allEnabledServices() {
+        return java.util.stream.Stream.concat(
+            properties.services().stream().filter(ChannelProperties.Service::enabled),
+            dynamicServices.values().stream().filter(ChannelProperties.Service::enabled)
+        );
+    }
     void useVerifiedDesktopProof(String serviceRef,com.netlivecowork.channel.contract.SessionAccess.Manager manager,String opaque) {
         var envelope=Json.read(new String(Base64.getUrlDecoder().decode(opaque),StandardCharsets.UTF_8));
         Json.onlyFields(envelope,"uid","session_proof");
@@ -59,8 +82,7 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
 
     @Override
     public Registration registration(String serviceRef) {
-        var service = properties.services().stream().filter(item -> item.serviceRef().equals(serviceRef)
-            && item.enabled()).findFirst().orElse(null);
+        var service = findEnabledService(serviceRef);
         if (service == null || !text(service.backendId()) || !text(service.clientId())
             || !text(service.backendTenantId()) || !text(service.backendWorkspaceId())
             || !"w3-desktop-session".equals(service.adapterId())) return null;
@@ -70,9 +92,7 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
 
     @Override
     public String principalRef(String serviceRef, String issuer, String subject) {
-        var service = properties.services().stream()
-            .filter(item -> item.enabled() && item.serviceRef().equals(serviceRef))
-            .findFirst().orElse(null);
+        var service = findEnabledService(serviceRef);
         if (service == null) return null;
         String mapped = service.principals().stream()
             .filter(principal -> Objects.equals(principal.subjectIssuer(), issuer)
@@ -103,8 +123,8 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
     public Delegation obtain(TrustedCall call, BackendCallBinding binding) {
         if (!properties.tenantRef().equals(call.tenantRef())
             || !properties.workspaceRef().equals(call.workspaceRef())) return null;
-        var service = properties.services().stream().filter(item -> item.enabled()
-            && Objects.equals(item.backendId(), binding.backendId())
+        var service = allEnabledServices().filter(item ->
+            Objects.equals(item.backendId(), binding.backendId())
             && Objects.equals(item.clientId(), binding.clientId())
             && Objects.equals(item.backendTenantId(), binding.tenantId())
             && Objects.equals(item.backendWorkspaceId(), binding.workspaceId())
@@ -142,9 +162,8 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
     @Override
     public Delegation catalogIdentity(TrustedCall call, String serviceRef) {
         if(!properties.tenantRef().equals(call.tenantRef()) || !properties.workspaceRef().equals(call.workspaceRef())) return null;
-        var service=properties.services().stream().filter(s->s.enabled() && s.serviceRef().equals(serviceRef)
-            && registration(serviceRef)!=null).findFirst().orElse(null);
-        if(service==null) return null;
+        var service = findEnabledService(serviceRef);
+        if (service == null || registration(serviceRef) == null) return null;
         var principal = resolvePrincipal(service, call.principalRef());
         if(principal==null || !text(principal.sessionProofRef())) return null;
         String proof=proof(serviceRef,principal);

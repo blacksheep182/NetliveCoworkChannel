@@ -52,6 +52,22 @@ public final class BackendRegistry {
             clock.instant(), service.deviceRef());
     }
 
+    public void upsertLiteConnectorService(BackendService service) {
+        db.update("""
+            INSERT INTO backend_services(service_ref, tenant_ref, workspace_ref, label, base_url, access_type,
+                                         credential_ref, enabled, updated_at, device_ref, protocol_mode)
+            VALUES (?,?,?,?,?,?,?,?,?,?,'L3_LITE_V2')
+            ON CONFLICT(service_ref) DO UPDATE SET tenant_ref=excluded.tenant_ref,
+              workspace_ref=excluded.workspace_ref, label=excluded.label, base_url=excluded.base_url,
+              access_type=excluded.access_type, credential_ref=excluded.credential_ref,
+              enabled=excluded.enabled, updated_at=excluded.updated_at, device_ref=excluded.device_ref,
+              protocol_mode='L3_LITE_V2'
+            """,
+            service.serviceRef(), service.tenantRef(), service.workspaceRef(), service.label(),
+            "", service.accessType().name(), service.credentialRef(), service.enabled(),
+            clock.instant(), service.deviceRef());
+    }
+
     public BackendService service(String serviceRef) {
         if (serviceRef == null || serviceRef.isBlank()) {
             return null;

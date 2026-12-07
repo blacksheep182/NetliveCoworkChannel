@@ -24,6 +24,18 @@ final class DeviceController {
         var value=runtime.l3().devices().redeem(Json.text(body,"ticket"),Json.text(body,"exchangeSecret"));
         return Json.obj().put("deviceRef",value.deviceRef()).put("token",value.token());
     });}
+    @PostMapping("/api/v1/l3/devices/auto-enroll")
+    ResponseEntity<ObjectNode> autoEnroll(
+            @RequestHeader(value="Authorization", required=false) String authorization,
+            @RequestBody(required=false) JsonNode body) {
+        return respond(() -> {
+            String installId = body != null && body.has("installId") && body.path("installId").isTextual()
+                ? body.path("installId").asText("") : "";
+            String backendId = body != null && body.has("backendId") && body.path("backendId").isTextual()
+                ? body.path("backendId").asText("") : "";
+            return runtime.autoEnrollDesktop(authorization, installId, backendId);
+        });
+    }
     @GetMapping("/api/v1/channel/devices/{deviceRef}")
     ResponseEntity<ObjectNode> status(@PathVariable String deviceRef){return respond(()->Json.obj().put("deviceRef",deviceRef).put("state",runtime.l3().connectors().state(deviceRef)));}
     @PostMapping("/api/v1/channel/devices/{deviceRef}/revoke")
