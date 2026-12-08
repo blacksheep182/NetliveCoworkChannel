@@ -260,6 +260,10 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                     authorization = protocol.authorize(resolved.service(), resolved.target(), call,
                         interaction?"interaction.respond":resuming?"session.resume":"message.submit",
                         "POST", prepared.path(), Json.read(prepared.body()), row.requestKey());
+                    if (!interaction && !resuming && protocol.isLite(resolved.service(), capabilities)
+                            && !authorization.digest().startsWith("lite:")) {
+                        authorization = new BackendProtocol.Authorized(authorization.headers(), "lite:" + authorization.digest());
+                    }
                 }
                 protocol.bind(row, call, authorization, settings.sinkRef(), receipt(command,
                     new ReceiptPayload.Accepted(ReceiptPayload.AcceptedBy.AGENT)));
@@ -655,7 +659,11 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                 var svc = expectedService(row.serviceRef());
                 if(row.commandType()==CommandType.INTERACTION_RESPOND)return protocol.lookupInteraction(svc,target,row,call,dispatches);
                 if(row.commandType()==CommandType.SESSION_RESUME)return protocol.lookupResume(svc,target,row,call,dispatches);
-                if (protocol.isLite(svc, protocol.rawCapabilities(svc))) {
+                String origDigest = protocol.dispatchDigest(row.operationRef(), call);
+                boolean wasLite = origDigest != null
+                    ? origDigest.startsWith("lite:")
+                    : protocol.isLite(svc, protocol.rawCapabilities(svc));
+                if (wasLite) {
                     return protocol.lookupLite(svc, target, row, call, dispatches);
                 }
                 return protocol.lookup(svc, row, call, dispatches);

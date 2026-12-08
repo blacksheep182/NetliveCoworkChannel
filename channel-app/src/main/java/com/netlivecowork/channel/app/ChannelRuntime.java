@@ -63,13 +63,17 @@ public final class ChannelRuntime implements AutoCloseable {
                 var n = com.netlivecowork.channel.contract.json.Json.read(raw);
                 String serviceRef = n.path("serviceRef").asText("");
                 String deviceRef = n.path("deviceRef").asText("");
+                String uid = n.path("uid").asText("");
                 String backendId = n.path("backendId").asText("netlivecowork-desktop");
                 String clientId = n.path("clientId").asText(serviceRef);
                 if (serviceRef.isBlank() || deviceRef.isBlank()) continue;
+                var principals = uid.isBlank()
+                    ? List.<ChannelProperties.Principal>of()
+                    : List.of(new ChannelProperties.Principal("user-" + uid, "w3", uid, null));
                 identities.registerDynamicService(new ChannelProperties.Service(
                     serviceRef, n.path("label").asText(serviceRef), "", "CONNECTOR",
                     "db:" + serviceRef, true, backendId, clientId,
-                    "tenant-local", "workspace-local", "w3-desktop-session", List.of(), deviceRef));
+                    "tenant-local", "workspace-local", "w3-desktop-session", principals, deviceRef));
             } catch (RuntimeException ignored) {
                 // Skip malformed legacy rows safely.
             }
@@ -109,6 +113,12 @@ public final class ChannelRuntime implements AutoCloseable {
             : "";
         String serviceRef = "svc-desktop-" + safeUid + "-" + uidHash + suffix;
         String deviceRef = "dev-" + safeUid + "-" + uidHash + suffix;
+        String legacyDeviceRef = "dev-" + safeUid + suffix;
+        if (l3.devices().revoked(legacyDeviceRef)) {
+            throw new com.netlivecowork.channel.contract.ChannelContractException(
+                com.netlivecowork.channel.contract.ChannelErrorCode.PERMISSION_DENIED,
+                "This device was revoked by an administrator");
+        }
         String effectiveBackendId = (backendId != null && !backendId.isBlank() && backendId.length() <= 64)
             ? backendId.trim() : "netlivecowork-desktop";
 
@@ -151,7 +161,9 @@ public final class ChannelRuntime implements AutoCloseable {
         identities.registerDynamicService(new ChannelProperties.Service(
             serviceRef, "CoWork Desktop (" + canonicalUid + ")", "", "CONNECTOR",
             "db:" + serviceRef, true, effectiveBackendId, serviceRef,
-            "tenant-local", "workspace-local", "w3-desktop-session", List.of(), deviceRef));
+            "tenant-local", "workspace-local", "w3-desktop-session",
+            List.of(new ChannelProperties.Principal("user-" + canonicalUid, "w3", canonicalUid, null)),
+            deviceRef));
 
         var cred = l3.devices().autoEnroll(serviceRef, deviceRef, properties.tenantRef(), properties.workspaceRef());
         return com.netlivecowork.channel.contract.json.Json.obj()

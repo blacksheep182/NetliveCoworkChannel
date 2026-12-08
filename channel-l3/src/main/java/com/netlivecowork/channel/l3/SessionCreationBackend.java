@@ -139,12 +139,23 @@ final class SessionCreationBackend {
             } else {
                 var id = identities.catalogIdentity(call, chosen.service().serviceRef());
                 String subject = id != null ? id.subject() : call.principalRef();
-                var lookup = protocol.lite().lookupReceipt(chosen.service(), key, "session.create", subject, null, 1L);
+                Long savedEpoch = db.queryOne("SELECT resource_epoch FROM backend_session_creations WHERE request_key=?",
+                    r -> { long v = r.getLong(1); return r.wasNull() ? null : v; }, key);
+                long lookupEpoch = (savedEpoch != null && savedEpoch > 0) ? savedEpoch : 0L;
+                if (lookupEpoch <= 0L) {
+                    try {
+                        lookupEpoch = protocol.lite().listAllowed(chosen.service()).resourceEpoch();
+                    } catch (RuntimeException ignored) {
+                        lookupEpoch = 1L;
+                    }
+                }
+                if (lookupEpoch <= 0L) lookupEpoch = 1L;
+                var lookup = protocol.lite().lookupReceipt(chosen.service(), key, "session.create", subject, null, lookupEpoch);
                 if (!"accepted".equals(lookup.status()) && !"applied".equals(lookup.status())) {
                     throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN, "创建结果尚未确认；请核对原请求。");
                 }
                 session = lookup.sessionId();
-                epoch = lookup.raw().path("resource_epoch").asLong(1L);
+                epoch = lookup.raw().path("resource_epoch").asLong(lookupEpoch);
             }
             if (session == null || session.isBlank()) {
                 throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN, "Invalid original creation evidence");
@@ -156,9 +167,13 @@ final class SessionCreationBackend {
             var ownership = protocol.facts(chosen.service(), registration);
             if (!call.principalRef().equals(ownership.ownerPrincipalRef()))
                 throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Created session owner does not match the actual caller");
-            registry.upsertTarget(registration);
-            db.update("UPDATE backend_session_creations SET target_ref=COALESCE(target_ref,?), operation_ref=COALESCE(operation_ref,?), resource_epoch=COALESCE(resource_epoch,?) WHERE request_key=?",
-                target, request, epoch, key);
+            long finalEpoch = epoch;
+            db.tx(c -> {
+                db.update("UPDATE backend_session_creations SET target_ref=COALESCE(target_ref,?), operation_ref=COALESCE(operation_ref,?), resource_epoch=COALESCE(resource_epoch,?) WHERE request_key=?",
+                    target, request, finalEpoch, key);
+                registry.upsertTarget(registration);
+                return null;
+            });
             return new SessionCreation.Created(new SessionSummary(target, title, null, true, null, chosen.summary()), ownership);
         }
         var body=Json.obj().put("request_key",key).put("workspace_id",chosen.id()).put("user_prompt",prompt);

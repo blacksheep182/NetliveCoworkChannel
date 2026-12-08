@@ -295,11 +295,54 @@ public final class L2Schema {
                 """);
         }
         if (tableExists(db, "l2_personal_creation_access")) {
+            Long migratedCreation = db.queryOne(
+                "SELECT num_val FROM l2_kv_store WHERE kind='MIGRATION' AND k1='legacy_creation_access_v1' AND k2='' AND k3=''",
+                rs -> rs.getLong(1));
+            if (migratedCreation == null) {
+                db.update("""
+                    INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                    SELECT 'ACCESS', tenant_ref || char(0) || workspace_ref, principal_ref, '', 0, creation_refs, '[]', NULL
+                    FROM l2_personal_creation_access WHERE true
+                    ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET meta=excluded.meta WHERE l2_kv_store.meta='[]'
+                    """);
+                db.update("""
+                    INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                    VALUES('MIGRATION', 'legacy_creation_access_v1', '', '', 1, NULL, '{}', NULL)
+                    """);
+            }
+        }
+        Long rotatedRelay = db.queryOne(
+            "SELECT num_val FROM l2_kv_store WHERE kind='MIGRATION' AND k1='rotate_managed_relay_v2' AND k2='' AND k3=''",
+            rs -> rs.getLong(1));
+        if (rotatedRelay == null) {
+            db.query("SELECT k1, k2, k3, payload FROM l2_kv_store WHERE kind='MANAGED_ENTRY'", rs -> {
+                String k1 = rs.getString(1), k2 = rs.getString(2), k3 = rs.getString(3), raw = rs.getString(4);
+                var node = (com.fasterxml.jackson.databind.node.ObjectNode) com.netlivecowork.channel.contract.json.Json.read(raw);
+                if (!node.path("directBrowserV2").asBoolean(false)) {
+                    String newRelay = java.util.HexFormat.of().formatHex(java.security.SecureRandom.getSeed(32));
+                    String newDigest = com.netlivecowork.channel.infra.Digests.sha256(newRelay);
+                    String entryRef = node.path("entryRef").asText("");
+                    node.put("relayToken", newRelay).put("directBrowserV2", true);
+                    db.update("UPDATE l2_kv_store SET payload=? WHERE kind='MANAGED_ENTRY' AND k1=? AND k2=? AND k3=?",
+                        com.netlivecowork.channel.contract.json.Json.write(node), k1, k2, k3);
+                    if (!entryRef.isBlank()) {
+                        String settingsRaw = db.queryOne("SELECT settings FROM l2_entries WHERE entry_ref=?",
+                            r -> r.getString(1), entryRef);
+                        if (settingsRaw != null && !settingsRaw.isBlank()) {
+                            var settings = (com.fasterxml.jackson.databind.node.ObjectNode)
+                                com.netlivecowork.channel.contract.json.Json.read(settingsRaw);
+                            settings.put("hostRelayDigest", newDigest);
+                            db.update("UPDATE l2_entries SET settings=? WHERE entry_ref=?",
+                                com.netlivecowork.channel.contract.json.Json.write(settings), entryRef);
+                        }
+                    }
+                    db.update("DELETE FROM l2_kv_store WHERE kind='ENTRY_BROWSER' AND k1=? AND k2=?", k1, k3);
+                }
+                return null;
+            });
             db.update("""
-                INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
-                SELECT 'ACCESS', tenant_ref || char(0) || workspace_ref, principal_ref, '', 0, creation_refs, '[]', NULL
-                FROM l2_personal_creation_access WHERE true
-                ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET meta=excluded.meta
+                INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                VALUES('MIGRATION', 'rotate_managed_relay_v2', '', '', 1, NULL, '{}', NULL)
                 """);
         }
         if (tableExists(db, "l2_interaction_actions")) {

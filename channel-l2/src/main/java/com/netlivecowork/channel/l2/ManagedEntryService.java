@@ -83,7 +83,8 @@ final class ManagedEntryService {
             ObjectNode payload = Json.obj()
                 .put("entryRef", created.entryRef())
                 .put("permissionRef", created.permissionRef())
-                .put("relayToken", created.relayToken());
+                .put("relayToken", created.relayToken())
+                .put("directBrowserV2", true);
             db.update("""
                 INSERT INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
                 VALUES('MANAGED_ENTRY', ?, ?, ?, ?, ?, ?, NULL)
@@ -342,6 +343,15 @@ final class ManagedEntryService {
                 .put("token", browserToken)
                 .put("kind", kind);
         });
+    }
+
+    /** Returns true if entryRef belongs to a Channel-managed browser entry. */
+    boolean isManagedEntry(String entryRef) {
+        if (entryRef == null || entryRef.isBlank()) return false;
+        for (String payload : db.query("SELECT payload FROM l2_kv_store WHERE kind='MANAGED_ENTRY'", rs -> rs.getString(1))) {
+            if (entryRef.equals(Json.read(payload).path("entryRef").asText(""))) return true;
+        }
+        return false;
     }
 
     /** Resolve an active, non-expired direct browser token into its internal relay token for WebController. */

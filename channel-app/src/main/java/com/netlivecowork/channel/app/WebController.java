@@ -287,6 +287,7 @@ final class WebController {
         if (raw != null && raw.length() == 43) {
             String relay = runtime.l2().resolveManagedBrowserToken(entryRef, raw);
             if (relay != null) return relay;
+            if (runtime.l2().isManagedEntry(entryRef)) throw new SecurityException();
         }
         return raw;
     }

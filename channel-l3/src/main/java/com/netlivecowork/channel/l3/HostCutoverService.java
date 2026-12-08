@@ -37,10 +37,12 @@ public final class HostCutoverService {
 
     public DrainSummary drainStatus(String serviceRef) {
         String mode = lite.protocolMode(serviceRef);
+        String now = java.time.Instant.now().toString();
         Long inFlight = db.queryOne("""
             SELECT COUNT(*) FROM dispatches
-            WHERE service_ref=? AND phase IN ('REGISTERED', 'QUEUED', 'DISPATCHING')
-            """, rs -> rs.getLong(1), serviceRef);
+            WHERE service_ref=? AND (phase IN ('REGISTERED', 'QUEUED', 'DISPATCHING')
+              OR (phase='SENT_UNKNOWN' AND lease_until IS NOT NULL AND lease_until > ?))
+            """, rs -> rs.getLong(1), serviceRef, now);
         List<String> unknownKeys = db.query("""
             SELECT request_key FROM dispatches
             WHERE service_ref=? AND phase='SENT_UNKNOWN'
@@ -65,7 +67,7 @@ public final class HostCutoverService {
     /** Atomically roll back a single Host to L3_V1 while preserving all SENT_UNKNOWN dispatches and cursors. */
     public DrainSummary rollbackToV1(String serviceRef) {
         return db.tx(c -> {
-            lite.setProtocolMode(serviceRef, L3LiteClient.MODE_V1);
+            lite.setProtocolMode(serviceRef, L3LiteClient.MODE_V1_ROLLED_BACK);
             return drainStatus(serviceRef);
         });
     }

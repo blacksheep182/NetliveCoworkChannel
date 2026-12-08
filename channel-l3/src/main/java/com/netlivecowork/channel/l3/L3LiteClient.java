@@ -24,6 +24,7 @@ import java.util.Map;
  */
 public final class L3LiteClient {
     public static final String MODE_V1 = "L3_V1";
+    public static final String MODE_V1_ROLLED_BACK = "L3_V1_ROLLED_BACK";
     public static final String MODE_LITE_V2 = "L3_LITE_V2";
     static final String LITE_FEATURE = "l3-lite-v2";
 
@@ -126,9 +127,15 @@ public final class L3LiteClient {
         return MODE_LITE_V2.equals(protocolMode(serviceRef));
     }
 
+    public boolean isRolledBackToV1(String serviceRef) {
+        String mode = db.queryOne("SELECT protocol_mode FROM backend_services WHERE service_ref=?",
+            rs -> rs.getString(1), serviceRef);
+        return MODE_V1_ROLLED_BACK.equals(mode);
+    }
+
     /** Switch a single Host (service_ref) between L3_V1 and L3_LITE_V2 atomically (enables instant rollback). */
     public void setProtocolMode(String serviceRef, String mode) {
-        if (!MODE_V1.equals(mode) && !MODE_LITE_V2.equals(mode)) {
+        if (!MODE_V1.equals(mode) && !MODE_V1_ROLLED_BACK.equals(mode) && !MODE_LITE_V2.equals(mode)) {
             throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Unsupported protocol mode: " + mode);
         }
         int updated = db.update("UPDATE backend_services SET protocol_mode=?, updated_at=? WHERE service_ref=?",
@@ -455,11 +462,11 @@ public final class L3LiteClient {
         return new EventPullResult(false, ingested, nextCursor, body.path("has_more").asBoolean(false));
     }
 
-    /** Calibrate a GAP cursor using the Host's current session detail cursor so polling does not stall permanently. */
+    /** Calibrate a gapped cursor using the Host's current session detail cursor so polling does not stall permanently. */
     public boolean reconcileGapIfNeeded(BackendService service, TargetRegistration target)
             throws IOException, InterruptedException {
         var cursorState = cursors.load(service.serviceRef(), target.sessionId(), target.resourceEpoch());
-        if (!"GAP".equals(cursorState.gapState())) {
+        if ("OK".equals(cursorState.gapState())) {
             return false;
         }
         var detail = sessionDetail(service, target);
@@ -469,7 +476,7 @@ public final class L3LiteClient {
         }
         String finalCursor = calibrated;
         db.tx(c -> {
-            cursors.advanceInTx(service.serviceRef(), target.sessionId(), target.resourceEpoch(), finalCursor);
+            cursors.clearGap(service.serviceRef(), target.sessionId(), target.resourceEpoch(), finalCursor);
             return null;
         });
         return true;

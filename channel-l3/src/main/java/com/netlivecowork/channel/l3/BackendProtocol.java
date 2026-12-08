@@ -42,7 +42,19 @@ final class BackendProtocol {
         return fresh;
     }
     boolean isLite(BackendService service, JsonNode rawCaps) {
-        return lite != null && lite.isLiteEnabled(service.serviceRef());
+        if (lite == null) return false;
+        if (lite.isLiteEnabled(service.serviceRef())) return true;
+        if (!lite.isRolledBackToV1(service.serviceRef()) && L3LiteClient.isLiteCapabilities(rawCaps)) {
+            try {
+                lite.setProtocolMode(service.serviceRef(), L3LiteClient.MODE_LITE_V2);
+            } catch (RuntimeException ignored) { /* Service may not be in DB in unit tests */ }
+            return true;
+        }
+        return false;
+    }
+
+    String dispatchDigest(String operationRef, TrustedCall call) {
+        return binding(operationRef, call, "request_digest");
     }
     JsonNode capabilities(BackendService service) throws IOException, InterruptedException {
         return validateV1Capabilities(service, rawCapabilities(service));
@@ -364,6 +376,17 @@ final class BackendProtocol {
         String subject = owner.ownerSubject();
         var looked = lite.lookupReceipt(service, row.requestKey(), "message.submit", subject,
             row.sessionId(), row.resourceEpoch());
+        JsonNode raw = looked.raw();
+        require(row.requestKey().equals(Json.text(raw, "request_key"))
+            && "message.submit".equals(Json.text(raw, "action"))
+            && row.resourceEpoch() == Json.reqLong(raw, "resource_epoch"),
+            "Message receipt binding changed");
+        if ("unknown".equals(looked.status())) {
+            return unknown(row.operationRef());
+        }
+        require(row.sessionId().equals(Json.text(raw, "session_id"))
+            && subject.equals(Json.text(raw, "principal")),
+            "Message receipt owner or session changed");
         if ("accepted".equals(looked.status()) || "applied".equals(looked.status())) {
             String stored = binding(row.operationRef(), call, "accepted_receipt");
             if (stored == null) return unknown(row.operationRef());
@@ -374,7 +397,9 @@ final class BackendProtocol {
         if ("rejected".equals(looked.status())) {
             String stored = binding(row.operationRef(), call, "accepted_receipt");
             if (stored == null) return unknown(row.operationRef());
-            ChannelError rejected = ChannelErrorCode.INVALID_ARGUMENT.error("Backend rejected the original request");
+            JsonNode errNode = raw.path("receipt").path("error");
+            ChannelError rejected = errNode.isObject() ? rejectionError(errNode)
+                : ChannelErrorCode.INVALID_ARGUMENT.error("Backend rejected the original request");
             ReceiptPacket original = ReceiptCodec.decode(stored);
             ReceiptPacket receipt = new ReceiptPacket(original.version(),
                 com.netlivecowork.channel.infra.Ids.next("receipt"), clock.instant(), original.correlation(),
