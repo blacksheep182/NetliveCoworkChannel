@@ -107,10 +107,17 @@ final class SessionCreationBackend {
         boolean send=false;
         if(original==null) {
             if(lookupOnly)throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,"No backend dispatch is confirmed; do not resend the creation request");
+            Long pinnedEpoch = null;
+            if (liteMode) {
+                try {
+                    long ep = protocol.lite().listAllowed(chosen.service()).resourceEpoch();
+                    if (ep > 0L) pinnedEpoch = ep;
+                } catch (RuntimeException ignored) { /* Fallback to 1L on retry if unavailable */ }
+            }
             send = db.update("""
-                INSERT INTO backend_session_creations(request_key,service_ref,workspace_id,workspace_ref,digest)
-                VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING
-                """, key, chosen.service().serviceRef(), chosen.id(), workspace, digest) == 1;
+                INSERT INTO backend_session_creations(request_key,service_ref,workspace_id,workspace_ref,digest,resource_epoch)
+                VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING
+                """, key, chosen.service().serviceRef(), chosen.id(), workspace, digest, pinnedEpoch) == 1;
         }
         var pinned=db.queryOne("SELECT service_ref,workspace_id,workspace_ref,digest FROM backend_session_creations WHERE request_key=?",r->List.of(r.getString(1),r.getString(2),r.getString(3),r.getString(4)),key);
         if(pinned==null || !pinned.equals(List.of(chosen.service().serviceRef(),chosen.id(),workspace,digest)))

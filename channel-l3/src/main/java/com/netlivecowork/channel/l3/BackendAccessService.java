@@ -660,9 +660,13 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                 if(row.commandType()==CommandType.INTERACTION_RESPOND)return protocol.lookupInteraction(svc,target,row,call,dispatches);
                 if(row.commandType()==CommandType.SESSION_RESUME)return protocol.lookupResume(svc,target,row,call,dispatches);
                 String origDigest = protocol.dispatchDigest(row.operationRef(), call);
-                boolean wasLite = origDigest != null
-                    ? origDigest.startsWith("lite:")
-                    : protocol.isLite(svc, protocol.rawCapabilities(svc));
+                boolean wasLite;
+                if (origDigest != null && origDigest.startsWith("lite:")) {
+                    wasLite = true;
+                } else {
+                    var rawCaps = protocol.rawCapabilities(svc);
+                    wasLite = protocol.isLite(svc, rawCaps) && L3LiteClient.isLiteCapabilities(rawCaps);
+                }
                 if (wasLite) {
                     return protocol.lookupLite(svc, target, row, call, dispatches);
                 }

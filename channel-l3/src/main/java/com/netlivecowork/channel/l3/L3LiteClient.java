@@ -462,7 +462,7 @@ public final class L3LiteClient {
         return new EventPullResult(false, ingested, nextCursor, body.path("has_more").asBoolean(false));
     }
 
-    /** Calibrate a gapped cursor using the Host's current session detail cursor so polling does not stall permanently. */
+    /** Calibrate a gapped cursor to the Host's earliest retained event boundary so retained events are not skipped. */
     public boolean reconcileGapIfNeeded(BackendService service, TargetRegistration target)
             throws IOException, InterruptedException {
         var cursorState = cursors.load(service.serviceRef(), target.sessionId(), target.resourceEpoch());
@@ -470,9 +470,17 @@ public final class L3LiteClient {
             return false;
         }
         var detail = sessionDetail(service, target);
-        String calibrated = detail.raw().path("history_cursor").asText("");
-        if (calibrated.isBlank() || !calibrated.matches("d:\\d+")) {
-            calibrated = "d:" + Math.max(0L, detail.revision() - 1L);
+        String earliest = detail.raw().path("earliest_cursor").asText("");
+        if ((earliest.isBlank() || !earliest.matches("d:\\d+")) && cursorState.gapDetail() != null) {
+            var m = java.util.regex.Pattern.compile("earliest retained cursor (d:\\d+)").matcher(cursorState.gapDetail());
+            if (m.find()) {
+                earliest = m.group(1);
+            }
+        }
+        String calibrated = "d:0";
+        if (earliest.matches("d:\\d+")) {
+            long seq = Long.parseLong(earliest.substring(2));
+            calibrated = "d:" + Math.max(0L, seq - 1L);
         }
         String finalCursor = calibrated;
         db.tx(c -> {

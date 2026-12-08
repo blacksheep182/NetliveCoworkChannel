@@ -69,7 +69,7 @@ public final class ChannelRuntime implements AutoCloseable {
                 if (serviceRef.isBlank() || deviceRef.isBlank()) continue;
                 var principals = uid.isBlank()
                     ? List.<ChannelProperties.Principal>of()
-                    : List.of(new ChannelProperties.Principal("user-" + uid, "w3", uid, null));
+                    : List.of(new ChannelProperties.Principal("user-" + uid, "w3", uid, "desktop-runtime"));
                 identities.registerDynamicService(new ChannelProperties.Service(
                     serviceRef, n.path("label").asText(serviceRef), "", "CONNECTOR",
                     "db:" + serviceRef, true, backendId, clientId,
@@ -106,15 +106,17 @@ public final class ChannelRuntime implements AutoCloseable {
         }
         String canonicalUid = uid.trim();
         String uidHash = com.netlivecowork.channel.infra.Digests.sha256(canonicalUid).substring(0, 8);
-        String safeUid = canonicalUid.replaceAll("[^A-Za-z0-9._-]", "-");
-        if (safeUid.length() > 32) safeUid = safeUid.substring(0, 32);
+        String rawSafeUid = canonicalUid.replaceAll("[^A-Za-z0-9._-]", "-");
+        String safeUid = rawSafeUid.length() > 32 ? rawSafeUid.substring(0, 32) : rawSafeUid;
         String suffix = (installId != null && !installId.isBlank())
             ? "-" + com.netlivecowork.channel.infra.Digests.sha256(installId.trim()).substring(0, 8)
             : "";
         String serviceRef = "svc-desktop-" + safeUid + "-" + uidHash + suffix;
         String deviceRef = "dev-" + safeUid + "-" + uidHash + suffix;
         String legacyDeviceRef = "dev-" + safeUid + suffix;
-        if (l3.devices().revoked(legacyDeviceRef)) {
+        String rawLegacyDeviceRef = "dev-" + rawSafeUid + suffix;
+        if (l3.devices().revoked(legacyDeviceRef)
+                || (!rawLegacyDeviceRef.equals(legacyDeviceRef) && l3.devices().revoked(rawLegacyDeviceRef))) {
             throw new com.netlivecowork.channel.contract.ChannelContractException(
                 com.netlivecowork.channel.contract.ChannelErrorCode.PERMISSION_DENIED,
                 "This device was revoked by an administrator");
@@ -162,7 +164,7 @@ public final class ChannelRuntime implements AutoCloseable {
             serviceRef, "CoWork Desktop (" + canonicalUid + ")", "", "CONNECTOR",
             "db:" + serviceRef, true, effectiveBackendId, serviceRef,
             "tenant-local", "workspace-local", "w3-desktop-session",
-            List.of(new ChannelProperties.Principal("user-" + canonicalUid, "w3", canonicalUid, null)),
+            List.of(new ChannelProperties.Principal("user-" + canonicalUid, "w3", canonicalUid, "desktop-runtime")),
             deviceRef));
 
         var cred = l3.devices().autoEnroll(serviceRef, deviceRef, properties.tenantRef(), properties.workspaceRef());

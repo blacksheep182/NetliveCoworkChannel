@@ -218,6 +218,7 @@ public final class L2Schema {
                 createInbox(db);
                 ensureColumns(db);
                 db.ddl(INDEXES);
+                rotateManagedRelayV2(db);
                 return null;
             });
             return;
@@ -227,6 +228,7 @@ public final class L2Schema {
         ensureColumns(db);
         db.ddl(INDEXES);
         migrateLegacy(db);
+        rotateManagedRelayV2(db);
         if (db.userVersion() < 3) {
             db.setUserVersion(3);
         }
@@ -279,42 +281,12 @@ public final class L2Schema {
         }
     }
 
-    private static void migrateLegacy(Db db) {
-        if (tableExists(db, "l2_delivery_modes")) {
-            db.update("""
-                UPDATE l2_outbox SET handover=COALESCE(handover,
-                  (SELECT handover FROM l2_delivery_modes m WHERE m.delivery_id=l2_outbox.delivery_id))
-                WHERE EXISTS(SELECT 1 FROM l2_delivery_modes m WHERE m.delivery_id=l2_outbox.delivery_id)
-                """);
-        }
-        if (tableExists(db, "l2_personal_session_access")) {
-            db.update("""
-                INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
-                SELECT 'ACCESS', tenant_ref || char(0) || workspace_ref, principal_ref, '', revision, '[]', target_refs, NULL
-                FROM l2_personal_session_access
-                """);
-        }
-        if (tableExists(db, "l2_personal_creation_access")) {
-            Long migratedCreation = db.queryOne(
-                "SELECT num_val FROM l2_kv_store WHERE kind='MIGRATION' AND k1='legacy_creation_access_v1' AND k2='' AND k3=''",
+    private static void rotateManagedRelayV2(Db db) {
+        db.tx(c -> {
+            Long rotatedRelay = db.queryOne(
+                "SELECT num_val FROM l2_kv_store WHERE kind='MIGRATION' AND k1='rotate_managed_relay_v2' AND k2='' AND k3=''",
                 rs -> rs.getLong(1));
-            if (migratedCreation == null) {
-                db.update("""
-                    INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
-                    SELECT 'ACCESS', tenant_ref || char(0) || workspace_ref, principal_ref, '', 0, creation_refs, '[]', NULL
-                    FROM l2_personal_creation_access WHERE true
-                    ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET meta=excluded.meta WHERE l2_kv_store.meta='[]'
-                    """);
-                db.update("""
-                    INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
-                    VALUES('MIGRATION', 'legacy_creation_access_v1', '', '', 1, NULL, '{}', NULL)
-                    """);
-            }
-        }
-        Long rotatedRelay = db.queryOne(
-            "SELECT num_val FROM l2_kv_store WHERE kind='MIGRATION' AND k1='rotate_managed_relay_v2' AND k2='' AND k3=''",
-            rs -> rs.getLong(1));
-        if (rotatedRelay == null) {
+            if (rotatedRelay != null) return null;
             db.query("SELECT k1, k2, k3, payload FROM l2_kv_store WHERE kind='MANAGED_ENTRY'", rs -> {
                 String k1 = rs.getString(1), k2 = rs.getString(2), k3 = rs.getString(3), raw = rs.getString(4);
                 var node = (com.fasterxml.jackson.databind.node.ObjectNode) com.netlivecowork.channel.contract.json.Json.read(raw);
@@ -341,9 +313,50 @@ public final class L2Schema {
                 return null;
             });
             db.update("""
-                INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
                 VALUES('MIGRATION', 'rotate_managed_relay_v2', '', '', 1, NULL, '{}', NULL)
+                ON CONFLICT(kind,k1,k2,k3) DO NOTHING
                 """);
+            return null;
+        });
+    }
+
+    private static void migrateLegacy(Db db) {
+        if (tableExists(db, "l2_delivery_modes")) {
+            db.update("""
+                UPDATE l2_outbox SET handover=COALESCE(handover,
+                  (SELECT handover FROM l2_delivery_modes m WHERE m.delivery_id=l2_outbox.delivery_id))
+                WHERE EXISTS(SELECT 1 FROM l2_delivery_modes m WHERE m.delivery_id=l2_outbox.delivery_id)
+                """);
+        }
+        Long preExistingAccess = db.queryOne(
+            "SELECT COUNT(*) FROM l2_kv_store WHERE kind='ACCESS'", rs -> rs.getLong(1));
+        boolean hadAccessBefore = preExistingAccess != null && preExistingAccess > 0L;
+        if (tableExists(db, "l2_personal_session_access")) {
+            db.update("""
+                INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                SELECT 'ACCESS', tenant_ref || char(0) || workspace_ref, principal_ref, '', revision, '[]', target_refs, NULL
+                FROM l2_personal_session_access
+                """);
+        }
+        if (tableExists(db, "l2_personal_creation_access")) {
+            Long migratedCreation = db.queryOne(
+                "SELECT num_val FROM l2_kv_store WHERE kind='MIGRATION' AND k1='legacy_creation_access_v1' AND k2='' AND k3=''",
+                rs -> rs.getLong(1));
+            if (migratedCreation == null) {
+                if (!hadAccessBefore) {
+                    db.update("""
+                        INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                        SELECT 'ACCESS', tenant_ref || char(0) || workspace_ref, principal_ref, '', 0, creation_refs, '[]', NULL
+                        FROM l2_personal_creation_access WHERE true
+                        ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET meta=excluded.meta WHERE l2_kv_store.meta='[]'
+                        """);
+                }
+                db.update("""
+                    INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                    VALUES('MIGRATION', 'legacy_creation_access_v1', '', '', 1, NULL, '{}', NULL)
+                    """);
+            }
         }
         if (tableExists(db, "l2_interaction_actions")) {
             db.query("""

@@ -61,7 +61,8 @@ public final class BackendRegistry {
               workspace_ref=excluded.workspace_ref, label=excluded.label, base_url=excluded.base_url,
               access_type=excluded.access_type, credential_ref=excluded.credential_ref,
               enabled=excluded.enabled, updated_at=excluded.updated_at, device_ref=excluded.device_ref,
-              protocol_mode='L3_LITE_V2'
+              protocol_mode=CASE WHEN backend_services.protocol_mode='L3_V1_ROLLED_BACK'
+                THEN 'L3_V1_ROLLED_BACK' ELSE 'L3_LITE_V2' END
             """,
             service.serviceRef(), service.tenantRef(), service.workspaceRef(), service.label(),
             "", service.accessType().name(), service.credentialRef(), service.enabled(),

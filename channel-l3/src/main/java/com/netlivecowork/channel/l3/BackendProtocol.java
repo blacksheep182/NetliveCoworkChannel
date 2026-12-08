@@ -45,6 +45,15 @@ final class BackendProtocol {
         if (lite == null) return false;
         if (lite.isLiteEnabled(service.serviceRef())) return true;
         if (!lite.isRolledBackToV1(service.serviceRef()) && L3LiteClient.isLiteCapabilities(rawCaps)) {
+            Long inFlight = db.queryOne("""
+                SELECT COUNT(*) FROM dispatches
+                WHERE service_ref=? AND (phase IN ('REGISTERED', 'QUEUED', 'DISPATCHING')
+                  OR (phase='SENT_UNKNOWN' AND lease_until IS NOT NULL AND lease_until > ?))
+                """, rs -> rs.getLong(1), service.serviceRef(), clock.instant().toString());
+            if (inFlight != null && inFlight > 0L) {
+                throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT,
+                    "In-flight legacy dispatches must drain before auto-switching " + service.serviceRef() + " to L3_LITE_V2");
+            }
             try {
                 lite.setProtocolMode(service.serviceRef(), L3LiteClient.MODE_LITE_V2);
             } catch (RuntimeException ignored) { /* Service may not be in DB in unit tests */ }
@@ -115,7 +124,7 @@ final class BackendProtocol {
         return new SessionCreationBackend(db,clock,client,identities,registry,this,sink);
     }
     SessionWorkspace workspace(BackendService service,String id,String label,boolean canCreate) {
-        if(!id.matches("ws-[a-f0-9]{32}"))throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid workspace identity");
+        if(!id.matches("ws-[a-f0-9]{32}") && !id.matches("ws_[a-f0-9]{24}"))throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid workspace identity");
         String ref="sws-"+com.netlivecowork.channel.infra.Digests.sha256(service.serviceRef()+"\u0000"+registration(service).backendId()+"\u0000"+id);
         return new SessionWorkspace(ref,label,canCreate);
     }
@@ -388,6 +397,13 @@ final class BackendProtocol {
             && subject.equals(Json.text(raw, "principal")),
             "Message receipt owner or session changed");
         if ("accepted".equals(looked.status()) || "applied".equals(looked.status())) {
+            JsonNode nativeReceipt = Json.obj(raw, "receipt");
+            require(("channel:" + row.requestKey()).equals(Json.text(nativeReceipt, "request_id"))
+                && "message.submit".equals(Json.text(nativeReceipt, "action"))
+                && row.sessionId().equals(Json.text(nativeReceipt, "session_id"))
+                && subject.equals(Json.text(nativeReceipt, "owner"))
+                && java.util.Set.of("accepted", "applied").contains(Json.text(nativeReceipt, "state")),
+                "Native message receipt is missing or mismatched");
             String stored = binding(row.operationRef(), call, "accepted_receipt");
             if (stored == null) return unknown(row.operationRef());
             ReceiptPacket receipt = ReceiptCodec.decode(stored);
