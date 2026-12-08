@@ -2,6 +2,7 @@ package com.netlivecowork.channel.l3;
 
 import com.netlivecowork.channel.contract.*;
 import com.netlivecowork.channel.contract.json.Json;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.netlivecowork.channel.infra.Db;
 import com.netlivecowork.channel.infra.Digests;
 import java.io.IOException;
@@ -17,7 +18,9 @@ final class SessionCreationBackend {
                            BackendRegistry registry,BackendProtocol protocol,String sink) {
         this.db=db;this.clock=clock;this.client=client;this.identities=identities;this.registry=registry;this.protocol=protocol;this.sink=sink;
     }
-    private record Workspace(BackendService service,String id,SessionWorkspace summary,long resourceEpoch) {}
+    private record Workspace(BackendService service,String id,SessionWorkspace summary,long resourceEpoch,JsonNode capabilities) {}
+    // Only a routing hint. The chosen service must still authorize the workspace on every call.
+    private final Map<String,Set<String>> workspaceRefs = new java.util.concurrent.ConcurrentHashMap<>();
     private Map<String,String> headers(BackendService service,TrustedCall call) {
         var identity=identities.catalogIdentity(call,service.serviceRef());
         if(identity==null || identity.validUntil()==null || !identity.validUntil().isAfter(clock.instant())
@@ -32,37 +35,69 @@ final class SessionCreationBackend {
         var result=new ArrayList<Workspace>();
         for(var service:registry.services(call.tenantRef(),call.workspaceRef())) {
             if (serviceRef != null && !serviceRef.equals(service.serviceRef())) continue;
-            if(!service.enabled() || identities.catalogIdentity(call,service.serviceRef())==null)continue;
-            var rawCaps=protocol.rawCapabilities(service);
-            if(protocol.isLite(service, rawCaps)) {
-                var lite=protocol.lite();
-                var caps=lite.parseCapabilities(rawCaps);
-                if(!protocol.registration(service).backendId().equals(caps.backendId()) || !caps.sessionCreate()) continue;
-                var allowed=lite.listAllowed(service);
-                if(!protocol.registration(service).backendId().equals(allowed.backendId()))
-                    throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid creation workspace catalog");
-                var seen=new HashSet<String>();
-                for(var ws:allowed.workspaces()) {
-                    String id=ws.workspaceId();
-                    if((!id.matches("ws-[a-f0-9]{32}") && !id.matches("ws_[a-f0-9]{24}")) || !seen.add(id))
-                        throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid workspace identity");
-                    result.add(new Workspace(service,id,protocol.workspace(service,id,ws.label(),true),allowed.resourceEpoch()));
-                }
-                continue;
-            }
-            if(!protocol.validateV1Capabilities(service, rawCaps).path("features").path("session_create").asBoolean(false))continue;
-            var body=BackendProtocol.successful(client.exchange(service,"GET",BackendProtocol.PREFIX+"/creation-workspaces",null,headers(service,call)));
-            Json.onlyFields(body,"backend_id","items");
-            if(!protocol.registration(service).backendId().equals(Json.text(body,"backend_id")) || !body.path("items").isArray() || body.path("items").size()>200)
-                throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid creation workspace catalog");
-            var seen=new HashSet<String>();
-            for(var item:body.path("items")) {
-                Json.onlyFields(item,"workspace_id","label");String id=Json.text(item,"workspace_id");
-                if(!id.matches("ws-[a-f0-9]{32}") || !seen.add(id))throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid workspace identity");
-                result.add(new Workspace(service,id,protocol.workspace(service,id,Json.text(item,"label"),true),0L));
-            }
+            var items=catalogOn(call,service,null);
+            workspaceRefs.put(service.serviceRef(),items.stream().map(w->w.summary().sessionWorkspaceRef()).collect(java.util.stream.Collectors.toUnmodifiableSet()));
+            result.addAll(items);
         }
         return List.copyOf(result);
+    }
+    private List<Workspace> catalogOn(TrustedCall call, BackendService service, Boolean originalLite) throws IOException,InterruptedException {
+        var result=new ArrayList<Workspace>();
+        if(!service.enabled() || identities.catalogIdentity(call,service.serviceRef())==null)return List.of();
+        if (originalLite==null && protocol.lite()!=null && protocol.lite().isLiteEnabled(service.serviceRef()))
+            originalLite=true;
+        var rawCaps=originalLite==null ? protocol.rawCapabilities(service) : protocol.originalCapabilities(service,originalLite);
+        if(originalLite==null ? protocol.isLite(service, rawCaps) : originalLite) {
+            var lite=protocol.lite();
+            var caps=lite.parseCapabilities(rawCaps);
+            if(!protocol.registration(service).backendId().equals(caps.backendId()) || !caps.sessionCreate()) return List.of();
+            var allowed=lite.listAllowed(service);
+            if(!protocol.registration(service).backendId().equals(allowed.backendId()))
+                throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid creation workspace catalog");
+            var seen=new HashSet<String>();
+            for(var ws:allowed.workspaces()) {
+                String id=ws.workspaceId();
+                if((!id.matches("ws-[a-f0-9]{32}") && !id.matches("ws_[a-f0-9]{24}")) || !seen.add(id))
+                    throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid workspace identity");
+                result.add(new Workspace(service,id,protocol.workspace(service,id,ws.label(),true),allowed.resourceEpoch(),rawCaps));
+            }
+            return result;
+        }
+        if(!protocol.validateV1Capabilities(service, rawCaps).path("features").path("session_create").asBoolean(false))return List.of();
+        var body=BackendProtocol.successful(client.exchange(service,"GET",BackendProtocol.PREFIX+"/creation-workspaces",null,headers(service,call)));
+        Json.onlyFields(body,"backend_id","items");
+        if(!protocol.registration(service).backendId().equals(Json.text(body,"backend_id")) || !body.path("items").isArray() || body.path("items").size()>200)
+            throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid creation workspace catalog");
+        var seen=new HashSet<String>();
+        for(var item:body.path("items")) {
+            Json.onlyFields(item,"workspace_id","label");String id=Json.text(item,"workspace_id");
+            if(!id.matches("ws-[a-f0-9]{32}") || !seen.add(id))throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid workspace identity");
+            result.add(new Workspace(service,id,protocol.workspace(service,id,Json.text(item,"label"),true),0L,rawCaps));
+        }
+        return result;
+    }
+    private Workspace findWorkspace(TrustedCall call,String ref,String pinnedService,Boolean originalLite) throws IOException,InterruptedException {
+        Exception unavailable=null;
+        var services=registry.services(call.tenantRef(),call.workspaceRef());
+        if(pinnedService==null) {
+            for(var service:services) if(workspaceRefs.getOrDefault(service.serviceRef(),Set.of()).contains(ref)) {
+                pinnedService=service.serviceRef();
+                break;
+            }
+        }
+        for(var service:services) {
+            if(pinnedService!=null && !pinnedService.equals(service.serviceRef())) continue;
+            try {
+                for(var item:catalogOn(call,service,originalLite))
+                    if(ref.equals(item.summary().sessionWorkspaceRef())) return item;
+            } catch(IOException | ChannelContractException error) {
+                if(pinnedService!=null) throw error;
+                if(unavailable==null) unavailable=error;
+            }
+        }
+        if(unavailable instanceof IOException io) throw io;
+        if(unavailable instanceof ChannelContractException contract) throw contract;
+        throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Workspace is not authorized for session creation");
     }
     List<SessionWorkspace> workspaces(TrustedCall call) throws IOException,InterruptedException {
         return catalog(call).stream().map(Workspace::summary).toList();
@@ -73,21 +108,42 @@ final class SessionCreationBackend {
     SessionCreation.Created create(TrustedCall call,String request,String workspace,String prompt,boolean lookupOnly) throws IOException,InterruptedException {
         String key="create-"+Digests.sha256(String.join("\u0000",call.tenantRef(),call.workspaceRef(),call.principalRef(),request));
         String digest=Digests.sha256(Json.write(Json.obj().put("workspace",workspace).put("prompt",prompt)));
-        var original=db.queryOne("SELECT service_ref,workspace_id,workspace_ref,digest FROM backend_session_creations WHERE request_key=?",
-            r->List.of(r.getString(1),r.getString(2),r.getString(3),r.getString(4)),key);
-        if(original!=null && (!original.get(2).equals(workspace)||!original.get(3).equals(digest)))
+        var original=db.queryOne("SELECT service_ref,workspace_id,workspace_ref,digest,protocol_mode,sink_ref,resource_epoch FROM backend_session_creations WHERE request_key=?", r->{
+            String mode=r.getString("protocol_mode");
+            // Older completed V1 records have a sink. Lite records pinned the epoch before sending.
+            if(mode==null && r.getString("sink_ref")!=null) mode=L3LiteClient.MODE_V1;
+            if(mode==null && r.getObject("resource_epoch")!=null) mode=L3LiteClient.MODE_LITE_V2;
+            return new Original(r.getString(1),r.getString(2),r.getString(3),r.getString(4),mode);
+        },key);
+        if(original!=null && (!original.workspace().equals(workspace)||!original.digest().equals(digest)))
             throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT,"Original session creation parameters differ");
+        if(original==null && lookupOnly)
+            throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,"No backend dispatch is confirmed; do not resend the creation request");
+        if(original!=null && original.mode()==null) {
+            // Pre-migration rows without a sink or epoch may belong to either protocol. Neither path resends.
+            try { return dispatch(call,request,workspace,prompt,key,digest,original,false); }
+            catch(ChannelContractException e) {
+                if(!(e instanceof SessionCreation.NotStarted) && e.code()!=ChannelErrorCode.OUTCOME_UNKNOWN
+                    && e.code()!=ChannelErrorCode.UNAVAILABLE && e.code()!=ChannelErrorCode.INVALID_ARGUMENT
+                    && e.code()!=ChannelErrorCode.UNSUPPORTED_CAPABILITY) throw e;
+            }
+            return dispatch(call,request,workspace,prompt,key,digest,original,true);
+        }
+        return dispatch(call,request,workspace,prompt,key,digest,original,
+            original==null ? null : L3LiteClient.MODE_LITE_V2.equals(original.mode()));
+    }
+    private record Original(String service,String id,String workspace,String digest,String mode) {}
+    private SessionCreation.Created dispatch(TrustedCall call,String request,String workspace,String prompt,String key,String digest,
+            Original original,Boolean originalLite) throws IOException,InterruptedException {
         Workspace chosen;
         Map<String,String> delegation;
         Long sinkRevision = null;
         boolean liteMode = false;
         try {
-            chosen=catalog(call).stream().filter(w->workspace.equals(w.summary().sessionWorkspaceRef())).findFirst()
-                .orElseThrow(()->new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Workspace is not authorized for session creation"));
-            if(original!=null && (!original.get(0).equals(chosen.service().serviceRef()) || !original.get(1).equals(chosen.id())))
+            chosen=findWorkspace(call,workspace,original==null?null:original.service(),originalLite);
+            if(original!=null && !original.id().equals(chosen.id()))
                 throw new ChannelContractException(ChannelErrorCode.BINDING_CONFLICT,"Original creation backend changed");
-            liteMode = original==null && !lookupOnly ? chosen.resourceEpoch()>0
-                : protocol.isLite(chosen.service(), protocol.rawCapabilities(chosen.service()));
+            liteMode = chosen.resourceEpoch()>0;
             delegation=headers(chosen.service(),call);
             if (!liteMode) {
                 sinkRevision=db.queryOne("SELECT revision FROM event_sink_registrations WHERE sink_ref=? AND service_ref=?",r->r.getLong(1),sink,chosen.service().serviceRef());
@@ -96,37 +152,32 @@ final class SessionCreationBackend {
             if(call.deadline()!=null && !clock.instant().isBefore(call.deadline()))
                 throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Creation deadline passed before dispatch");
         } catch(ChannelContractException error) {
-            if(original==null && !lookupOnly)throw new SessionCreation.NotStarted(error.code(),error.getMessage());
+            if(original==null)throw new SessionCreation.NotStarted(error.code(),error.getMessage());
             throw error;
         } catch(IOException | InterruptedException error) {
-            if(original==null && !lookupOnly) {
+            if(original==null) {
                 if(error instanceof InterruptedException)Thread.currentThread().interrupt();
                 throw new SessionCreation.NotStarted(ChannelErrorCode.UNAVAILABLE,"Creation preflight could not reach the host; no creation was dispatched");
             }
             throw error;
         }
-        if(original==null && lookupOnly)
-            throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,"No backend dispatch is confirmed; do not resend the creation request");
-        boolean register=original==null;
-        try (var guard = register && protocol.lite()!=null ? protocol.lite().reserveCreation(chosen.service().serviceRef(), liteMode) : null) {
-            return sendOrLookup(call,request,workspace,prompt,key,digest,chosen,delegation,sinkRevision,liteMode,register);
+        boolean send=original==null;
+        try (var guard = send && protocol.lite()!=null ? protocol.lite().reserveCreation(chosen.service().serviceRef(), liteMode) : null) {
+            return sendOrLookup(call,request,workspace,prompt,key,digest,chosen,delegation,sinkRevision,liteMode,send);
         }
     }
 
     private SessionCreation.Created sendOrLookup(TrustedCall call,String request,String workspace,String prompt,String key,String digest,
-            Workspace chosen,Map<String,String> delegation,Long sinkRevision,boolean liteMode,boolean register)
+            Workspace chosen,Map<String,String> delegation,Long sinkRevision,boolean liteMode,boolean send)
             throws IOException,InterruptedException {
-        boolean send=false;
-        Long pinnedEpoch = liteMode ? (chosen.resourceEpoch() > 0L ? chosen.resourceEpoch() : 1L) : null;
-        if(register) {
-            send = db.update("""
-                INSERT INTO backend_session_creations(request_key,service_ref,workspace_id,workspace_ref,digest,resource_epoch)
-                VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING
-                """, key, chosen.service().serviceRef(), chosen.id(), workspace, digest, pinnedEpoch) == 1;
+        Long pinnedEpoch = liteMode ? chosen.resourceEpoch() : null;
+        if(send && db.update("""
+                INSERT INTO backend_session_creations(request_key,service_ref,workspace_id,workspace_ref,digest,resource_epoch,protocol_mode)
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
+                """, key, chosen.service().serviceRef(), chosen.id(), workspace, digest, pinnedEpoch,
+                liteMode ? L3LiteClient.MODE_LITE_V2 : L3LiteClient.MODE_V1)==0) {
+            return create(call,request,workspace,prompt,true);
         }
-        var pinned=db.queryOne("SELECT service_ref,workspace_id,workspace_ref,digest FROM backend_session_creations WHERE request_key=?",r->List.of(r.getString(1),r.getString(2),r.getString(3),r.getString(4)),key);
-        if(pinned==null || !pinned.equals(List.of(chosen.service().serviceRef(),chosen.id(),workspace,digest)))
-            throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT,"Concurrent creation parameters differ from the original request");
         if (liteMode) {
             String session;
             long epoch;
@@ -185,7 +236,7 @@ final class SessionCreationBackend {
             var registration = registry.discoveredTarget(call, chosen.service(), session, epoch, title);
             if (!registration.enabled()) throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Created resource registration is disabled");
             String target = registration.targetRef();
-            var ownership = protocol.facts(chosen.service(), registration);
+            var ownership = protocol.facts(chosen.service(),registration,chosen.capabilities(),true);
             if (!call.principalRef().equals(ownership.ownerPrincipalRef()))
                 throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Created session owner does not match the actual caller");
             long finalEpoch = epoch;
@@ -216,7 +267,7 @@ final class SessionCreationBackend {
         var registration=registry.discoveredTarget(call,chosen.service(),session,epoch,title);
         if(!registration.enabled())throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Created resource registration is disabled");
         String target=registration.targetRef();
-        var ownership=protocol.facts(chosen.service(),registration);
+        var ownership=protocol.facts(chosen.service(),registration,chosen.capabilities(),false);
         if(!call.principalRef().equals(ownership.ownerPrincipalRef()))throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Created session owner does not match the actual caller");
         registry.upsertTarget(registration);
         db.update("UPDATE backend_session_creations SET target_ref=COALESCE(target_ref,?), operation_ref=COALESCE(operation_ref,?), sink_ref=COALESCE(sink_ref,?), sink_revision=COALESCE(sink_revision,?), resource_epoch=COALESCE(resource_epoch,?) WHERE request_key=?",

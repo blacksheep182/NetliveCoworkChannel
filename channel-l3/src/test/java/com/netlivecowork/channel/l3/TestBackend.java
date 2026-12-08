@@ -54,6 +54,7 @@ final class TestBackend implements AutoCloseable {
     volatile boolean creation;
     volatile boolean interactions;
     volatile boolean liteInteractions;
+    volatile boolean dualProtocol;
     final List<String> workspaceHeaders=new CopyOnWriteArrayList<>();
 
     TestBackend(Handler handler) throws IOException {
@@ -136,11 +137,12 @@ final class TestBackend implements AutoCloseable {
             return null;
         }
         if ((PREFIX + "/capabilities").equals(path)) {
-            if (liteInteractions) {
+            if (liteInteractions && (!dualProtocol || String.valueOf(exchange.getRequestHeaders()
+                    .getFirst("X-Channel-Features")).contains(L3LiteClient.LITE_FEATURE))) {
                 return """
                     {"protocol_version":"2","profile":"personal-text-lite-v2","deployment_mode":"local-single-user",
-                     "backend_id":"%s","operations":{"session_read":true,"interaction_response":true,"receipts_lookup":true}}
-                    """.formatted(BACKEND_ID);
+                     "backend_id":"%s","operations":{"session_read":true,"session_create":%s,"interaction_response":true,"receipts_lookup":true}}
+                    """.formatted(BACKEND_ID, creation);
             }
             return """
                 {"protocol_version":"1","profile":"personal-text-v1","backend_id":"%s",\

@@ -119,6 +119,7 @@ final class L3Schema {
           workspace_id TEXT NOT NULL,
           workspace_ref TEXT NOT NULL,
           digest TEXT NOT NULL,
+          protocol_mode TEXT,
           target_ref TEXT,
           operation_ref TEXT,
           sink_ref TEXT,
@@ -147,6 +148,7 @@ final class L3Schema {
         ensureColumn(db, "backend_session_creations", "sink_ref", "TEXT");
         ensureColumn(db, "backend_session_creations", "sink_revision", "INTEGER");
         ensureColumn(db, "backend_session_creations", "resource_epoch", "INTEGER");
+        ensureColumn(db, "backend_session_creations", "protocol_mode", "TEXT");
         ensureColumn(db, "backend_services", "protocol_mode", "TEXT NOT NULL DEFAULT 'L3_V1'");
         db.ddl("""
             CREATE TABLE IF NOT EXISTS session_event_cursors(

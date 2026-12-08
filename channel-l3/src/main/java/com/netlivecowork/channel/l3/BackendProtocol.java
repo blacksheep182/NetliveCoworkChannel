@@ -12,6 +12,7 @@ import java.util.Map;
 /** Dedicated personal-text-v1 adapter; service metadata and actual actor are independently verified. */
 final class BackendProtocol {
     static final String PREFIX = "/api/v1/channel/v1";
+    private static final String V1_FEATURES = "input-semantics-v1,input-receipts-v1,session-workspaces-v1,interactions-v1";
     private record CachedCaps(JsonNode node, Instant expiresAt) {}
     private final BackendTransport client;
     private final BackendIdentityResolver identities;
@@ -30,14 +31,20 @@ final class BackendProtocol {
         return r;
     }
     JsonNode rawCapabilities(BackendService service) throws IOException, InterruptedException {
-        String cacheKey = service.serviceRef() + "\0" + (service.baseUrl() == null ? "" : service.baseUrl()) + "\0" + service.accessType();
+        return rawCapabilities(service, V1_FEATURES + "," + L3LiteClient.LITE_FEATURE);
+    }
+    JsonNode originalCapabilities(BackendService service, boolean originalLite) throws IOException, InterruptedException {
+        return rawCapabilities(service, originalLite ? L3LiteClient.LITE_FEATURE : V1_FEATURES);
+    }
+    private JsonNode rawCapabilities(BackendService service, String features) throws IOException, InterruptedException {
+        String cacheKey = service.serviceRef() + "\0" + (service.baseUrl() == null ? "" : service.baseUrl()) + "\0" + service.accessType() + "\0" + features;
         Instant now = clock.instant();
         CachedCaps cached = capsCache.get(cacheKey);
         if (cached != null && cached.expiresAt().isAfter(now)) {
             return cached.node();
         }
         JsonNode fresh = successful(client.exchange(service,"GET",PREFIX + "/capabilities",null,
-            Map.of("X-Channel-Features","input-semantics-v1,input-receipts-v1,session-workspaces-v1,interactions-v1,l3-lite-v2")));
+            Map.of("X-Channel-Features",features)));
         capsCache.put(cacheKey, new CachedCaps(fresh, now.plusSeconds(30)));
         return fresh;
     }
@@ -113,8 +120,11 @@ final class BackendProtocol {
         return facts(service, target, rawCapabilities(service));
     }
     TargetOwnership facts(BackendService service, TargetRegistration target, JsonNode rawCaps) throws IOException, InterruptedException {
+        return facts(service, target, rawCaps, isLite(service, rawCaps));
+    }
+    TargetOwnership facts(BackendService service, TargetRegistration target, JsonNode rawCaps, boolean liteMode) throws IOException, InterruptedException {
         var r = registration(service);
-        if (isLite(service, rawCaps)) {
+        if (liteMode) {
             var caps = lite.parseCapabilities(rawCaps);
             require(r.backendId().equals(caps.backendId()), "backend protocol identity mismatch");
             var detail = lite.sessionDetail(service, target);

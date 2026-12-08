@@ -13,6 +13,15 @@ import org.junit.jupiter.api.io.TempDir;
 
 class SessionCreationBackendTest {
     @TempDir Path temp;
+    @Test void existingCreationTableKeepsItsRowsWhenAddingTheProtocolColumn() {
+        try(var db=TestFixtures.db(temp)) {
+            db.ddl("CREATE TABLE backend_session_creations(request_key TEXT PRIMARY KEY,service_ref TEXT,workspace_id TEXT,workspace_ref TEXT,digest TEXT)");
+            db.update("INSERT INTO backend_session_creations VALUES('old','svc','w','sw','digest')");
+            L3Schema.apply(db);
+            L3Schema.apply(db);
+            assertEquals("digest",db.queryOne("SELECT digest FROM backend_session_creations WHERE request_key='old' AND protocol_mode IS NULL",r->r.getString(1)));
+        }
+    }
     private static final String WORKSPACE="ws-0123456789abcdef0123456789abcdef";
     private final class Fixture implements AutoCloseable {
         final Db db=TestFixtures.db(temp);
@@ -34,6 +43,12 @@ class SessionCreationBackendTest {
                     return TestBackend.Response.json(200,Json.write(catalog));
                 }
                 if(call.path().endsWith("/observe"))return TestBackend.Response.json(200,"{\"status\":\"committed\"}");
+                if(call.path().equals(TestBackend.PREFIX+"/sessions") && "GET".equals(call.method())) {
+                    var catalog=Json.obj().put("backend_id","backend-1").put("resource_epoch",1);
+                    catalog.putArray("sessions");
+                    catalog.putArray("workspaces").addObject().put("workspace_id",WORKSPACE).put("label","Project");
+                    return TestBackend.Response.json(200,Json.write(catalog));
+                }
                 if(call.path().equals(TestBackend.PREFIX+"/sessions")) {
                     onPost.run();
                     creates++;key=Json.text(Json.read(call.body()),"request_key");
@@ -122,6 +137,41 @@ class SessionCreationBackendTest {
             String workspace=f.workspace();f.mode="wrong-key";
             assertEquals(ChannelErrorCode.OUTCOME_UNKNOWN,f.failure(workspace,false).code());
             f.mode="ok";assertNotNull(f.create(workspace,true));assertEquals(1,f.creates);
+        }
+    }
+    @Test void recoveryIgnoresFailuresOnUnrelatedHosts() throws Exception {
+        try(var f=new Fixture(true);var other=new TestBackend(call->TestBackend.Response.status(503))) {
+            String workspace=f.workspace();f.mode="lost";
+            assertEquals(ChannelErrorCode.OUTCOME_UNKNOWN,f.failure(workspace,false).code());
+            other.creation=true;
+            f.module.registry().upsertService(new BackendService("other",TestFixtures.TENANT,TestFixtures.WORKSPACE,"Other",
+                other.baseUrl(),AccessType.LOCAL,"cred-other",true));
+            f.mode="ok";assertNotNull(f.create(workspace,true));assertEquals(1,f.creates);
+            assertEquals(0,other.callCount());
+        }
+    }
+    @Test void firstCreateUsesTheSelectedWorkspaceWhenAnotherHostIsDown() throws Exception {
+        try(var f=new Fixture(true);var other=new TestBackend(call->TestBackend.Response.status(503))) {
+            String workspace=f.workspace();
+            other.creation=true;
+            f.module.registry().upsertService(new BackendService("a-offline",TestFixtures.TENANT,TestFixtures.WORKSPACE,"Other",
+                other.baseUrl(),AccessType.LOCAL,"cred-other",true));
+            assertNotNull(f.create(workspace,false));assertEquals(1,f.creates);assertEquals(0,other.callCount());
+        }
+    }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void lostV1CreationUsesTheOriginalEndpointAfterCutover(boolean legacy) throws Exception {
+        try(var f=new Fixture(true)) {
+            var workspace=f.workspace();f.mode="lost";
+            assertEquals(ChannelErrorCode.OUTCOME_UNKNOWN,f.failure(workspace,false).code());
+            if(legacy) f.db.update("UPDATE backend_session_creations SET protocol_mode=NULL WHERE request_key=?",f.key);
+            f.backend.dualProtocol=true;f.backend.liteInteractions=true;
+            f.module.cutover().cutoverToLite(TestFixtures.SERVICE);
+            assertEquals(workspace,f.workspace());
+            f.mode="ok";assertNotNull(f.create(workspace,true));assertEquals(1,f.creates);
+            assertTrue(f.backend.calls().stream().anyMatch(c->"GET".equals(c.method()) && c.path().endsWith("/session-creations/"+f.key)));
+            assertTrue(f.module.lite().isLiteEnabled(TestFixtures.SERVICE));
         }
     }
     @Test void explicitHostPreflightEvidenceAllowsADefinitiveRejection() throws Exception {
