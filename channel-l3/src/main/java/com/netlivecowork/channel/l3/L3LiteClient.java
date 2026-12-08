@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.netlivecowork.channel.contract.AgentEvent;
 import com.netlivecowork.channel.contract.ChannelContractException;
 import com.netlivecowork.channel.contract.ChannelErrorCode;
+import com.netlivecowork.channel.contract.SessionCreation;
 import com.netlivecowork.channel.contract.json.Json;
 import com.netlivecowork.channel.contract.json.PacketJson;
 import com.netlivecowork.channel.infra.Db;
@@ -117,6 +118,28 @@ public final class L3LiteClient {
         this.cursors = ingest.cursors();
     }
 
+    // The Channel instance owns these live sends. Durable creation rows remain available for receipt lookup.
+    private final Map<String, Integer> activeCreations = new java.util.concurrent.ConcurrentHashMap<>();
+
+    int activeCreations(String serviceRef) { return activeCreations.getOrDefault(serviceRef, 0); }
+
+    interface CreationGuard extends AutoCloseable { @Override void close(); }
+
+    CreationGuard reserveCreation(String serviceRef, boolean expectedLite) {
+        activeCreations.merge(serviceRef, 1, Integer::sum);
+        CreationGuard release = () -> activeCreations.compute(serviceRef, (k,n) -> n == 1 ? null : n - 1);
+        try {
+            // Serialize the mode read with a committing cutover, without holding a transaction over HTTP.
+            if (db.tx(c -> isLiteEnabled(serviceRef)) != expectedLite)
+                throw new SessionCreation.NotStarted(ChannelErrorCode.UNAVAILABLE,
+                    "Host protocol changed during creation preflight; retry the creation");
+            return release;
+        } catch (RuntimeException | Error e) {
+            release.close();
+            throw e;
+        }
+    }
+
     public String protocolMode(String serviceRef) {
         String mode = db.queryOne("SELECT protocol_mode FROM backend_services WHERE service_ref=?",
             rs -> rs.getString(1), serviceRef);
@@ -138,11 +161,14 @@ public final class L3LiteClient {
         if (!MODE_V1.equals(mode) && !MODE_V1_ROLLED_BACK.equals(mode) && !MODE_LITE_V2.equals(mode)) {
             throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Unsupported protocol mode: " + mode);
         }
-        int updated = db.update("UPDATE backend_services SET protocol_mode=?, updated_at=? WHERE service_ref=?",
-            mode, Instant.now().toString(), serviceRef);
-        if (updated == 0) {
+        int updated = db.tx(c -> {
+            if (activeCreations(serviceRef) > 0 && (MODE_LITE_V2.equals(mode) != isLiteEnabled(serviceRef)))
+                throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Wait for active session creation before switching Host protocol");
+            return db.update("UPDATE backend_services SET protocol_mode=?, updated_at=? WHERE service_ref=?",
+                mode, Instant.now().toString(), serviceRef);
+        });
+        if (updated == 0)
             throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Unknown backend service: " + serviceRef);
-        }
     }
 
     public static boolean isLiteCapabilities(JsonNode body) {

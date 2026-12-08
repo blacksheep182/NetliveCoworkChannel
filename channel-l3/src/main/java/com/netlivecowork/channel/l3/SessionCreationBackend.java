@@ -86,7 +86,8 @@ final class SessionCreationBackend {
                 .orElseThrow(()->new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Workspace is not authorized for session creation"));
             if(original!=null && (!original.get(0).equals(chosen.service().serviceRef()) || !original.get(1).equals(chosen.id())))
                 throw new ChannelContractException(ChannelErrorCode.BINDING_CONFLICT,"Original creation backend changed");
-            liteMode = protocol.isLite(chosen.service(), protocol.rawCapabilities(chosen.service()));
+            liteMode = original==null && !lookupOnly ? chosen.resourceEpoch()>0
+                : protocol.isLite(chosen.service(), protocol.rawCapabilities(chosen.service()));
             delegation=headers(chosen.service(),call);
             if (!liteMode) {
                 sinkRevision=db.queryOne("SELECT revision FROM event_sink_registrations WHERE sink_ref=? AND service_ref=?",r->r.getLong(1),sink,chosen.service().serviceRef());
@@ -104,10 +105,20 @@ final class SessionCreationBackend {
             }
             throw error;
         }
+        if(original==null && lookupOnly)
+            throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,"No backend dispatch is confirmed; do not resend the creation request");
+        boolean register=original==null;
+        try (var guard = register && protocol.lite()!=null ? protocol.lite().reserveCreation(chosen.service().serviceRef(), liteMode) : null) {
+            return sendOrLookup(call,request,workspace,prompt,key,digest,chosen,delegation,sinkRevision,liteMode,register);
+        }
+    }
+
+    private SessionCreation.Created sendOrLookup(TrustedCall call,String request,String workspace,String prompt,String key,String digest,
+            Workspace chosen,Map<String,String> delegation,Long sinkRevision,boolean liteMode,boolean register)
+            throws IOException,InterruptedException {
         boolean send=false;
         Long pinnedEpoch = liteMode ? (chosen.resourceEpoch() > 0L ? chosen.resourceEpoch() : 1L) : null;
-        if(original==null) {
-            if(lookupOnly)throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,"No backend dispatch is confirmed; do not resend the creation request");
+        if(register) {
             send = db.update("""
                 INSERT INTO backend_session_creations(request_key,service_ref,workspace_id,workspace_ref,digest,resource_epoch)
                 VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING

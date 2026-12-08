@@ -48,7 +48,7 @@ public final class HostCutoverService {
             WHERE service_ref=? AND phase='SENT_UNKNOWN'
             ORDER BY created_at
             """, rs -> rs.getString(1), serviceRef);
-        return new DrainSummary(serviceRef, mode, inFlight == null ? 0L : inFlight, unknownKeys.size(), List.copyOf(unknownKeys));
+        return new DrainSummary(serviceRef, mode, (inFlight == null ? 0L : inFlight) + lite.activeCreations(serviceRef), unknownKeys.size(), List.copyOf(unknownKeys));
     }
 
     /** Atomically switch a single Host to L3_LITE_V2 after verifying in-flight legacy requests are drained. */

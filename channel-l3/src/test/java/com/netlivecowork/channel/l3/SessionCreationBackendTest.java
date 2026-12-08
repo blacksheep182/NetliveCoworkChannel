@@ -19,8 +19,10 @@ class SessionCreationBackendTest {
         final TestBackend backend;
         final L3Module module;
         String key,mode="ok";int creates;
+        volatile Runnable onCatalog = () -> {}, onPost = () -> {};
         Fixture(boolean sink) throws Exception {
             backend=new TestBackend(call->{
+                if (call.path().endsWith("/creation-workspaces")) onCatalog.run();
                 if(call.path().endsWith("/creation-workspaces") && "catalog-down".equals(mode))return TestBackend.Response.json(503,"{}");
                 if(call.path().endsWith("/creation-workspaces"))return TestBackend.Response.json(200,Json.write(Json.obj().put("backend_id","backend-1")
                     .set("items", "denied".equals(mode)?Json.arr():Json.arr().add(Json.obj().put("workspace_id",WORKSPACE).put("label","Project")))));
@@ -33,6 +35,7 @@ class SessionCreationBackendTest {
                 }
                 if(call.path().endsWith("/observe"))return TestBackend.Response.json(200,"{\"status\":\"committed\"}");
                 if(call.path().equals(TestBackend.PREFIX+"/sessions")) {
+                    onPost.run();
                     creates++;key=Json.text(Json.read(call.body()),"request_key");
                     if("lost".equals(mode))return TestBackend.Response.json(503,"{\"error\":{\"code\":\"OUTCOME_UNKNOWN\"}}");
                     if("preflight-rejected".equals(mode))return TestBackend.Response.json(422,"{\"creation_outcome\":\"not_started\",\"error\":{\"code\":\"INVALID_REQUEST\"}}");
@@ -62,6 +65,34 @@ class SessionCreationBackendTest {
         }
         public void close(){module.close();backend.close();db.close();}
     }
+    @Test void cutoverDuringPreflightNeverSendsOrRegistersAStaleCreation() throws Exception {
+        try (var f=new Fixture(true)) {
+            String ws=f.workspace();
+            f.onCatalog=()->f.module.cutover().cutoverToLite(TestFixtures.SERVICE);
+            var error=f.failure(ws,false);
+            assertInstanceOf(SessionCreation.NotStarted.class,error);
+            assertEquals(ChannelErrorCode.UNAVAILABLE,error.code());
+            assertTrue(f.module.lite().isLiteEnabled(TestFixtures.SERVICE));
+            assertEquals(0,f.creates);
+            assertEquals(0L,(long)f.db.queryOne("SELECT COUNT(*) FROM backend_session_creations",r->r.getLong(1)));
+        }
+    }
+
+    @Test void registeredCreationPreventsCutoverUntilItsPostReturns() throws Exception {
+        try (var f=new Fixture(true)) {
+            String ws=f.workspace();
+            f.onPost=()->{
+                assertEquals(1L,f.module.cutover().drainStatus(TestFixtures.SERVICE).inFlightCount());
+                var conflict=assertThrows(ChannelContractException.class,()->f.module.cutover().cutoverToLite(TestFixtures.SERVICE));
+                assertEquals(ChannelErrorCode.REQUEST_CONFLICT, conflict.code());
+                assertThrows(ChannelContractException.class,()->f.module.lite().setProtocolMode(TestFixtures.SERVICE,L3LiteClient.MODE_LITE_V2));
+            };
+            assertNotNull(f.create(ws,false));
+            assertEquals(1,f.creates);
+            assertTrue(f.module.cutover().cutoverToLite(TestFixtures.SERVICE).readyForCutover());
+        }
+    }
+
     @Test void creationAndExistingCatalogShareTargetAndWorkspaceMapping() throws Exception {
         try(var f=new Fixture(true)) {
             String workspace=f.workspace();var created=f.create(workspace,false);
