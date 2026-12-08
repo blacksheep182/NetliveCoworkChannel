@@ -27,7 +27,7 @@
   const state = {entry:'',token:'',generation:0,after:0,stream:'',timer:null,online:false,connecting:false,busy:false,
     viewId,workspaces:[],workspace:null,selectionRevision:0,navigationPending:restoredNavigation,navigationChecking:false,
     selected:null,sessions:[],nextCursor:null,catalogReady:false,conversations:new Map(),pending:null,resumePending:null,
-    inboxCursor:null,consumerRef:null,gap:null,notifications:new Map(),completions:new Map(),seen:new Set(),deliveries:[],failures:0,lastStatusCheck:0,lastCatalogCheck:0};
+    inboxCursor:null,consumerRef:null,gap:null,notifications:new Map(),noticeReadPending:new Set(),completions:new Map(),seen:new Set(),deliveries:[],failures:0,lastStatusCheck:0,lastCatalogCheck:0};
   const show = (id,text,error=false) => {$(id).textContent=text;$(id).classList.toggle('error',error);};
   const session = ref => state.sessions.find(s=>s.targetRef===ref);
   const needsWorkspace = () => state.online&&state.catalogReady&&!state.workspace&&state.workspaces.length>0;
@@ -351,6 +351,11 @@
   async function markRead(ids) {
     if(ids.length&&state.consumerRef)await request('inbox/ack',{consumerRef:state.consumerRef,kind:'read',deliveryIds:ids});
   }
+  async function flushNoticeReads() {
+    if(document.visibilityState!=='visible'||!state.consumerRef||!state.noticeReadPending.size)return;
+    const ids=[...state.noticeReadPending].slice(0,50);
+    try{await markRead(ids);for(const id of ids)state.noticeReadPending.delete(id);}catch(_){}
+  }
   function renderNotifications() {
     const region=$('task-notifications');
     const signature=JSON.stringify([...state.notifications.keys()])+!!state.showAllNotices;
@@ -378,11 +383,11 @@
         if(!session(target.targetRef))state.sessions.push(target);
         await selectSession(target.targetRef);
         if(state.selected!==target.targetRef)return;
-        state.notifications.delete(message.deliveryId);renderNotifications();await markRead([message.deliveryId]);
+        state.notifications.delete(message.deliveryId);state.noticeReadPending.delete(message.deliveryId);renderNotifications();await markRead([message.deliveryId]);
         conversation(target.targetRef).readPending.delete(message.deliveryId);
         const completion=state.completions.get(message.deliveryId);completion?.card.box.scrollIntoView({block:'center'});
       }));
-      close.addEventListener('click',()=>{state.notifications.delete(message.deliveryId);renderNotifications();});
+      close.addEventListener('click',()=>{state.notifications.delete(message.deliveryId);state.noticeReadPending.delete(message.deliveryId);renderNotifications();if(message.deliveryId)void markRead([message.deliveryId]).catch(()=>{});});
       box.append(label,open,close);region.append(box);
     }
   }
@@ -628,10 +633,14 @@
           conversation(message.targetRef).readPending.add(message.deliveryId);
         const nKind=message.presentation?.notification?.kind;
         if((nKind==='task_completed'||nKind==='task_failed'||nKind==='task_cancelled')&&!message.readAt&&
-          (message.targetRef!==state.selected||!conversationVisible()))state.notifications.set(message.deliveryId,message);
+          (message.targetRef!==state.selected||!conversationVisible())){
+          state.notifications.set(message.deliveryId,message);
+          if(message.deliveryId)state.noticeReadPending.add(message.deliveryId);
+        }
       }
       if(refreshMobileCatalog)renderSessions();
       renderNotifications();
+      await flushNoticeReads();
       if(document.visibilityState==='visible'&&conversationVisible()){
         const pending=mobileShell&&state.selected?conversation(state.selected).readPending:null;
         const readIds=mobileShell?[...(pending||[])].slice(0,50):
@@ -715,7 +724,7 @@
     if(state.selected)conversation(state.selected).draft=$('text').value;
     const changed=entry!==state.entry||token!==state.token;
     clearTimeout(state.timer);state.generation++;const generation=state.generation;
-    if(changed){state.conversations.clear();state.seen.clear();state.deliveries=[];state.notifications.clear();state.completions.clear();renderNotifications();if(mobileShell)$('create-prompt').value='';}state.inboxCursor=null;state.consumerRef=null;state.gap=null;$('inbox-gap').hidden=true;
+    if(changed){state.conversations.clear();state.seen.clear();state.deliveries=[];state.notifications.clear();state.noticeReadPending.clear();state.completions.clear();renderNotifications();if(mobileShell)$('create-prompt').value='';}state.inboxCursor=null;state.consumerRef=null;state.gap=null;$('inbox-gap').hidden=true;
     Object.assign(state,{entry,token,online:false,connecting:true,selected:null,workspace:null,workspaces:[],selectionRevision:0,sessions:[],nextCursor:null,catalogReady:false,stream:'',after:0,failures:0,resumePending:null});
     notice('');renderConversation();connection('正在连接…');
     try{
@@ -726,6 +735,7 @@
       }
     }finally{if(generation===state.generation){state.connecting=false;controls();}}
   });
+  document.addEventListener('visibilitychange',()=>{void flushNoticeReads();});
   new ResizeObserver(entries=>document.documentElement.style.setProperty('--composer-height',entries[0].contentRect.height+'px')).observe(document.querySelector('.composer-wrap'));
   $('inbox-resync').addEventListener('click',()=>{if(!state.gap)return;state.inboxCursor=state.gap;state.gap=null;$('inbox-gap').hidden=true;$('inbox-resync').disabled=true;clearTimeout(state.timer);poll(state.generation);});
   $('workspace').addEventListener('change',()=>{const ref=$('workspace').value;$('workspace').value=state.workspace||'';if(ref)action(()=>changeSelection('workspaces/select',{sessionWorkspaceRef:ref}));});
