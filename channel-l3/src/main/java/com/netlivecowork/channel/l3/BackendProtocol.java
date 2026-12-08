@@ -42,24 +42,47 @@ final class BackendProtocol {
         return fresh;
     }
     boolean isLite(BackendService service, JsonNode rawCaps) {
+        return isLite(service, rawCaps, null);
+    }
+
+    boolean isLite(BackendService service, JsonNode rawCaps, String excludeOperationRef) {
         if (lite == null) return false;
         if (lite.isLiteEnabled(service.serviceRef())) return true;
         if (!lite.isRolledBackToV1(service.serviceRef()) && L3LiteClient.isLiteCapabilities(rawCaps)) {
-            Long inFlight = db.queryOne("""
-                SELECT COUNT(*) FROM dispatches
-                WHERE service_ref=? AND (phase IN ('REGISTERED', 'QUEUED', 'DISPATCHING')
-                  OR (phase='SENT_UNKNOWN' AND lease_until IS NOT NULL AND lease_until > ?))
-                """, rs -> rs.getLong(1), service.serviceRef(), clock.instant().toString());
-            if (inFlight != null && inFlight > 0L) {
-                throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT,
-                    "In-flight legacy dispatches must drain before auto-switching " + service.serviceRef() + " to L3_LITE_V2");
-            }
-            try {
-                lite.setProtocolMode(service.serviceRef(), L3LiteClient.MODE_LITE_V2);
-            } catch (RuntimeException ignored) { /* Service may not be in DB in unit tests */ }
+            db.tx(c -> {
+                if (lite.isLiteEnabled(service.serviceRef())) return null;
+                Long inFlight = excludeOperationRef == null
+                    ? db.queryOne("""
+                        SELECT COUNT(*) FROM dispatches
+                        WHERE service_ref=? AND (phase IN ('REGISTERED', 'QUEUED', 'DISPATCHING')
+                          OR (phase='SENT_UNKNOWN' AND lease_until IS NOT NULL AND lease_until > ?))
+                        """, rs -> rs.getLong(1), service.serviceRef(), clock.instant().toString())
+                    : db.queryOne("""
+                        SELECT COUNT(*) FROM dispatches
+                        WHERE service_ref=? AND operation_ref<>?
+                          AND (phase IN ('REGISTERED', 'QUEUED', 'DISPATCHING')
+                            OR (phase='SENT_UNKNOWN' AND lease_until IS NOT NULL AND lease_until > ?))
+                        """, rs -> rs.getLong(1), service.serviceRef(), excludeOperationRef, clock.instant().toString());
+                if (inFlight != null && inFlight > 0L) {
+                    throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT,
+                        "In-flight legacy dispatches must drain before auto-switching " + service.serviceRef() + " to L3_LITE_V2");
+                }
+                try {
+                    lite.setProtocolMode(service.serviceRef(), L3LiteClient.MODE_LITE_V2);
+                } catch (ChannelContractException e) {
+                    if (e.code() != ChannelErrorCode.INVALID_ARGUMENT) throw e;
+                }
+                return null;
+            });
             return true;
         }
         return false;
+    }
+
+    boolean hasRegisteredSink(BackendService service) {
+        Long count = db.queryOne("SELECT COUNT(*) FROM event_sink_registrations WHERE service_ref=?",
+            rs -> rs.getLong(1), service.serviceRef());
+        return count != null && count > 0L;
     }
 
     String dispatchDigest(String operationRef, TrustedCall call) {
@@ -411,11 +434,17 @@ final class BackendProtocol {
             return new OperationLookup(row.operationRef(), DispatchStatus.AGENT_ACCEPTED, receipt, null);
         }
         if ("rejected".equals(looked.status())) {
+            JsonNode nativeReceipt = Json.obj(raw, "receipt");
+            require(("channel:" + row.requestKey()).equals(Json.text(nativeReceipt, "request_id"))
+                && "message.submit".equals(Json.text(nativeReceipt, "action"))
+                && row.sessionId().equals(Json.text(nativeReceipt, "session_id"))
+                && subject.equals(Json.text(nativeReceipt, "owner"))
+                && "rejected".equals(Json.text(nativeReceipt, "state")),
+                "Native message rejection receipt is missing or mismatched");
+            JsonNode errNode = Json.obj(nativeReceipt, "error");
             String stored = binding(row.operationRef(), call, "accepted_receipt");
             if (stored == null) return unknown(row.operationRef());
-            JsonNode errNode = raw.path("receipt").path("error");
-            ChannelError rejected = errNode.isObject() ? rejectionError(errNode)
-                : ChannelErrorCode.INVALID_ARGUMENT.error("Backend rejected the original request");
+            ChannelError rejected = rejectionError(errNode);
             ReceiptPacket original = ReceiptCodec.decode(stored);
             ReceiptPacket receipt = new ReceiptPacket(original.version(),
                 com.netlivecowork.channel.infra.Ids.next("receipt"), clock.instant(), original.correlation(),

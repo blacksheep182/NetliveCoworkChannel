@@ -241,7 +241,8 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                 boolean interaction=command.type()==CommandType.INTERACTION_RESPOND;
                 boolean resuming=command.type()==CommandType.SESSION_RESUME;
                 var capabilities = protocol.rawCapabilities(resolved.service());
-                boolean liteInteraction = interaction && protocol.isLite(resolved.service(), capabilities);
+                boolean isLiteSvc = protocol.isLite(resolved.service(), capabilities, row.operationRef());
+                boolean liteInteraction = interaction && isLiteSvc;
                 if (liteInteraction) {
                     var liteCaps = liteClient.parseCapabilities(capabilities);
                     if (!liteCaps.interactionResponse() || !liteCaps.receiptsLookup())
@@ -260,7 +261,7 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                     authorization = protocol.authorize(resolved.service(), resolved.target(), call,
                         interaction?"interaction.respond":resuming?"session.resume":"message.submit",
                         "POST", prepared.path(), Json.read(prepared.body()), row.requestKey());
-                    if (!interaction && !resuming && protocol.isLite(resolved.service(), capabilities)
+                    if (!interaction && !resuming && isLiteSvc
                             && !authorization.digest().startsWith("lite:")) {
                         authorization = new BackendProtocol.Authorized(authorization.headers(), "lite:" + authorization.digest());
                     }
@@ -665,7 +666,9 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                     wasLite = true;
                 } else {
                     var rawCaps = protocol.rawCapabilities(svc);
-                    wasLite = protocol.isLite(svc, rawCaps) && L3LiteClient.isLiteCapabilities(rawCaps);
+                    wasLite = protocol.isLite(svc, rawCaps)
+                        && L3LiteClient.isLiteCapabilities(rawCaps)
+                        && !protocol.hasRegisteredSink(svc);
                 }
                 if (wasLite) {
                     return protocol.lookupLite(svc, target, row, call, dispatches);

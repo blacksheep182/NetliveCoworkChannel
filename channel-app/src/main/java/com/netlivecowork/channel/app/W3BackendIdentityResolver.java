@@ -55,7 +55,9 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
     }
     private String proof(String serviceRef,ChannelProperties.Principal principal) {
         String current=verifiedDesktopProofs.get(serviceRef+"\u0000"+principal.principalRef());
-        return current==null?credentials.resolve(principal.sessionProofRef()):current;
+        if (current != null) return current;
+        if ("desktop-runtime".equals(principal.sessionProofRef())) return null;
+        return credentials.resolve(principal.sessionProofRef());
     }
 
     W3BackendIdentityResolver(ChannelProperties properties, ServiceCredentialResolver credentials, Clock clock) {

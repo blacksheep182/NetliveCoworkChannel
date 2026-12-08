@@ -113,10 +113,12 @@ public final class ChannelRuntime implements AutoCloseable {
             : "";
         String serviceRef = "svc-desktop-" + safeUid + "-" + uidHash + suffix;
         String deviceRef = "dev-" + safeUid + "-" + uidHash + suffix;
-        String legacyDeviceRef = "dev-" + safeUid + suffix;
+        String legacyDeviceRef32 = "dev-" + safeUid + suffix;
+        String legacyDeviceRef48 = "dev-" + (rawSafeUid.length() > 48 ? rawSafeUid.substring(0, 48) : rawSafeUid) + suffix;
         String rawLegacyDeviceRef = "dev-" + rawSafeUid + suffix;
-        if (l3.devices().revoked(legacyDeviceRef)
-                || (!rawLegacyDeviceRef.equals(legacyDeviceRef) && l3.devices().revoked(rawLegacyDeviceRef))) {
+        if (l3.devices().revoked(legacyDeviceRef32)
+                || (!legacyDeviceRef48.equals(legacyDeviceRef32) && l3.devices().revoked(legacyDeviceRef48))
+                || (!rawLegacyDeviceRef.equals(legacyDeviceRef48) && l3.devices().revoked(rawLegacyDeviceRef))) {
             throw new com.netlivecowork.channel.contract.ChannelContractException(
                 com.netlivecowork.channel.contract.ChannelErrorCode.PERMISSION_DENIED,
                 "This device was revoked by an administrator");

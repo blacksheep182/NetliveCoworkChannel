@@ -17,7 +17,7 @@ final class SessionCreationBackend {
                            BackendRegistry registry,BackendProtocol protocol,String sink) {
         this.db=db;this.clock=clock;this.client=client;this.identities=identities;this.registry=registry;this.protocol=protocol;this.sink=sink;
     }
-    private record Workspace(BackendService service,String id,SessionWorkspace summary) {}
+    private record Workspace(BackendService service,String id,SessionWorkspace summary,long resourceEpoch) {}
     private Map<String,String> headers(BackendService service,TrustedCall call) {
         var identity=identities.catalogIdentity(call,service.serviceRef());
         if(identity==null || identity.validUntil()==null || !identity.validUntil().isAfter(clock.instant())
@@ -46,7 +46,7 @@ final class SessionCreationBackend {
                     String id=ws.workspaceId();
                     if((!id.matches("ws-[a-f0-9]{32}") && !id.matches("ws_[a-f0-9]{24}")) || !seen.add(id))
                         throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid workspace identity");
-                    result.add(new Workspace(service,id,protocol.workspace(service,id,ws.label(),true)));
+                    result.add(new Workspace(service,id,protocol.workspace(service,id,ws.label(),true),allowed.resourceEpoch()));
                 }
                 continue;
             }
@@ -59,7 +59,7 @@ final class SessionCreationBackend {
             for(var item:body.path("items")) {
                 Json.onlyFields(item,"workspace_id","label");String id=Json.text(item,"workspace_id");
                 if(!id.matches("ws-[a-f0-9]{32}") || !seen.add(id))throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid workspace identity");
-                result.add(new Workspace(service,id,protocol.workspace(service,id,Json.text(item,"label"),true)));
+                result.add(new Workspace(service,id,protocol.workspace(service,id,Json.text(item,"label"),true),0L));
             }
         }
         return List.copyOf(result);
@@ -105,15 +105,9 @@ final class SessionCreationBackend {
             throw error;
         }
         boolean send=false;
+        Long pinnedEpoch = liteMode ? (chosen.resourceEpoch() > 0L ? chosen.resourceEpoch() : 1L) : null;
         if(original==null) {
             if(lookupOnly)throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,"No backend dispatch is confirmed; do not resend the creation request");
-            Long pinnedEpoch = null;
-            if (liteMode) {
-                try {
-                    long ep = protocol.lite().listAllowed(chosen.service()).resourceEpoch();
-                    if (ep > 0L) pinnedEpoch = ep;
-                } catch (RuntimeException ignored) { /* Fallback to 1L on retry if unavailable */ }
-            }
             send = db.update("""
                 INSERT INTO backend_session_creations(request_key,service_ref,workspace_id,workspace_ref,digest,resource_epoch)
                 VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING
@@ -129,6 +123,7 @@ final class SessionCreationBackend {
                 var liteBody = Json.obj().put("request_key", key).put("workspace_id", chosen.id()).put("prompt", prompt);
                 var liteHeaders = new java.util.HashMap<>(delegation);
                 liteHeaders.put("X-Channel-Features", L3LiteClient.LITE_FEATURE);
+                liteHeaders.put("X-Expected-Resource-Epoch", String.valueOf(pinnedEpoch));
                 liteHeaders.put("Content-Type", "application/json");
                 var reply = client.exchange(chosen.service(), "POST", BackendProtocol.PREFIX + "/sessions",
                     Json.write(liteBody), liteHeaders);

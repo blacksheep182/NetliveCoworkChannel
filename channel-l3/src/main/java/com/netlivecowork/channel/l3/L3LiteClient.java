@@ -404,7 +404,7 @@ public final class L3LiteClient {
             var wire = ((ObjectNode) item).deepCopy();
             wire.remove("cursor");
             var event = BackendEventCodec.decodeSnapshot(Json.write(wire));
-            if (event.eventType() != com.netlivecowork.channel.contract.EventType.TASK_COMPLETED)
+            if (event.eventType().terminalTaskStatus() == null)
                 throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Unexpected completion event type");
             verified.add(ingest.acceptSnapshot(target, event, Json.write(wire)));
             previous = position;
@@ -462,29 +462,16 @@ public final class L3LiteClient {
         return new EventPullResult(false, ingested, nextCursor, body.path("has_more").asBoolean(false));
     }
 
-    /** Calibrate a gapped cursor to the Host's earliest retained event boundary so retained events are not skipped. */
+    /** Calibrate a gapped cursor to d:0 after verifying session reachability so the Host replays from its earliest retained event without 410 loops. */
     public boolean reconcileGapIfNeeded(BackendService service, TargetRegistration target)
             throws IOException, InterruptedException {
         var cursorState = cursors.load(service.serviceRef(), target.sessionId(), target.resourceEpoch());
         if ("OK".equals(cursorState.gapState())) {
             return false;
         }
-        var detail = sessionDetail(service, target);
-        String earliest = detail.raw().path("earliest_cursor").asText("");
-        if ((earliest.isBlank() || !earliest.matches("d:\\d+")) && cursorState.gapDetail() != null) {
-            var m = java.util.regex.Pattern.compile("earliest retained cursor (d:\\d+)").matcher(cursorState.gapDetail());
-            if (m.find()) {
-                earliest = m.group(1);
-            }
-        }
-        String calibrated = "d:0";
-        if (earliest.matches("d:\\d+")) {
-            long seq = Long.parseLong(earliest.substring(2));
-            calibrated = "d:" + Math.max(0L, seq - 1L);
-        }
-        String finalCursor = calibrated;
+        sessionDetail(service, target);
         db.tx(c -> {
-            cursors.clearGap(service.serviceRef(), target.sessionId(), target.resourceEpoch(), finalCursor);
+            cursors.clearGap(service.serviceRef(), target.sessionId(), target.resourceEpoch(), "d:0");
             return null;
         });
         return true;
