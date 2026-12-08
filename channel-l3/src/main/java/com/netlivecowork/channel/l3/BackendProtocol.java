@@ -49,18 +49,21 @@ final class BackendProtocol {
         if (lite == null) return false;
         if (lite.isLiteEnabled(service.serviceRef())) return true;
         if (!lite.isRolledBackToV1(service.serviceRef()) && L3LiteClient.isLiteCapabilities(rawCaps)) {
-            db.tx(c -> {
-                if (lite.isLiteEnabled(service.serviceRef())) return null;
+            return Boolean.TRUE.equals(db.tx(c -> {
+                if (lite.isLiteEnabled(service.serviceRef())) return Boolean.TRUE;
+                if (lite.isRolledBackToV1(service.serviceRef())) return Boolean.FALSE;
                 Long inFlight = excludeOperationRef == null
                     ? db.queryOne("""
                         SELECT COUNT(*) FROM dispatches
-                        WHERE service_ref=? AND (phase IN ('REGISTERED', 'QUEUED', 'DISPATCHING')
+                        WHERE service_ref=? AND ((phase='REGISTERED' AND request_digest IS NOT NULL)
+                          OR phase IN ('QUEUED', 'DISPATCHING')
                           OR (phase='SENT_UNKNOWN' AND lease_until IS NOT NULL AND lease_until > ?))
                         """, rs -> rs.getLong(1), service.serviceRef(), clock.instant().toString())
                     : db.queryOne("""
                         SELECT COUNT(*) FROM dispatches
                         WHERE service_ref=? AND operation_ref<>?
-                          AND (phase IN ('REGISTERED', 'QUEUED', 'DISPATCHING')
+                          AND ((phase='REGISTERED' AND request_digest IS NOT NULL)
+                            OR phase IN ('QUEUED', 'DISPATCHING')
                             OR (phase='SENT_UNKNOWN' AND lease_until IS NOT NULL AND lease_until > ?))
                         """, rs -> rs.getLong(1), service.serviceRef(), excludeOperationRef, clock.instant().toString());
                 if (inFlight != null && inFlight > 0L) {
@@ -72,9 +75,8 @@ final class BackendProtocol {
                 } catch (ChannelContractException e) {
                     if (e.code() != ChannelErrorCode.INVALID_ARGUMENT) throw e;
                 }
-                return null;
-            });
-            return true;
+                return Boolean.TRUE;
+            }));
         }
         return false;
     }

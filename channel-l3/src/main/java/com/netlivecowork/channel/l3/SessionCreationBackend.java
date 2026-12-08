@@ -128,11 +128,15 @@ final class SessionCreationBackend {
                 var reply = client.exchange(chosen.service(), "POST", BackendProtocol.PREFIX + "/sessions",
                     Json.write(liteBody), liteHeaders);
                 if (!reply.success()) {
-                    ChannelErrorCode code = reply.status() == 401 ? ChannelErrorCode.AUTH_REQUIRED
-                        : reply.status() == 403 ? ChannelErrorCode.PERMISSION_DENIED
-                        : reply.status() == 400 ? ChannelErrorCode.INVALID_ARGUMENT : ChannelErrorCode.OUTCOME_UNKNOWN;
-                    if (reply.status() == 400 || reply.status() == 401 || reply.status() == 403)
+                    if (reply.status() >= 400 && reply.status() < 500) {
+                        ChannelErrorCode code = switch (reply.status()) {
+                            case 401 -> ChannelErrorCode.AUTH_REQUIRED;
+                            case 403 -> ChannelErrorCode.PERMISSION_DENIED;
+                            case 409 -> ChannelErrorCode.REQUEST_CONFLICT;
+                            default -> ChannelErrorCode.INVALID_ARGUMENT;
+                        };
                         throw new SessionCreation.NotStarted(code, "宿主确认尚未创建会话，请检查登录、工作空间授权和默认模型配置。");
+                    }
                     throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN, "创建结果尚未确认；请核对原请求。");
                 }
                 var result = Json.read(reply.body());
@@ -153,6 +157,10 @@ final class SessionCreationBackend {
                 }
                 if (lookupEpoch <= 0L) lookupEpoch = 1L;
                 var lookup = protocol.lite().lookupReceipt(chosen.service(), key, "session.create", subject, null, lookupEpoch);
+                if ("rejected".equals(lookup.status())) {
+                    throw new SessionCreation.NotStarted(ChannelErrorCode.INVALID_ARGUMENT,
+                        "宿主确认尚未创建会话，请检查登录、工作空间授权和默认模型配置。");
+                }
                 if (!"accepted".equals(lookup.status()) && !"applied".equals(lookup.status())) {
                     throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN, "创建结果尚未确认；请核对原请求。");
                 }
