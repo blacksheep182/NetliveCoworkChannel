@@ -174,6 +174,16 @@ class SessionCreationBackendTest {
             assertTrue(f.module.lite().isLiteEnabled(TestFixtures.SERVICE));
         }
     }
+    @Test void explicitRollbackNegotiatesAndCachesV1Separately() throws Exception {
+        try(var f=new Fixture(false)) {
+            f.backend.dualProtocol=true;f.backend.liteInteractions=true;
+            String workspace=f.workspace();
+            assertTrue(f.module.lite().isLiteEnabled(TestFixtures.SERVICE));
+            f.module.cutover().rollbackToV1(TestFixtures.SERVICE);
+            assertEquals(workspace,f.workspace());
+            assertTrue(f.module.lite().isRolledBackToV1(TestFixtures.SERVICE));
+        }
+    }
     @Test void explicitHostPreflightEvidenceAllowsADefinitiveRejection() throws Exception {
         try(var f=new Fixture(true)) {
             String workspace=f.workspace();f.mode="preflight-rejected";

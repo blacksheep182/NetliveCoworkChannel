@@ -243,10 +243,20 @@ public final class EventIngestService {
         String operationRef = requestKey == null ? null
             : dispatches.operationRefForRequest(target.serviceRef(), target.sessionId(), requestKey);
         if (operationRef == null && requestKey != null) {
-            operationRef = db.queryOne("""
-                SELECT operation_ref FROM backend_session_creations
-                WHERE request_key=? AND service_ref=? AND target_ref=? AND resource_epoch=?
-                """, r -> r.getString(1), requestKey, target.serviceRef(), target.targetRef(), target.resourceEpoch());
+            record CreationBinding(String targetRef, String operationRef) {}
+            var creation = db.queryOne("""
+                SELECT target_ref, operation_ref FROM backend_session_creations
+                WHERE request_key=? AND service_ref=? AND resource_epoch=?
+                  AND (target_ref=? OR (target_ref IS NULL AND operation_ref IS NULL
+                       AND (protocol_mode=? OR protocol_mode IS NULL)))
+                """, r -> new CreationBinding(r.getString(1), r.getString(2)), requestKey, target.serviceRef(),
+                target.resourceEpoch(), target.targetRef(), L3LiteClient.MODE_LITE_V2);
+            if (creation != null) {
+                // The catalog can discover the session before creation recovery binds its target and operation.
+                if (creation.targetRef() == null)
+                    return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("Session creation is pending recovery"));
+                operationRef = creation.operationRef();
+            }
         }
         // Strictly scope delivery to causal request correlation OR active explicit subscription.
         if (operationRef == null && !hasActiveSubscription) {

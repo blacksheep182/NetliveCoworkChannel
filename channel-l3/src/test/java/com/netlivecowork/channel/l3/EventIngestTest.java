@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.netlivecowork.channel.contract.ChannelErrorCode;
+import com.netlivecowork.channel.contract.EventSource;
+import com.netlivecowork.channel.contract.VerifiedBackendEvent;
 import com.netlivecowork.channel.contract.json.Json;
 import com.netlivecowork.channel.contract.json.PacketJson;
 import com.netlivecowork.channel.infra.Db;
@@ -174,6 +176,62 @@ class EventIngestTest {
             operationRef);
         assertNotNull(requestKey);
         return requestKey;
+    }
+
+    @Test
+    void pendingLiteCreationKeepsFirstEventUntilRecovery() {
+        var intake = new TestFixtures.RecordingIntake();
+        try (Db db = TestFixtures.db(tempDir);
+             L3Module module = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(), intake)) {
+            TestFixtures.seed(module, "http://localhost");
+            var target = module.registry().target(TestFixtures.TARGET);
+            db.update("""
+                INSERT INTO backend_session_creations(request_key,service_ref,workspace_id,workspace_ref,
+                    digest,resource_epoch,protocol_mode) VALUES(?,?,'ws','ws','digest',?,?)
+                """, "original-key", target.serviceRef(), target.resourceEpoch(), L3LiteClient.MODE_LITE_V2);
+            var event = PacketJson.decAgentEvent(TestFixtures.agentEvent("first-event", "original-key", "reply"));
+
+            var pending = module.events().ingestPaginatedEvent(target, event, "d:1", false);
+            assertFalse(pending.accepted());
+            assertEquals(ChannelErrorCode.UNAVAILABLE.name(), pending.error().code());
+            assertEquals("d:0", module.cursors().load(target.serviceRef(), target.sessionId(), target.resourceEpoch()).committedCursor());
+            assertTrue(intake.received().isEmpty());
+
+            db.update("UPDATE backend_session_creations SET target_ref=?, operation_ref=? WHERE request_key=?",
+                target.targetRef(), "original-operation", "original-key");
+            assertTrue(module.events().ingestPaginatedEvent(target, event, "d:1", false).accepted());
+            assertEquals("d:1", module.cursors().load(target.serviceRef(), target.sessionId(), target.resourceEpoch()).committedCursor());
+            assertEquals(1, intake.received().size());
+            assertEquals("original-operation", intake.received().getFirst().operationRef());
+        }
+    }
+
+    @Test
+    void rejectedLegacyEventDoesNotStarveTheNextEvent() {
+        var intake = new TestFixtures.RecordingIntake();
+        try (Db db = TestFixtures.db(tempDir);
+             L3Module module = new L3Module(db, Clock.fixed(TestFixtures.NOW, java.time.ZoneOffset.UTC), TestFixtures.settings(), intake)) {
+            db.ddl("""
+                CREATE TABLE backend_events(backend_event_ref TEXT PRIMARY KEY, verified_json TEXT, forward_status TEXT,
+                    next_attempt_at INTEGER, acked_at TEXT, updated_at INTEGER)
+                """);
+            for (int i = 1; i <= 2; i++) {
+                String id = "event-" + i;
+                var event = PacketJson.decAgentEvent(TestFixtures.agentEvent(id, null, "reply"));
+                var verified = new VerifiedBackendEvent(id, new EventSource("svc/session/1", id), null,
+                    TestFixtures.TARGET, null, event.eventType(), event.occurredAt(), event.order(), event.payload());
+                db.update("INSERT INTO backend_events VALUES(?,?,'pending',?,NULL,?)",
+                    id, Json.write(PacketJson.enc(verified)), (long) i, (long) i);
+            }
+            intake.accepting = false;
+            assertEquals(0, module.forwardOnce(1));
+            assertEquals(1, intake.attempts);
+            intake.accepting = true;
+            assertEquals(1, module.forwardOnce(1));
+            assertEquals("event-2", intake.received().getFirst().backendEventRef());
+            assertEquals(1, module.forwardOnce(1));
+            assertEquals("event-1", intake.received().getLast().backendEventRef());
+        }
     }
 
     @Test

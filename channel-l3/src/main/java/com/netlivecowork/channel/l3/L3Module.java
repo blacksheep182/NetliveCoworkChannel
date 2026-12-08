@@ -18,6 +18,7 @@ import java.util.concurrent.Executors;
  */
 public final class L3Module implements AutoCloseable {
 
+    private final Clock clock;
     private final Db db;
     private final ApplicationIntakePort intake;
     private final L3Settings settings;
@@ -57,7 +58,8 @@ public final class L3Module implements AutoCloseable {
         this.db = db;
         this.intake = intake;
         L3Schema.apply(db);
-        this.registry = new BackendRegistry(db, Objects.requireNonNull(clock, "clock"));
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.registry = new BackendRegistry(db, clock);
         L3Settings resolvedSettings = settings == null ? L3Settings.defaults() : settings;
         this.settings = resolvedSettings;
         this.executor = Executors.newVirtualThreadPerTaskExecutor();
@@ -125,8 +127,9 @@ public final class L3Module implements AutoCloseable {
         }
         var pending = db.query("""
             SELECT backend_event_ref, verified_json FROM backend_events
-            WHERE forward_status IN ('pending', 'sending') ORDER BY updated_at LIMIT ?
-            """, rs -> new String[]{rs.getString(1), rs.getString(2)}, limit);
+            WHERE forward_status IN ('pending', 'sending') AND COALESCE(next_attempt_at, 0) <= ?
+            ORDER BY COALESCE(next_attempt_at, 0), updated_at, backend_event_ref LIMIT ?
+            """, rs -> new String[]{rs.getString(1), rs.getString(2)}, clock.millis(), limit);
         int acked = 0;
         for (String[] row : pending) {
             try {
@@ -137,10 +140,15 @@ public final class L3Module implements AutoCloseable {
                     db.update("UPDATE backend_events SET forward_status='acked', acked_at=? WHERE backend_event_ref=?",
                         java.time.Instant.now().toString(), row[0]);
                     acked++;
+                    continue;
                 }
             } catch (Exception ignored) {
-                // Keep row pending for retry on next tick.
+                // Retry failed deliveries in the same order as unacknowledged ones.
             }
+            db.update("""
+                UPDATE backend_events SET next_attempt_at=?
+                WHERE backend_event_ref=? AND forward_status IN ('pending', 'sending')
+                """, clock.millis() + settings.forwardInitialBackoffMs(), row[0]);
         }
         return acked;
     }

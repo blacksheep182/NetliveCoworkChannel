@@ -31,6 +31,7 @@ final class BackendProtocol {
         return r;
     }
     JsonNode rawCapabilities(BackendService service) throws IOException, InterruptedException {
+        if (lite != null && lite.isRolledBackToV1(service.serviceRef())) return originalCapabilities(service, false);
         return rawCapabilities(service, V1_FEATURES + "," + L3LiteClient.LITE_FEATURE);
     }
     JsonNode originalCapabilities(BackendService service, boolean originalLite) throws IOException, InterruptedException {
