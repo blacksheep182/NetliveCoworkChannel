@@ -557,13 +557,15 @@ public final class EventIntakeService implements ApplicationIntakePort {
         java.util.Set<String> replyEntries = new java.util.HashSet<>();
         for (RequestRepository.ReplyRelation relation : requests.replyRelationsForFlow(flowId)) {
             replyEntries.add(relation.entryRef());
-            plans.computeIfAbsent(key(relation.entryRef(), relation.destinationRef(),
-                    relation.destinationRevision()),
-                ignored -> new DeliveryPlan(relation.entryRef(), relation.destinationRef(),
-                    relation.destinationRevision()))
-                .relations.add(new DeliveryRepository.RelationRow(null,
-                    DeliveryRepository.RelationType.REPLY, relation.relationId(), 1L,
-                    relation.authorizedBy(), true));
+            if (observed == null) {
+                plans.computeIfAbsent(key(relation.entryRef(), relation.destinationRef(),
+                        relation.destinationRevision()),
+                    ignored -> new DeliveryPlan(relation.entryRef(), relation.destinationRef(),
+                        relation.destinationRevision()))
+                    .relations.add(new DeliveryRepository.RelationRow(null,
+                        DeliveryRepository.RelationType.REPLY, relation.relationId(), 1L,
+                        relation.authorizedBy(), true));
+            }
         }
         DeliveryPlan observedPlan = null;
         if (observed != null && !replyEntries.contains(observed.entryRef())) {
