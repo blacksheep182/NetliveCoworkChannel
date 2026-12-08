@@ -18,4 +18,4 @@ application-local.yml
 premium-audit.json
 
 # Short socket/temp directory used by isolated local verification.
-/work/tmp/
+/work/

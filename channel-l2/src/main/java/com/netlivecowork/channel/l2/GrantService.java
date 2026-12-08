@@ -121,7 +121,7 @@ public final class GrantService {
         var binding = db.queryOne("""
             SELECT e.tenant_ref, e.workspace_ref, i.caller_ref, m.num_val FROM l2_entries e
             JOIN l2_identity_bindings i ON i.entry_ref=e.entry_ref AND i.account_binding_epoch=e.account_binding_epoch
-              AND i.external_subject_kind='USER' AND i.external_subject_key='host-web'
+              AND i.external_subject_kind='USER' AND i.external_subject_key IN ('host-web', 'host-welink')
             LEFT JOIN l2_kv_store m ON m.kind='MANAGED_ENTRY' AND e.channel_policy_ref=('host/' || m.k1 || '/' || m.meta)
             WHERE e.entry_ref=? AND (m.k2 IS NULL OR m.k2=i.caller_ref)
             """, r -> new CreationBinding(r.getString(1), r.getString(2), r.getString(3),
@@ -312,6 +312,26 @@ public final class GrantService {
                 && denied.code() == ChannelErrorCode.UNAVAILABLE) {
                 throw denied;
             }
+            return false;
+        }
+    }
+
+    boolean beginSharedDelivery(String delivery, String entryRef) {
+        try {
+            return withEntryPermissions(entryRef, true, () -> db.tx(c -> {
+                for (String operation : db.query("""
+                    SELECT rr.operation_ref FROM l2_outbox_relations r
+                    JOIN l2_reply_relations rr ON rr.relation_id=r.relation_ref
+                    WHERE r.delivery_id=? AND r.relation_type='REPLY' AND r.active=1
+                      AND rr.status='ACTIVE' AND rr.shared=1
+                    """, rs -> rs.getString(1), delivery)) {
+                    if (current(operation)) {
+                        return true;
+                    }
+                }
+                return false;
+            }));
+        } catch (ChannelContractException denied) {
             return false;
         }
     }

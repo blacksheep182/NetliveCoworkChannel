@@ -315,11 +315,17 @@ public final class EventIntakeService implements ApplicationIntakePort {
         }
         if (event.type().isTaskEvent() && taskRef != null
             && !updateTask(event.type(), event.payload(), taskRef)) {
-            // 晚到旧状态：记录事件但不投递（INV-27）；保留已生成的规范包，不清空包身份。
-            events.markState(event.source().resourceRef(), event.source().sourceEventId(),
-                EventRepository.EventState.SKIPPED_STALE, current.packetId(), current.packetJson(),
-                "stale revision");
-            return false;
+            boolean alreadySameTerminal = observed != null && backendTaskId != null
+                && event.type().terminalTaskStatus() != null
+                && java.util.Optional.ofNullable(requests.taskByBackend(targetRef, backendTaskId))
+                    .map(t -> t.status() == event.type().terminalTaskStatus()).orElse(false);
+            if (!alreadySameTerminal) {
+                // 晚到旧状态：记录事件但不投递（INV-27）；保留已生成的规范包，不清空包身份。
+                events.markState(event.source().resourceRef(), event.source().sourceEventId(),
+                    EventRepository.EventState.SKIPPED_STALE, current.packetId(), current.packetJson(),
+                    "stale revision");
+                return false;
+            }
         }
 
         // 单 worker 领取规范化：并发（后台泵 + 周期 tick）不得为同一事件生成两个规范包与两份投递（INV-31）。
@@ -548,7 +554,9 @@ public final class EventIntakeService implements ApplicationIntakePort {
                                     String workspace, String taskRef, HostSubscriptionDeliveries.Basis observed) {
         Map<String, DeliveryPlan> plans = new LinkedHashMap<>();
         String flowId = packet.correlation().flowId();
+        java.util.Set<String> replyEntries = new java.util.HashSet<>();
         for (RequestRepository.ReplyRelation relation : requests.replyRelationsForFlow(flowId)) {
+            replyEntries.add(relation.entryRef());
             plans.computeIfAbsent(key(relation.entryRef(), relation.destinationRef(),
                     relation.destinationRevision()),
                 ignored -> new DeliveryPlan(relation.entryRef(), relation.destinationRef(),
@@ -558,7 +566,7 @@ public final class EventIntakeService implements ApplicationIntakePort {
                     relation.authorizedBy(), true));
         }
         DeliveryPlan observedPlan = null;
-        if (observed != null) {
+        if (observed != null && !replyEntries.contains(observed.entryRef())) {
             observedPlan = plans.computeIfAbsent(key(observed.entryRef(), observed.destinationRef(),
                     observed.destinationRevision()), ignored -> new DeliveryPlan(observed.entryRef(),
                     observed.destinationRef(), observed.destinationRevision()));

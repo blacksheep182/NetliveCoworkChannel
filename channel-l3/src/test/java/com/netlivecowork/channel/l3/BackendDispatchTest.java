@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.netlivecowork.channel.contract.ChannelErrorCode;
@@ -19,6 +20,7 @@ import com.netlivecowork.channel.contract.OperationLookup;
 import com.netlivecowork.channel.contract.OperationResult;
 import com.netlivecowork.channel.contract.ReceiptPacket;
 import com.netlivecowork.channel.contract.ReceiptPayload;
+import com.netlivecowork.channel.contract.TrustedCall;
 import com.netlivecowork.channel.infra.Db;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -32,6 +34,73 @@ class BackendDispatchTest {
 
     @TempDir
     Path tempDir;
+
+    @Test void pendingLegacyLeaseAllowsRetryAfterDrain() throws Exception {
+        try (var db=TestFixtures.db(tempDir);
+             var backend=new TestBackend(call->TestBackend.Response.json(202,accepted(call)));
+             var module=module(TestFixtures.settings(),backend,db)) {
+            var store=new DispatchStore(db,Clock.systemUTC());
+            var resolved=new TargetResolver.Resolved(module.registry().target(TestFixtures.TARGET),module.registry().service(TestFixtures.SERVICE));
+            store.create(TestFixtures.submit("old-lease","first"),resolved);
+            store.claim("old-lease","sender",Instant.now(),java.time.Duration.ofMinutes(1));
+            backend.liteInteractions=true;
+            var next=TestFixtures.submit("after-lease","next");
+            var waiting=module.access().submitCommand(next,TestFixtures.call()).toCompletableFuture().join();
+            assertEquals(DispatchStatus.NOT_SENT,waiting.status());
+            assertNull(waiting.receipt());
+            assertTrue(waiting.error().retryable());
+            assertEquals(0,backend.callCount());
+            db.update("UPDATE dispatches SET lease_until=NULL WHERE operation_ref=?", "old-lease");
+            var sent=module.access().submitCommand(next,TestFixtures.call()).toCompletableFuture().join();
+            assertEquals(DispatchStatus.AGENT_ACCEPTED,sent.status());
+            assertEquals(1,backend.calls().stream().filter(c->"POST".equals(c.method())).count());
+        }
+    }
+
+    @Test void modeChangeDuringAuthorizationDoesNotSendOrBindTheOldProtocol() throws Exception {
+        try (Db db=TestFixtures.db(tempDir);
+             TestBackend backend=new TestBackend(call -> TestBackend.Response.json(202, accepted(call)))) {
+            var original=TestFixtures.identities();
+            var identities=new BackendIdentityResolver() {
+                public Registration registration(String ref) { return original.registration(ref); }
+                public String principalRef(String ref,String issuer,String subject) { return original.principalRef(ref,issuer,subject); }
+                public Delegation obtain(TrustedCall call,BackendCallBinding binding) {
+                    db.update("UPDATE backend_services SET protocol_mode=? WHERE service_ref=?",L3LiteClient.MODE_LITE_V2,TestFixtures.SERVICE);
+                    return original.obtain(call,binding);
+                }
+            };
+            try (var module=new L3Module(db,Clock.systemUTC(),TestFixtures.settings(),new TestFixtures.RecordingIntake(),ServiceCredentialResolver.NOOP,identities)) {
+                TestFixtures.seed(module,backend.baseUrl());
+                var outcome=module.access().submitCommand(TestFixtures.submit("op-switch","hello"),TestFixtures.call()).toCompletableFuture().get();
+                assertEquals(DispatchStatus.NOT_SENT,outcome.status());
+                assertEquals(ChannelErrorCode.UNAVAILABLE,outcome.error().errorCode());
+                assertEquals(0,backend.callCount());
+                assertEquals("REGISTERED",db.queryOne("SELECT phase FROM dispatches WHERE operation_ref='op-switch' AND request_digest IS NULL",r->r.getString(1)));
+            }
+        }
+    }
+
+    @Test
+    void historicalLiteMessageWithRegisteredSinkUsesItsReceiptWithoutResending() throws Exception {
+        try (Db db=TestFixtures.db(tempDir); TestBackend backend=new TestBackend(call -> {
+            if ("POST".equals(call.method())) return TestBackend.Response.status(503);
+            String key=call.path().substring(call.path().lastIndexOf('/')+1);
+            return TestBackend.Response.json(200, """
+                {"request_key":"%s","status":"accepted","action":"message.submit","resource_epoch":1,
+                 "principal":"user-1","session_id":"%s","receipt":{"request_id":"channel:%s",
+                 "action":"message.submit","session_id":"%s","owner":"user-1","state":"accepted"}}
+                """.formatted(key,TestFixtures.SESSION,key,TestFixtures.SESSION));
+        }); var module=module(TestFixtures.settings(),backend,db)) {
+            backend.liteInteractions=true;
+            module.events().registerSink(TestFixtures.SINK,TestFixtures.SERVICE,"fixture");
+            var submitted=module.access().submitCommand(TestFixtures.submit("op-history","hello"),TestFixtures.call()).toCompletableFuture().get();
+            assertEquals(DispatchStatus.OUTCOME_UNKNOWN,submitted.status());
+            assertEquals(1,db.update("UPDATE dispatches SET request_digest=substr(request_digest,6) WHERE operation_ref='op-history' AND request_digest LIKE 'lite:%'"));
+            var recovered=module.access().lookupOperation("op-history",TestFixtures.call()).toCompletableFuture().get();
+            assertEquals(DispatchStatus.AGENT_ACCEPTED,recovered.status());
+            assertEquals(1L,backend.calls().stream().filter(c -> "POST".equals(c.method())).count());
+        }
+    }
 
     @Test
     void resumeUsesBoundBackendRequestAndPreservesItsReceipt() throws Exception {

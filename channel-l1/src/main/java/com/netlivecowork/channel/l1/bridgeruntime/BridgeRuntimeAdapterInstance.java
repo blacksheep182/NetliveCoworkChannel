@@ -1,0 +1,1436 @@
+package com.netlivecowork.channel.l1.bridgeruntime;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.netlivecowork.channel.contract.ChannelContractException;
+import com.netlivecowork.channel.contract.ChannelDelivery;
+import com.netlivecowork.channel.contract.ChannelError;
+import com.netlivecowork.channel.contract.ChannelErrorCode;
+import com.netlivecowork.channel.contract.ChannelOperation;
+import com.netlivecowork.channel.contract.ChannelResponse;
+import com.netlivecowork.channel.contract.ContentPart;
+import com.netlivecowork.channel.contract.DeliveryAttempt;
+import com.netlivecowork.channel.contract.DeliveryReceipt;
+import com.netlivecowork.channel.contract.EventPayload;
+import com.netlivecowork.channel.contract.IngressRequest;
+import com.netlivecowork.channel.contract.IngressResolution;
+import com.netlivecowork.channel.contract.InteractionPrompt;
+import com.netlivecowork.channel.contract.InteractionRespondPayload;
+import com.netlivecowork.channel.contract.InteractionResponse;
+import com.netlivecowork.channel.contract.OperationResult;
+import com.netlivecowork.channel.contract.QuestionAnswer;
+import com.netlivecowork.channel.contract.QuestionItem;
+import com.netlivecowork.channel.contract.ResolvedDestination;
+import com.netlivecowork.channel.contract.SecretValue;
+import com.netlivecowork.channel.contract.VerifiedIngress;
+import com.netlivecowork.channel.contract.adapter.ActivationResult;
+import com.netlivecowork.channel.contract.adapter.AdapterInstance;
+import com.netlivecowork.channel.contract.adapter.AdapterInstanceConfig;
+import com.netlivecowork.channel.contract.adapter.AuthPort;
+import com.netlivecowork.channel.contract.adapter.AuthSession;
+import com.netlivecowork.channel.contract.adapter.ConnectResult;
+import com.netlivecowork.channel.contract.adapter.ConnectionAttempt;
+import com.netlivecowork.channel.contract.adapter.ConnectionEvent;
+import com.netlivecowork.channel.contract.adapter.ConnectionPort;
+import com.netlivecowork.channel.contract.adapter.ProbeResult;
+import com.netlivecowork.channel.contract.adapter.StopReason;
+import com.netlivecowork.channel.contract.json.Json;
+import com.netlivecowork.channel.contract.port.AdapterHost;
+import com.netlivecowork.channel.contract.port.DeliveryPort;
+import com.netlivecowork.channel.l1.render.PlainTextRenderer;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * WeLink 助手（@wecode/bridge-runtime-sdk）L1 Adapter 实例。
+ *
+ * <p>职责：
+ * <ul>
+ *   <li>通过 {@link AuthPort} 驱动扫码授权（{@code qrcodeAuth.run}），授权成功后将 AK/SK 加密落盘并自动建立网关连接。</li>
+ *   <li>桥接 {@code ThirdPartyAgentProvider} 回调：支持单聊（direct）与群聊（group，含 {@code chatHistory}、{@code atList}、
+ *       {@code quoteMessageId}、{@code suppressReply}）。</li>
+ *   <li>通过 {@link DeliveryPort} 将 L2 出站事件映射为 {@code ProviderFact} 流（request run 走 {@code run.push}，
+ *       主动通知与完成提醒走 {@code outbound.emit} + {@code businessPush}）。</li>
+ *   <li>桥接问题（{@code question.ask} / {@code replyQuestion}）与权限审批（{@code permission.ask} / {@code replyPermission}）。</li>
+ * </ul>
+ */
+public final class BridgeRuntimeAdapterInstance implements AdapterInstance, ConnectionPort, DeliveryPort, AuthPort {
+
+    private static final Logger log = LoggerFactory.getLogger(BridgeRuntimeAdapterInstance.class);
+    private static final int MAX_GROUP_HISTORY_ITEMS = 12;
+
+    /** 可替换的 sidecar 传输层，便于单元测试注入假 sidecar。 */
+    public interface SidecarTransport extends AutoCloseable {
+        void start();
+        boolean isRunning();
+        CompletableFuture<JsonNode> request(String method, ObjectNode payload, long timeoutMs);
+        @Override
+        void close();
+    }
+
+    private record Credentials(String ak, String sk, String assistantAccount, String assistantName) {}
+
+    private record SessionRoute(
+        String toolSessionId,
+        String domain,
+        String sessionType,
+        String sessionId,
+        String imGroupId
+    ) {
+        boolean isGroup() {
+            return "group".equalsIgnoreCase(sessionType) || (imGroupId != null && !imGroupId.isBlank());
+        }
+
+        String effectiveBusinessId(String fallbackUser) {
+            if (isGroup()) {
+                return (imGroupId != null && !imGroupId.isBlank()) ? imGroupId : sessionId;
+            }
+            if (fallbackUser != null && !fallbackUser.isBlank()) return fallbackUser;
+            return sessionId;
+        }
+    }
+
+    private static final class ActiveRun {
+        final String runId;
+        final String toolSessionId;
+        final boolean group;
+        final String businessMessageId;
+        final String sendUserAccount;
+        final AtomicLong seq = new AtomicLong(0);
+        volatile String taskRef;
+        volatile boolean emittedText;
+        volatile boolean ended;
+
+        ActiveRun(String runId, String toolSessionId, boolean group, String businessMessageId, String sendUserAccount) {
+            this.runId = runId;
+            this.toolSessionId = toolSessionId;
+            this.group = group;
+            this.businessMessageId = businessMessageId;
+            this.sendUserAccount = sendUserAccount;
+        }
+    }
+
+    private record PendingInteraction(
+        String interactionRef,
+        long revision,
+        String toolSessionId,
+        SessionRoute route,
+        InteractionPrompt prompt
+    ) {}
+
+    private final AdapterInstanceConfig config;
+    private final AdapterHost host;
+    private final SidecarTransport sidecar;
+    private final Object lifecycleLock = new Object();
+
+    private final AtomicLong eventSeq = new AtomicLong(0);
+    private final Map<String, AuthSession> authSessions = new ConcurrentHashMap<>();
+    private final Map<String, CompletableFuture<AuthSession>> initialQrWaiters = new ConcurrentHashMap<>();
+    private final Map<String, SessionRoute> sessionRoutes = new ConcurrentHashMap<>();
+    private final Map<String, ActiveRun> runsById = new ConcurrentHashMap<>();
+    private final Map<String, ActiveRun> runsByTaskRef = new ConcurrentHashMap<>();
+    private final Map<String, ActiveRun> latestRunBySession = new ConcurrentHashMap<>();
+    private final Map<String, PendingInteraction> pendingQuestions = new ConcurrentHashMap<>();
+    private final Map<String, PendingInteraction> pendingPermissions = new ConcurrentHashMap<>();
+    private final Map<String, String> workspaceLabels = new ConcurrentHashMap<>();
+
+    private volatile boolean active;
+    private volatile boolean stopped;
+    private volatile long currentGeneration = 1L;
+    private volatile Credentials cachedCredentials;
+    private volatile String lastRuntimeState = "idle";
+
+    public BridgeRuntimeAdapterInstance(AdapterInstanceConfig config, AdapterHost host) {
+        this(config, host, null);
+    }
+
+    public BridgeRuntimeAdapterInstance(AdapterInstanceConfig config, AdapterHost host,
+                                        Function<BridgeRuntimeAdapterInstance, SidecarTransport> transportFactory) {
+        this.config = Objects.requireNonNull(config, "config");
+        this.host = Objects.requireNonNull(host, "host");
+        this.sidecar = transportFactory != null
+            ? transportFactory.apply(this)
+            : createProcessTransport();
+    }
+
+    private SidecarTransport createProcessTransport() {
+        JsonNode settings = config.settings();
+        String nodeCmd = settings.path(BridgeRuntimeAdapterFactory.SETTING_NODE_COMMAND).asText("node");
+        String scriptStr = settings.path(BridgeRuntimeAdapterFactory.SETTING_SIDECAR_SCRIPT).asText("");
+        Path scriptPath = scriptStr.isBlank() ? null : Path.of(scriptStr);
+        BridgeRuntimeSidecarClient client = new BridgeRuntimeSidecarClient(
+            nodeCmd,
+            scriptPath,
+            this::handleProviderRequest,
+            this::handleSidecarNotification,
+            this::handleSidecarExit
+        );
+        return new SidecarTransport() {
+            @Override public void start() { client.start(); }
+            @Override public boolean isRunning() { return client.isRunning(); }
+            @Override public CompletableFuture<JsonNode> request(String method, ObjectNode payload, long timeoutMs) {
+                return client.request(method, payload, timeoutMs);
+            }
+            @Override public void close() { client.close(); }
+        };
+    }
+
+    // ---------------------------------------------------------------- AdapterInstance
+
+    @Override
+    public String entryRef() {
+        return config.entryRef();
+    }
+
+    @Override
+    public ConnectionPort connection() {
+        return this;
+    }
+
+    @Override
+    public DeliveryPort delivery() {
+        return this;
+    }
+
+    @Override
+    public AuthPort auth() {
+        return this;
+    }
+
+    @Override
+    public CompletionStage<ActivationResult> activate() {
+        synchronized (lifecycleLock) {
+            if (stopped) {
+                return CompletableFuture.failedFuture(new IllegalStateException("bridgeruntime instance is stopped"));
+            }
+            active = true;
+            cachedCredentials = loadStoredCredentials();
+        }
+        return CompletableFuture.completedFuture(
+            new ActivationResult(BridgeRuntimeAdapterFactory.capabilities(), accountKey()));
+    }
+
+    @Override
+    public CompletionStage<Void> deactivate(StopReason reason) {
+        synchronized (lifecycleLock) {
+            if (stopped) {
+                return CompletableFuture.completedFuture(null);
+            }
+            active = false;
+            stopped = true;
+        }
+        try {
+            if (sidecar.isRunning()) {
+                sidecar.request("runtime.stop", Json.obj(), 5_000).toCompletableFuture()
+                    .get(5, TimeUnit.SECONDS);
+            }
+        } catch (Exception ignored) {
+            // best effort stop
+        } finally {
+            sidecar.close();
+        }
+        return CompletableFuture.completedFuture(null);
+    }
+
+    // ---------------------------------------------------------------- ConnectionPort
+
+    @Override
+    public CompletionStage<ConnectResult> connect(ConnectionAttempt attempt) {
+        this.currentGeneration = attempt.generation();
+        Credentials creds = cachedCredentials != null ? cachedCredentials : loadStoredCredentials();
+        if (creds == null) {
+            // 尚未完成扫码授权：保持可等待扫码状态，不报错阻塞 AuthPort
+            log.info("WeLink entry {} awaiting QR code authorization before connecting", entryRef());
+            return CompletableFuture.completedFuture(new ConnectResult.Connecting());
+        }
+        this.cachedCredentials = creds;
+        return startSidecarRuntime(creds, attempt.timeoutMs())
+            .thenApply(ignored -> (ConnectResult) new ConnectResult.Connected(accountKey()));
+    }
+
+    @Override
+    public CompletionStage<Void> disconnect(long generation, StopReason reason) {
+        if (!sidecar.isRunning()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return sidecar.request("runtime.stop", Json.obj(), 5_000)
+            .handle((res, err) -> null);
+    }
+
+    @Override
+    public CompletionStage<ProbeResult> probe(ConnectionAttempt attempt) {
+        if (cachedCredentials == null) {
+            return CompletableFuture.completedFuture(ProbeResult.unknown("awaiting WeLink QR authorization"));
+        }
+        if (!sidecar.isRunning()) {
+            return CompletableFuture.completedFuture(ProbeResult.unhealthy(
+                ChannelError.of(ChannelErrorCode.UNAVAILABLE, "sidecar is not running")));
+        }
+        return sidecar.request("runtime.status", Json.obj(), Math.max(attempt.timeoutMs(), 3_000))
+            .thenApply(res -> {
+                String state = res.path("state").asText("idle");
+                this.lastRuntimeState = state;
+                if ("ready".equals(state)) {
+                    return ProbeResult.healthy();
+                }
+                if ("starting".equals(state) || "reconnecting".equals(state)) {
+                    return ProbeResult.unknown("runtime is " + state);
+                }
+                return ProbeResult.unhealthy(ChannelError.of(
+                    ChannelErrorCode.UNAVAILABLE,
+                    res.path("failureReason").asText("runtime state: " + state)));
+            })
+            .exceptionally(err -> ProbeResult.unhealthy(
+                ChannelError.of(ChannelErrorCode.UNAVAILABLE, err.getMessage())));
+    }
+
+    // ---------------------------------------------------------------- AuthPort
+
+    @Override
+    public CompletionStage<AuthSession> beginAuth() {
+        return CompletableFuture.supplyAsync(() -> {
+            ensureSidecarStarted();
+            String authRef = "wl-auth-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+            Credentials existing = cachedCredentials != null ? cachedCredentials : loadStoredCredentials();
+            if (existing != null) {
+                this.cachedCredentials = existing;
+                try {
+                    startSidecarRuntime(existing, 15_000).get(16, TimeUnit.SECONDS);
+                    AuthSession reused = new AuthSession(authRef, AuthSession.Status.COMPLETED,
+                        null, accountKey(), null, null);
+                    authSessions.put(authRef, reused);
+                    log.info("WeLink entry {} reused stored credentials (assistant={}) without re-scanning QR",
+                        entryRef(), accountKey());
+                    return reused;
+                } catch (Exception e) {
+                    Throwable cause = unwrap(e);
+                    log.warn("WeLink entry {} failed to reuse stored credentials, falling back to QR auth: {}",
+                        entryRef(), cause.getMessage());
+                }
+            }
+            AuthSession initial = new AuthSession(authRef, AuthSession.Status.PENDING,
+                Instant.now().plusSeconds(300), null, null, null);
+            authSessions.put(authRef, initial);
+            CompletableFuture<AuthSession> qrReady = new CompletableFuture<>();
+            initialQrWaiters.put(authRef, qrReady);
+
+            JsonNode settings = config.settings();
+            String env = settings.path(BridgeRuntimeAdapterFactory.SETTING_ENV).asText("prod");
+            String channel = settings.path(BridgeRuntimeAdapterFactory.SETTING_CHANNEL).asText("NetLIVE Cowork");
+            String mac = settings.path(BridgeRuntimeAdapterFactory.SETTING_MAC).asText("");
+            if (mac.isBlank()) {
+                mac = "cowork-" + entryRef();
+            }
+
+            ObjectNode payload = Json.obj()
+                .put("authRef", authRef)
+                .put("environment", env)
+                .put("channel", channel)
+                .put("mac", mac)
+                .put("refreshOnExpired", true)
+                .put("maxRefreshCount", 3);
+
+            sidecar.request("auth.qrcode.run", payload, 300_000).whenComplete((res, err) -> {
+                if (err != null) {
+                    Throwable cause = unwrap(err);
+                    AuthSession current = authSessions.get(authRef);
+                    if (current == null || current.status() == AuthSession.Status.PENDING) {
+                        AuthSession failed = new AuthSession(authRef, AuthSession.Status.FAILED, null, null, null,
+                            ChannelError.of(ChannelErrorCode.UNAVAILABLE,
+                                cause.getMessage() == null ? "QR authorization failed" : cause.getMessage()));
+                        authSessions.put(authRef, failed);
+                        qrReady.complete(failed);
+                    }
+                }
+            });
+
+            try {
+                return qrReady.get(10, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                return authSessions.getOrDefault(authRef, initial);
+            } finally {
+                initialQrWaiters.remove(authRef);
+            }
+        });
+    }
+
+    @Override
+    public CompletionStage<AuthSession> authStatus(String authRef) {
+        AuthSession session = authSessions.get(authRef);
+        if (session == null) {
+            return CompletableFuture.failedFuture(new ChannelContractException(
+                ChannelErrorCode.REQUEST_NOT_FOUND, "unknown WeLink authRef"));
+        }
+        return CompletableFuture.completedFuture(session);
+    }
+
+    @Override
+    public CompletionStage<Void> cancelAuth(String authRef) {
+        AuthSession existing = authSessions.get(authRef);
+        if (existing != null && existing.status() == AuthSession.Status.PENDING) {
+            authSessions.put(authRef, new AuthSession(authRef, AuthSession.Status.CANCELLED,
+                null, existing.externalAccountKey(), null, null));
+        }
+        CompletableFuture<AuthSession> waiter = initialQrWaiters.remove(authRef);
+        if (waiter != null) {
+            waiter.cancel(false);
+        }
+        if (sidecar.isRunning()) {
+            return sidecar.request("auth.qrcode.cancel", Json.obj().put("authRef", authRef), 5_000)
+                .handle((r, e) -> null);
+        }
+        return CompletableFuture.completedFuture(null);
+    }
+
+    // ---------------------------------------------------------------- Sidecar notifications (public for tests)
+
+    public void handleSidecarNotification(String method, JsonNode data) {
+        if (data == null) return;
+        switch (method) {
+            case "auth.qrcode.snapshot" -> handleQrSnapshot(data);
+            case "runtime.state" -> handleRuntimeState(data);
+            case "log" -> {
+                String level = data.path("level").asText("info");
+                String msg = data.path("msg").asText("");
+                if ("error".equals(level)) log.error("[welink-sidecar:{}] {}", entryRef(), msg);
+                else if ("warn".equals(level)) log.warn("[welink-sidecar:{}] {}", entryRef(), msg);
+                else if ("debug".equals(level)) log.debug("[welink-sidecar:{}] {}", entryRef(), msg);
+                else log.info("[welink-sidecar:{}] {}", entryRef(), msg);
+            }
+            default -> log.debug("Unhandled sidecar notification: {}", method);
+        }
+    }
+
+    private void handleQrSnapshot(JsonNode snap) {
+        String authRef = snap.path("authRef").asText("");
+        if (authRef.isBlank()) {
+            // Fallback to the latest pending auth session
+            authRef = authSessions.values().stream()
+                .filter(s -> s.status() == AuthSession.Status.PENDING)
+                .map(AuthSession::authRef)
+                .findFirst().orElse("");
+        }
+        if (authRef.isBlank()) return;
+
+        String type = snap.path("type").asText("");
+        AuthSession prev = authSessions.get(authRef);
+        AuthSession updated;
+        switch (type) {
+            case "qrcode_generated" -> {
+                String qrVal = snap.path("display").path("weUrl").asText("");
+                if (qrVal.isBlank()) qrVal = snap.path("display").path("pcUrl").asText("");
+                if (qrVal.isBlank()) qrVal = snap.path("display").path("qrcode").asText("");
+                if (qrVal.isBlank()) qrVal = snap.path("qrcode").asText("");
+                Instant expiresAt = parseInstant(snap.path("expiresAt").asText(null), Instant.now().plusSeconds(300));
+                AuthSession.Presentation presentation = qrVal.isBlank() ? null : new AuthSession.Presentation.Qr(qrVal);
+                updated = new AuthSession(authRef, AuthSession.Status.PENDING, expiresAt, null, presentation, null);
+                authSessions.put(authRef, updated);
+                CompletableFuture<AuthSession> waiter = initialQrWaiters.remove(authRef);
+                if (waiter != null) waiter.complete(updated);
+            }
+            case "scanned" -> {
+                updated = new AuthSession(authRef, AuthSession.Status.PENDING,
+                    prev == null ? Instant.now().plusSeconds(120) : prev.expiresAt(),
+                    null, prev == null ? null : prev.presentation(), null);
+                authSessions.put(authRef, updated);
+            }
+            case "expired" -> {
+                // SDK may automatically refresh; keep pending until final failed(timeout) or new qrcode_generated
+                if (prev != null && prev.status() == AuthSession.Status.PENDING) {
+                    authSessions.put(authRef, prev);
+                }
+            }
+            case "cancelled" -> {
+                updated = new AuthSession(authRef, AuthSession.Status.CANCELLED, null, null, null, null);
+                authSessions.put(authRef, updated);
+                CompletableFuture<AuthSession> waiter = initialQrWaiters.remove(authRef);
+                if (waiter != null) waiter.complete(updated);
+            }
+            case "confirmed" -> {
+                JsonNode credNode = snap.path("credentials");
+                String ak = credNode.path("ak").asText("");
+                String sk = credNode.path("sk").asText("");
+                JsonNode info = snap.path("assistantInfo");
+                String assistantName = info.path("name").asText("");
+                String assistantAccount = info.path("account").asText(assistantName);
+                if (ak.isBlank() || sk.isBlank()) {
+                    updated = new AuthSession(authRef, AuthSession.Status.FAILED, null, null, null,
+                        ChannelError.of(ChannelErrorCode.AUTH_REQUIRED, "WeLink confirmed without AK/SK"));
+                    authSessions.put(authRef, updated);
+                    return;
+                }
+                Credentials creds = new Credentials(ak, sk, assistantAccount, assistantName);
+                this.cachedCredentials = creds;
+                persistCredentials(creds);
+                String extAccountKey = accountKey();
+                updated = new AuthSession(authRef, AuthSession.Status.COMPLETED, null, extAccountKey, null, null);
+                authSessions.put(authRef, updated);
+                CompletableFuture<AuthSession> waiter = initialQrWaiters.remove(authRef);
+                if (waiter != null) waiter.complete(updated);
+                // Stop any previously running runtime before starting with newly issued AK/SK
+                // so sidecar never silently stays on stale credentials via already_started.
+                sidecar.request("runtime.stop", Json.obj(), 5_000)
+                    .handle((r, e) -> null)
+                    .thenCompose(ignored -> startSidecarRuntime(creds, 15_000))
+                    .whenComplete((r, err) -> {
+                        if (err != null) {
+                            log.warn("WeLink entry {} failed to start runtime after QR auth: {}",
+                                entryRef(), err.getMessage());
+                            host.events().report(new ConnectionEvent.Error(currentGeneration, eventSeq.incrementAndGet(),
+                                ChannelError.of(ChannelErrorCode.UNAVAILABLE, "Runtime start failed: " + err.getMessage())));
+                        }
+                    });
+            }
+            case "failed" -> {
+                String reasonCode = snap.path("reasonCode").asText("auth_service_error");
+                AuthSession.Status st = "timeout".equals(reasonCode)
+                    ? AuthSession.Status.EXPIRED : AuthSession.Status.FAILED;
+                String errMsg = snap.path("serviceError").path("message").asText(reasonCode);
+                updated = new AuthSession(authRef, st, null, null, null,
+                    ChannelError.of(ChannelErrorCode.AUTH_REQUIRED, errMsg));
+                authSessions.put(authRef, updated);
+                CompletableFuture<AuthSession> waiter = initialQrWaiters.remove(authRef);
+                if (waiter != null) waiter.complete(updated);
+            }
+            default -> log.debug("Unknown qrcode snapshot type: {}", type);
+        }
+    }
+
+    private void handleRuntimeState(JsonNode data) {
+        String state = data.path("state").asText("idle");
+        this.lastRuntimeState = state;
+        long seq = eventSeq.incrementAndGet();
+        switch (state) {
+            case "ready" -> host.events().report(
+                new ConnectionEvent.Connected(currentGeneration, seq, accountKey()));
+            case "reconnecting" -> host.events().report(
+                new ConnectionEvent.Disconnected(currentGeneration, seq,
+                    ChannelError.of(ChannelErrorCode.UNAVAILABLE, "reconnecting to WeLink gateway")));
+            case "failed" -> {
+                String code = data.path("code").asText("");
+                String reason = data.path("failureReason").asText("WeLink runtime failed");
+                if ("gateway_auth_rejected".equals(code)) {
+                    host.events().report(new ConnectionEvent.AuthRequired(currentGeneration, seq,
+                        ChannelError.of(ChannelErrorCode.AUTH_REQUIRED, reason)));
+                } else {
+                    host.events().report(new ConnectionEvent.Error(currentGeneration, seq,
+                        ChannelError.of(ChannelErrorCode.UNAVAILABLE, reason)));
+                }
+            }
+            default -> {
+                // idle / starting / stopping
+            }
+        }
+    }
+
+    private void handleSidecarExit() {
+        if (!active || stopped) return;
+        host.events().report(new ConnectionEvent.Disconnected(currentGeneration, eventSeq.incrementAndGet(),
+            ChannelError.of(ChannelErrorCode.UNAVAILABLE, "WeLink sidecar exited unexpectedly")));
+    }
+
+    // ---------------------------------------------------------------- Provider SPI requests (public for tests)
+
+    public JsonNode handleProviderRequest(String method, JsonNode data) {
+        return switch (method) {
+            case "provider.health" -> Json.obj().put("online", active && !stopped);
+            case "provider.createSession" -> handleCreateSession(data);
+            case "provider.listSlashCommands" -> handleListSlashCommands(data);
+            case "provider.runMessage" -> handleRunMessage(data);
+            case "provider.replyQuestion" -> handleReplyQuestion(data);
+            case "provider.replyPermission" -> handleReplyPermission(data);
+            case "provider.closeSession" -> handleCloseSession(data);
+            case "provider.abortSession" -> handleAbortSession(data);
+            default -> throw new BridgeRuntimeSidecarClient.SidecarRpcException(
+                "not_supported", "unsupported provider method: " + method);
+        };
+    }
+
+    private JsonNode handleCreateSession(JsonNode data) {
+        String toolSessionId = "ses_" + UUID.randomUUID();
+        SessionRoute route = parseSessionRoute(toolSessionId, data.path("extParameters"));
+        sessionRoutes.put(toolSessionId, route);
+        ObjectNode out = Json.obj().put("toolSessionId", toolSessionId);
+        String title = data.path("title").asText("");
+        if (!title.isBlank()) {
+            out.put("title", title);
+        }
+        return out;
+    }
+
+    private JsonNode handleListSlashCommands(JsonNode data) {
+        ObjectNode out = Json.obj();
+        ArrayNode arr = out.putArray("slashCommands");
+        if (parseSessionRoute("", data.path("extParameters")).isGroup()) return out;
+        arr.add(Json.obj().put("command", "/list").put("description", "查看当前可用的 CoWork 会话列表"));
+        arr.add(Json.obj().put("command", "/use").put("description", "按序号切换目标会话，例如 /use 1"));
+        arr.add(Json.obj().put("command", "/workspaces").put("description", "查看可创建会话的工作区列表"));
+        arr.add(Json.obj().put("command", "/workspace").put("description", "按序号选择工作区，例如 /workspace 1"));
+        arr.add(Json.obj().put("command", "/new").put("description", "在当前工作区新建一个 CoWork 会话"));
+        arr.add(Json.obj().put("command", "/status").put("description", "查看当前会话绑定状态"));
+        return out;
+    }
+
+    private JsonNode handleRunMessage(JsonNode data) {
+        String runId = data.path("runId").asText("");
+        String toolSessionId = data.path("toolSessionId").asText("");
+        String rawText = data.path("text").asText("");
+        JsonNode ext = data.path("extParameters");
+        JsonNode ctx = data.path("context");
+
+        if (runId.isBlank() || toolSessionId.isBlank()) {
+            throw new BridgeRuntimeSidecarClient.SidecarRpcException("invalid_input", "runId and toolSessionId are required");
+        }
+
+        SessionRoute route = mergeRoute(toolSessionId, ext);
+        boolean suppressReply = ctx.path("suppressReply").asBoolean(false);
+        if (suppressReply) {
+            return immediateCompleted(null, null, null);
+        }
+
+        String sendUserAccount = ctx.path("sendUserAccount").textValue();
+        requireSender(sendUserAccount);
+        JsonNode bizExt = ext.path("businessExtParam");
+        String businessMessageId = bizExt.path("businessMessageId").asText("");
+        boolean isGroup = route.isGroup();
+
+        if (isGroup && !isGroupChatEnabled()) {
+            return immediateText(
+                "当前 WeLink 助手未启用群聊模式。",
+                businessMessageId,
+                sendUserAccount,
+                true
+            );
+        }
+
+        String effectiveText = buildInboundText(rawText, isGroup, sendUserAccount, bizExt.path("chatHistory"));
+        if (effectiveText.isBlank()) {
+            return immediateCompleted(null, null, null);
+        }
+
+        String requestId = "wl-" + runId;
+        ObjectNode protocolData = buildProtocolData(route, businessMessageId, sendUserAccount);
+
+        VerifiedIngress.ExternalScope scope = isGroup
+            ? new VerifiedIngress.ExternalScope("welink-group", route.effectiveBusinessId(toolSessionId))
+            : new VerifiedIngress.ExternalScope("welink-direct", toolSessionId);
+
+        VerifiedIngress.ExternalReplyTarget replyTarget = isGroup
+            ? new VerifiedIngress.ExternalReplyTarget(
+                VerifiedIngress.Audience.SHARED, "group:" + route.effectiveBusinessId(toolSessionId), protocolData)
+            : new VerifiedIngress.ExternalReplyTarget(
+                VerifiedIngress.Audience.PERSONAL, "direct:" + toolSessionId, protocolData);
+
+        VerifiedIngress verified = new VerifiedIngress(
+            requestId,
+            accountKey(),
+            new VerifiedIngress.Subject(VerifiedIngress.SubjectKind.USER, sendUserAccount),
+            scope,
+            replyTarget,
+            businessMessageId.isBlank() ? null : businessMessageId,
+            null
+        );
+
+        ActiveRun run = new ActiveRun(runId, toolSessionId, isGroup, businessMessageId, sendUserAccount);
+        runsById.put(runId, run);
+        latestRunBySession.put(toolSessionId, run);
+
+        try {
+            IngressResolution resolution = host.ingress().resolve(verified).toCompletableFuture().join();
+            IngressRequest req = new IngressRequest(
+                IngressRequest.SUPPORTED_VERSION,
+                requestId,
+                resolution.identity(),
+                resolution.routing(),
+                new ChannelOperation.InputSubmit(
+                    null,
+                    ChannelOperation.Interpretation.COMMAND_AWARE,
+                    List.of(new ContentPart.Text("p1", effectiveText)),
+                    null
+                )
+            );
+            ChannelResponse response = host.ingress().submit(resolution.admissionRef(), req).toCompletableFuture().join();
+            return mapIngressResponse(run, response);
+        } catch (RuntimeException e) {
+            runsById.remove(runId);
+            Throwable cause = unwrap(e);
+            String msg = cause.getMessage() == null ? "无法处理该消息" : cause.getMessage();
+            return immediateText("处理失败：" + msg, isGroup ? businessMessageId : null,
+                isGroup ? sendUserAccount : null, isGroup);
+        }
+    }
+
+    private JsonNode mapIngressResponse(ActiveRun run, ChannelResponse response) {
+        if (response instanceof ChannelResponse.Completed completed) {
+            runsById.remove(run.runId);
+            run.ended = true;
+            String text = renderOperationResult(completed.result());
+            return immediateText(text, run.group ? run.businessMessageId : null,
+                run.group ? run.sendUserAccount : null, run.group);
+        }
+        if (response instanceof ChannelResponse.Rejected rejected) {
+            runsById.remove(run.runId);
+            run.ended = true;
+            String msg = rejected.error() == null ? "请求被拒绝" : rejected.error().message();
+            return immediateText(msg, run.group ? run.businessMessageId : null,
+                run.group ? run.sendUserAccount : null, run.group);
+        }
+        if (response instanceof ChannelResponse.Accepted accepted) {
+            if (accepted.taskRef() != null && !accepted.taskRef().isBlank()) {
+                run.taskRef = accepted.taskRef();
+                runsByTaskRef.put(accepted.taskRef(), run);
+            }
+            return Json.obj();
+        }
+        // Unknown
+        runsById.remove(run.runId);
+        run.ended = true;
+        return immediateText("消息已提交，状态待确认。", run.group ? run.businessMessageId : null,
+            run.group ? run.sendUserAccount : null, run.group);
+    }
+
+    private JsonNode handleReplyQuestion(JsonNode data) {
+        String questionId = data.path("questionId").asText("");
+        PendingInteraction pending = pendingQuestions.get(questionId);
+        if (pending == null) {
+            throw new BridgeRuntimeSidecarClient.SidecarRpcException("not_found", "unknown questionId: " + questionId);
+        }
+        if (!(pending.prompt() instanceof InteractionPrompt.Questions qPrompt)) {
+            throw new BridgeRuntimeSidecarClient.SidecarRpcException("invalid_input", "interaction is not a question");
+        }
+        JsonNode answersNode = data.path("answers");
+        List<QuestionAnswer> answers = new ArrayList<>();
+        List<QuestionItem> items = qPrompt.questions();
+        for (int i = 0; i < items.size(); i++) {
+            QuestionItem item = items.get(i);
+            JsonNode row = answersNode.isArray() && i < answersNode.size() ? answersNode.get(i) : Json.arr();
+            List<String> selected = new ArrayList<>();
+            if (row.isArray()) {
+                row.forEach(n -> {
+                    if (n.isTextual() && !n.asText().isBlank()) selected.add(n.asText());
+                });
+            } else if (row.isTextual() && !row.asText().isBlank()) {
+                selected.add(row.asText());
+            }
+            if (item.input() instanceof QuestionItem.Input.ChoiceInput choice) {
+                List<String> optionIds = new ArrayList<>();
+                List<String> otherTexts = new ArrayList<>();
+                for (String label : selected) {
+                    String matchedId = choice.options().stream()
+                        .filter(opt -> opt.label().equals(label) || opt.optionId().equals(label))
+                        .map(QuestionItem.ChoiceOption::optionId)
+                        .findFirst().orElse(null);
+                    if (matchedId != null) optionIds.add(matchedId);
+                    else otherTexts.add(label);
+                }
+                String other = otherTexts.isEmpty() ? null : String.join(", ", otherTexts);
+                if (!optionIds.isEmpty() || other != null) {
+                    answers.add(new QuestionAnswer.ChoiceAnswer(item.questionId(), optionIds, other));
+                }
+            } else {
+                String text = String.join("\n", selected);
+                if (!text.isBlank()) {
+                    answers.add(new QuestionAnswer.TextAnswer(item.questionId(),
+                        List.of(new ContentPart.Text("a" + i, text))));
+                }
+            }
+        }
+        if (answers.isEmpty()) {
+            throw new BridgeRuntimeSidecarClient.SidecarRpcException("invalid_input", "answers cannot be empty");
+        }
+        submitInteractionResponse(pending, new InteractionResponse.Answer(answers), data, pendingQuestions, questionId);
+        return Json.obj().put("applied", true);
+    }
+
+    private JsonNode handleReplyPermission(JsonNode data) {
+        String permissionId = data.path("permissionId").asText("");
+        String reply = data.path("reply").asText("reject");
+        PendingInteraction pending = pendingPermissions.get(permissionId);
+        if (pending == null) {
+            throw new BridgeRuntimeSidecarClient.SidecarRpcException("not_found", "unknown permissionId: " + permissionId);
+        }
+        InteractionResponse response = ("once".equalsIgnoreCase(reply) || "always".equalsIgnoreCase(reply))
+            ? InteractionResponse.Approve.plain()
+            : new InteractionResponse.Reject("Rejected from WeLink");
+        submitInteractionResponse(pending, response, data, pendingPermissions, permissionId);
+        return Json.obj().put("applied", true);
+    }
+
+    private static void requireSender(String account) {
+        if (account == null || account.isBlank() || "host-welink".equals(account) || "host-web".equals(account))
+            throw new BridgeRuntimeSidecarClient.SidecarRpcException("permission_denied", "Verified WeLink sender required");
+    }
+
+    private void submitInteractionResponse(PendingInteraction pending, InteractionResponse response, JsonNode data,
+                                           Map<String,PendingInteraction> cards, String cardId) {
+        String sender = data.path("context").path("sendUserAccount").textValue();
+        requireSender(sender);
+        String requestId = "wl-ir-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+        SessionRoute route = pending.route();
+        boolean isGroup = route != null && route.isGroup();
+        String toolSessionId = pending.toolSessionId();
+        ObjectNode protocolData = buildProtocolData(route, "", sender);
+        VerifiedIngress verified = new VerifiedIngress(
+            requestId,
+            accountKey(),
+            new VerifiedIngress.Subject(VerifiedIngress.SubjectKind.USER, sender),
+            isGroup
+                ? new VerifiedIngress.ExternalScope("welink-group", route.effectiveBusinessId(toolSessionId))
+                : new VerifiedIngress.ExternalScope("welink-direct", toolSessionId),
+            isGroup
+                ? new VerifiedIngress.ExternalReplyTarget(VerifiedIngress.Audience.SHARED,
+                    "group:" + route.effectiveBusinessId(toolSessionId), protocolData)
+                : new VerifiedIngress.ExternalReplyTarget(VerifiedIngress.Audience.PERSONAL,
+                    "direct:" + toolSessionId, protocolData),
+            null,
+            null
+        );
+        IngressResolution res = host.ingress().resolve(verified).toCompletableFuture().join();
+        IngressRequest req = new IngressRequest(
+            IngressRequest.SUPPORTED_VERSION,
+            requestId,
+            res.identity(),
+            res.routing(),
+            new ChannelOperation.InteractionRespond(
+                new InteractionRespondPayload(pending.interactionRef(), pending.revision(), response))
+        );
+        synchronized (pending) {
+            if (cards.get(cardId) != pending)
+                throw new BridgeRuntimeSidecarClient.SidecarRpcException("not_found", "Interaction already handled");
+            var result = host.ingress().submit(res.admissionRef(), req).toCompletableFuture().join();
+            if (result instanceof ChannelResponse.Rejected rejected)
+                throw new BridgeRuntimeSidecarClient.SidecarRpcException("rejected", rejected.error().message());
+            cards.remove(cardId, pending);
+            if (result instanceof ChannelResponse.Unknown)
+                throw new BridgeRuntimeSidecarClient.SidecarRpcException("outcome_unknown", "Interaction outcome is unknown");
+        }
+    }
+
+    private JsonNode handleCloseSession(JsonNode data) {
+        String toolSessionId = data.path("toolSessionId").asText("");
+        if (!toolSessionId.isBlank()) {
+            sessionRoutes.remove(toolSessionId);
+            latestRunBySession.remove(toolSessionId);
+        }
+        return Json.obj().put("applied", true);
+    }
+
+    private JsonNode handleAbortSession(JsonNode data) {
+        JsonNode runIds = data.path("runIds");
+        if (runIds.isArray()) {
+            for (JsonNode n : runIds) {
+                String runId = n.asText("");
+                ActiveRun run = runsById.remove(runId);
+                if (run != null) {
+                    run.ended = true;
+                    if (run.taskRef != null) runsByTaskRef.remove(run.taskRef);
+                }
+            }
+        }
+        return Json.obj().put("applied", true);
+    }
+
+    // ---------------------------------------------------------------- DeliveryPort
+
+    @Override
+    public CompletionStage<DeliveryReceipt> deliver(ChannelDelivery delivery, DeliveryAttempt attempt) {
+        if (!active || stopped) {
+            return CompletableFuture.completedFuture(new DeliveryReceipt.Failed(
+                delivery.deliveryId(), ChannelError.of(ChannelErrorCode.UNAVAILABLE, "WeLink adapter is not active")));
+        }
+        return host.destinations().resolve(delivery.routing().destinationRef(), delivery.routing().destinationRevision())
+            .thenCompose(dest -> deliverResolved(delivery, dest, attempt));
+    }
+
+    private CompletionStage<DeliveryReceipt> deliverResolved(ChannelDelivery delivery, ResolvedDestination dest,
+                                                             DeliveryAttempt attempt) {
+        JsonNode proto = dest.protocolData() == null ? Json.obj() : dest.protocolData();
+        String toolSessionId = proto.path("toolSessionId").asText("");
+        if (toolSessionId.isBlank()) {
+            toolSessionId = "ses_" + dest.destinationRef();
+        }
+        String taskRef = delivery.packet().context().taskRef();
+        ActiveRun run = taskRef != null ? runsByTaskRef.get(taskRef) : null;
+        if (run == null) {
+            ActiveRun candidate = latestRunBySession.get(toolSessionId);
+            ChannelDelivery.Notification notice = delivery.presentation().notification();
+            boolean forRequestReply = notice == null || "request_reply".equals(notice.origin());
+            if (candidate != null && !candidate.ended && forRequestReply) {
+                run = candidate;
+            }
+        }
+
+        if (run != null && !run.ended) {
+            return deliverIntoActiveRun(delivery, run, proto, attempt);
+        }
+        return deliverProactiveOutbound(delivery, toolSessionId, proto, attempt);
+    }
+
+    private CompletionStage<DeliveryReceipt> deliverIntoActiveRun(ChannelDelivery delivery, ActiveRun run,
+                                                                  JsonNode proto, DeliveryAttempt attempt) {
+        EventPayload payload = delivery.packet().payload();
+        ArrayNode facts = Json.arr();
+        ObjectNode endNode = null;
+        String quoteId = run.group ? run.businessMessageId : null;
+        String atUser = run.group ? run.sendUserAccount : null;
+
+        if (payload instanceof EventPayload.MessageReady ready) {
+            String text = renderText(ready.message().content());
+            if (!text.isBlank()) {
+                appendTextMessageFacts(facts, text, quoteId, atUser);
+                run.emittedText = true;
+            }
+        } else if (payload instanceof EventPayload.TaskProgress progress) {
+            if (progress.summary() != null && !progress.summary().isBlank()) {
+                String msgId = nextMsgId();
+                String partId = nextPartId();
+                facts.add(Json.obj().put("type", "message.start").put("messageId", msgId));
+                facts.add(Json.obj().put("type", "thinking.done").put("messageId", msgId)
+                    .put("partId", partId).put("content", progress.summary()));
+                facts.add(Json.obj().put("type", "message.done").put("messageId", msgId));
+            }
+        } else if (payload instanceof EventPayload.InteractionRequired req) {
+            appendInteractionFacts(facts, req.payload(), run.toolSessionId, parseProtocolRoute(run.toolSessionId, proto));
+        } else if (payload instanceof EventPayload.TaskCompleted completed) {
+            if (!run.emittedText && completed.completion() != null
+                    && completed.completion().result() != null && !completed.completion().result().isBlank()) {
+                appendTextMessageFacts(facts, completed.completion().result(), quoteId, atUser);
+                run.emittedText = true;
+            }
+            endNode = Json.obj().put("outcome", "completed");
+        } else if (payload instanceof EventPayload.TaskFailed failed) {
+            String errMsg = failed.error() == null ? "任务执行失败" : failed.error().message();
+            appendTextMessageFacts(facts, "任务失败：" + errMsg, quoteId, atUser);
+            endNode = Json.obj().put("outcome", "failed")
+                .set("error", Json.obj().put("code", "internal_error").put("message", errMsg));
+        } else if (payload instanceof EventPayload.TaskCancelled cancelled) {
+            endNode = Json.obj().put("outcome", "aborted");
+        } else {
+            // TaskStarted / TaskWaiting / InteractionResolved etc.: acknowledge without extra noise
+            return CompletableFuture.completedFuture(
+                new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-noop-" + delivery.deliveryId()));
+        }
+
+        if (facts.isEmpty() && endNode == null) {
+            return CompletableFuture.completedFuture(
+                new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-skip-" + delivery.deliveryId()));
+        }
+
+        ObjectNode pushReq = Json.obj()
+            .put("runId", run.runId)
+            .put("seq", run.seq.incrementAndGet());
+        pushReq.set("facts", facts);
+        if (endNode != null) {
+            pushReq.set("end", endNode);
+            run.ended = true;
+            runsById.remove(run.runId);
+            latestRunBySession.remove(run.toolSessionId, run);
+            if (run.taskRef != null) runsByTaskRef.remove(run.taskRef);
+        }
+
+        return sidecar.request("run.push", pushReq, Math.max(attempt.timeoutMs(), 10_000))
+            .handle((res, err) -> {
+                if (err == null) {
+                    return (DeliveryReceipt) new DeliveryReceipt.Accepted(delivery.deliveryId(),
+                        "wl-run-" + run.runId + "-" + pushReq.path("seq").asLong());
+                }
+                Throwable cause = unwrap(err);
+                if (cause instanceof BridgeRuntimeSidecarClient.SidecarRpcException sre
+                        && "run_not_found".equals(sre.rpcCode())) {
+                    // Run already closed (e.g. aborted); treat as accepted to avoid endless retries
+                    return new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-closed-" + run.runId);
+                }
+                return new DeliveryReceipt.Failed(delivery.deliveryId(),
+                    ChannelError.of(ChannelErrorCode.UNAVAILABLE, cause.getMessage()));
+            });
+    }
+
+    private CompletionStage<DeliveryReceipt> deliverProactiveOutbound(ChannelDelivery delivery, String toolSessionId,
+                                                                      JsonNode proto, DeliveryAttempt attempt) {
+        ArrayNode facts = Json.arr();
+        ChannelDelivery.CompletionReceipt receipt = delivery.completionReceipt();
+        String businessType = proto.path("businessSessionType").asText("direct");
+        boolean isGroup = "group".equalsIgnoreCase(businessType) || !proto.path("imGroupId").asText("").isBlank();
+        String quoteId = isGroup ? proto.path("businessMessageId").asText(null) : null;
+        String atUser = isGroup ? proto.path("sendUserAccount").asText(null) : null;
+
+        if (receipt != null) {
+            StringBuilder sb = new StringBuilder();
+            sb.append("[").append(receipt.sessionLabel() == null ? "CoWork" : receipt.sessionLabel()).append("] ");
+            sb.append("任务状态：").append(receipt.status());
+            if (receipt.result() != null && !receipt.result().isBlank()) {
+                sb.append("\n").append(receipt.result());
+            }
+            appendTextMessageFacts(facts, sb.toString(), quoteId, atUser);
+        } else if (delivery.packet().payload() instanceof EventPayload.MessageReady ready) {
+            String text = renderText(ready.message().content());
+            if (!text.isBlank()) appendTextMessageFacts(facts, text, quoteId, atUser);
+        } else if (delivery.packet().payload() instanceof EventPayload.InteractionRequired req) {
+            appendInteractionFacts(facts, req.payload(), toolSessionId, parseProtocolRoute(toolSessionId, proto));
+        } else {
+            String fallback = PlainTextRenderer.body(delivery);
+            if (fallback != null && !fallback.isBlank()) {
+                appendTextMessageFacts(facts, fallback, quoteId, atUser);
+            }
+        }
+
+        if (facts.isEmpty()) {
+            return CompletableFuture.completedFuture(
+                new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-out-empty-" + delivery.deliveryId()));
+        }
+
+        String outRunId = "run_" + UUID.randomUUID();
+        ObjectNode outReq = Json.obj()
+            .put("toolSessionId", toolSessionId)
+            .put("runId", outRunId)
+            .put("trigger", receipt != null ? "scheduled" : "system");
+        outReq.set("facts", facts);
+
+        String domain = proto.path("businessSessionDomain").asText("im");
+        String businessId = isGroup
+            ? proto.path("imGroupId").asText(proto.path("businessSessionId").asText(""))
+            : proto.path("sendUserAccount").asText(proto.path("businessSessionId").asText(""));
+        if (!businessId.isBlank()) {
+            outReq.putObject("businessPush")
+                .put("businessSessionDomain", domain)
+                .put("businessType", isGroup ? "group" : "direct")
+                .put("businessId", businessId);
+        }
+
+        return sidecar.request("outbound.emit", outReq, Math.max(attempt.timeoutMs(), 10_000))
+            .handle((res, err) -> {
+                if (err == null) {
+                    return (DeliveryReceipt) new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-out-" + outRunId);
+                }
+                Throwable cause = unwrap(err);
+                return new DeliveryReceipt.Failed(delivery.deliveryId(),
+                    ChannelError.of(ChannelErrorCode.UNAVAILABLE, cause.getMessage()));
+            });
+    }
+
+    /** 供控制面直接触发主动推送（走 SDK emitOutboundRun + businessPush）。 */
+    public CompletionStage<JsonNode> emitProactiveText(String toolSessionId, String businessType, String businessId,
+                                                       String text, List<String> atList, String quoteMessageId) {
+        if (!active || stopped) {
+            return CompletableFuture.failedFuture(new ChannelContractException(
+                ChannelErrorCode.UNAVAILABLE, "WeLink adapter is not active"));
+        }
+        String tsId = (toolSessionId == null || toolSessionId.isBlank()) ? "ses_" + UUID.randomUUID() : toolSessionId;
+        String runId = "run_" + UUID.randomUUID();
+        ArrayNode facts = Json.arr();
+        String msgId = nextMsgId();
+        String partId = nextPartId();
+        facts.add(Json.obj().put("type", "message.start").put("messageId", msgId));
+        ObjectNode textDone = Json.obj()
+            .put("type", "text.done")
+            .put("messageId", msgId)
+            .put("partId", partId)
+            .put("content", text);
+        ObjectNode bizExt = buildUpstreamBizExt(quoteMessageId, atList);
+        if (bizExt != null) {
+            textDone.putObject("extParameters").set("businessExtParam", bizExt);
+        }
+        facts.add(textDone);
+        facts.add(Json.obj().put("type", "message.done").put("messageId", msgId));
+
+        ObjectNode req = Json.obj()
+            .put("toolSessionId", tsId)
+            .put("runId", runId)
+            .put("trigger", "system");
+        req.set("facts", facts);
+        if (businessId != null && !businessId.isBlank()) {
+            req.putObject("businessPush")
+                .put("businessSessionDomain", "im")
+                .put("businessType", "group".equalsIgnoreCase(businessType) ? "group" : "direct")
+                .put("businessId", businessId);
+        }
+        return sidecar.request("outbound.emit", req, 15_000)
+            .thenApply(r -> (JsonNode) Json.obj().put("toolSessionId", tsId).put("runId", runId));
+    }
+
+    // ---------------------------------------------------------------- Helpers
+
+    private CompletableFuture<Void> startSidecarRuntime(Credentials creds, long timeoutMs) {
+        ensureSidecarStarted();
+        JsonNode settings = config.settings();
+        String env = settings.path(BridgeRuntimeAdapterFactory.SETTING_ENV).asText("prod");
+        String gatewayUrl = settings.path(BridgeRuntimeAdapterFactory.SETTING_GATEWAY_URL).asText("");
+        String channel = settings.path(BridgeRuntimeAdapterFactory.SETTING_CHANNEL).asText("NetLIVE Cowork");
+        String toolVersion = settings.path(BridgeRuntimeAdapterFactory.SETTING_TOOL_VERSION).asText("1.0.0");
+        String pluginVersion = settings.path(BridgeRuntimeAdapterFactory.SETTING_PLUGIN_VERSION).asText("");
+        String runPolicy = settings.path(BridgeRuntimeAdapterFactory.SETTING_REQUEST_RUN_POLICY).asText("reject");
+
+        ObjectNode payload = Json.obj()
+            .put("env", env)
+            .put("ak", creds.ak())
+            .put("sk", creds.sk())
+            .put("channel", channel)
+            .put("toolVersion", toolVersion)
+            .put("requestRunPolicy", runPolicy);
+        if (!gatewayUrl.isBlank()) payload.put("gatewayUrl", gatewayUrl);
+        if (!pluginVersion.isBlank()) payload.put("pluginVersion", pluginVersion);
+
+        return sidecar.request("runtime.start", payload, Math.max(timeoutMs, 15_000))
+            .thenAccept(res -> this.lastRuntimeState = "ready")
+            .exceptionallyCompose(err -> {
+                Throwable cause = unwrap(err);
+                if (cause instanceof BridgeRuntimeSidecarClient.SidecarRpcException sre
+                        && "already_started".equals(sre.rpcCode())) {
+                    return CompletableFuture.completedFuture(null);
+                }
+                return CompletableFuture.failedFuture(cause);
+            });
+    }
+
+    private void ensureSidecarStarted() {
+        if (!sidecar.isRunning()) {
+            sidecar.start();
+        }
+    }
+
+    private Credentials loadStoredCredentials() {
+        try {
+            SecretValue sv = host.secrets().read(BridgeRuntimeAdapterFactory.SECRET_CREDENTIALS)
+                .toCompletableFuture().get(5, TimeUnit.SECONDS);
+            if (sv == null || sv.value() == null || sv.value().isBlank()) return null;
+            JsonNode n = Json.read(sv.value());
+            String ak = n.path("ak").asText("");
+            String sk = n.path("sk").asText("");
+            if (ak.isBlank() || sk.isBlank()) return null;
+            return new Credentials(ak, sk, n.path("assistantAccount").asText(""), n.path("assistantName").asText(""));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void persistCredentials(Credentials creds) {
+        try {
+            long expectedRev = 0L;
+            try {
+                SecretValue existing = host.secrets().read(BridgeRuntimeAdapterFactory.SECRET_CREDENTIALS)
+                    .toCompletableFuture().get(5, TimeUnit.SECONDS);
+                if (existing != null) expectedRev = existing.revision();
+            } catch (Exception ignored) {
+                expectedRev = 0L;
+            }
+            ObjectNode payload = Json.obj()
+                .put("ak", creds.ak())
+                .put("sk", creds.sk())
+                .put("assistantAccount", creds.assistantAccount() == null ? "" : creds.assistantAccount())
+                .put("assistantName", creds.assistantName() == null ? "" : creds.assistantName());
+            host.secrets().replace(BridgeRuntimeAdapterFactory.SECRET_CREDENTIALS, expectedRev, Json.write(payload))
+                .toCompletableFuture().get(5, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            log.warn("Failed to persist WeLink credentials for entry {} (continuing with in-memory credentials): {}",
+                entryRef(), e.getMessage());
+        }
+    }
+
+    private String accountKey() {
+        String expected = config.expectedExternalAccountKey();
+        return (expected != null && !expected.isBlank()) ? expected : ("welink:" + config.entryRef());
+    }
+
+    private boolean isGroupChatEnabled() {
+        JsonNode flag = config.settings().get(BridgeRuntimeAdapterFactory.SETTING_GROUP_CHAT_ENABLED);
+        return flag == null || flag.isNull() || flag.asBoolean(true);
+    }
+
+    private SessionRoute mergeRoute(String toolSessionId, JsonNode ext) {
+        SessionRoute existing = sessionRoutes.get(toolSessionId);
+        SessionRoute parsed = parseSessionRoute(toolSessionId, ext);
+        SessionRoute merged = new SessionRoute(
+            toolSessionId,
+            !parsed.domain().isBlank() ? parsed.domain() : (existing == null ? "im" : existing.domain()),
+            existing != null && ext.path("platformExtParam").path("businessSessionType").asText("").isBlank()
+                && parsed.imGroupId().isBlank() ? existing.sessionType() : parsed.sessionType(),
+            !parsed.sessionId().isBlank() ? parsed.sessionId() : (existing == null ? "" : existing.sessionId()),
+            !parsed.imGroupId().isBlank() ? parsed.imGroupId() : (existing == null ? "" : existing.imGroupId())
+        );
+        sessionRoutes.put(toolSessionId, merged);
+        return merged;
+    }
+
+    private static SessionRoute parseSessionRoute(String toolSessionId, JsonNode ext) {
+        JsonNode platform = ext == null ? Json.obj() : ext.path("platformExtParam");
+        JsonNode biz = ext == null ? Json.obj() : ext.path("businessExtParam");
+        String domain = platform.path("businessSessionDomain").asText("im");
+        String type = platform.path("businessSessionType").asText("");
+        String sessionId = platform.path("businessSessionId").asText("");
+        String imGroupId = biz.path("imGroupId").asText("");
+        if (type.isBlank() && !imGroupId.isBlank()) {
+            type = "group";
+        }
+        if (type.isBlank()) {
+            type = "direct";
+        }
+        return new SessionRoute(toolSessionId, domain, type, sessionId, imGroupId);
+    }
+
+    private static SessionRoute parseProtocolRoute(String toolSessionId, JsonNode proto) {
+        return new SessionRoute(
+            toolSessionId,
+            proto.path("businessSessionDomain").asText("im"),
+            proto.path("businessSessionType").asText("direct"),
+            proto.path("businessSessionId").asText(""),
+            proto.path("imGroupId").asText("")
+        );
+    }
+
+    private static ObjectNode buildProtocolData(SessionRoute route, String businessMessageId, String sendUserAccount) {
+        ObjectNode node = Json.obj();
+        if (route != null) {
+            node.put("toolSessionId", route.toolSessionId());
+            node.put("businessSessionDomain", route.domain());
+            node.put("businessSessionType", route.sessionType());
+            if (!route.sessionId().isBlank()) node.put("businessSessionId", route.sessionId());
+            if (!route.imGroupId().isBlank()) node.put("imGroupId", route.imGroupId());
+        }
+        if (businessMessageId != null && !businessMessageId.isBlank()) {
+            node.put("businessMessageId", businessMessageId);
+        }
+        if (sendUserAccount != null && !sendUserAccount.isBlank()) {
+            node.put("sendUserAccount", sendUserAccount);
+        }
+        return node;
+    }
+
+    private static String buildInboundText(String rawText, boolean isGroup, String sendUserAccount, JsonNode chatHistory) {
+        String trimmed = rawText == null ? "" : rawText.trim();
+        if (trimmed.isEmpty()) return "";
+        // Preserve slash commands verbatim for L2 CommandInterpreter
+        if (trimmed.startsWith("/")) {
+            return trimmed;
+        }
+        if (!isGroup) {
+            return trimmed;
+        }
+        StringBuilder sb = new StringBuilder();
+        if (chatHistory != null && chatHistory.isArray() && !chatHistory.isEmpty()) {
+            int start = Math.max(0, chatHistory.size() - MAX_GROUP_HISTORY_ITEMS);
+            sb.append("[群聊上下文]\n");
+            for (int i = start; i < chatHistory.size(); i++) {
+                JsonNode item = chatHistory.get(i);
+                String name = item.path("senderName").asText("");
+                String acc = item.path("senderAccount").asText("");
+                String content = item.path("content").asText("");
+                if (content.isBlank()) continue;
+                String speaker = !name.isBlank() ? (acc.isBlank() ? name : name + "(" + acc + ")") : acc;
+                sb.append("- ").append(speaker.isBlank() ? "成员" : speaker).append(": ").append(content).append("\n");
+            }
+            sb.append("\n");
+        }
+        if (sendUserAccount != null && !sendUserAccount.isBlank()) {
+            sb.append("[发言人: ").append(sendUserAccount).append("] ");
+        }
+        sb.append(trimmed);
+        return sb.toString();
+    }
+
+    private void appendTextMessageFacts(ArrayNode facts, String text, String quoteMessageId, String atUser) {
+        String msgId = nextMsgId();
+        String partId = nextPartId();
+        facts.add(Json.obj().put("type", "message.start").put("messageId", msgId));
+        ObjectNode textDone = Json.obj()
+            .put("type", "text.done")
+            .put("messageId", msgId)
+            .put("partId", partId)
+            .put("content", text);
+        List<String> atList = (atUser != null && !atUser.isBlank()) ? List.of(atUser) : List.of();
+        ObjectNode bizExt = buildUpstreamBizExt(quoteMessageId, atList);
+        if (bizExt != null) {
+            textDone.putObject("extParameters").set("businessExtParam", bizExt);
+        }
+        facts.add(textDone);
+        facts.add(Json.obj().put("type", "message.done").put("messageId", msgId));
+    }
+
+    private void appendInteractionFacts(ArrayNode facts,
+                                        com.netlivecowork.channel.contract.InteractionRequiredPayload req,
+                                        String toolSessionId, SessionRoute route) {
+        InteractionPrompt prompt = req.prompt();
+        if (prompt instanceof InteractionPrompt.Questions qPrompt) {
+            String msgId = nextMsgId();
+            String partId = nextPartId();
+            String questionId = "que_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+            pendingQuestions.put(questionId,
+                new PendingInteraction(req.interactionRef(), req.revision(), toolSessionId, route, qPrompt));
+
+            facts.add(Json.obj().put("type", "message.start").put("messageId", msgId));
+            ObjectNode ask = Json.obj()
+                .put("type", "question.ask")
+                .put("messageId", msgId)
+                .put("partId", partId)
+                .put("questionId", questionId);
+            ArrayNode questionsArr = ask.putArray("questions");
+            for (QuestionItem item : qPrompt.questions()) {
+                ObjectNode qObj = Json.obj().put("question", renderText(item.content()));
+                if (item.input() instanceof QuestionItem.Input.ChoiceInput choice) {
+                    qObj.put("multiSelect", choice.multiple());
+                    ArrayNode opts = qObj.putArray("options");
+                    for (QuestionItem.ChoiceOption opt : choice.options()) {
+                        ObjectNode o = Json.obj().put("label", opt.label());
+                        if (opt.description() != null) o.put("description", opt.description());
+                        opts.add(o);
+                    }
+                }
+                questionsArr.add(qObj);
+            }
+            facts.add(ask);
+            facts.add(Json.obj().put("type", "message.done").put("messageId", msgId));
+        } else if (prompt instanceof InteractionPrompt.Approval approval) {
+            String partId = nextPartId();
+            String permissionId = "perm_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+            pendingPermissions.put(permissionId,
+                new PendingInteraction(req.interactionRef(), req.revision(), toolSessionId, route, approval));
+            ObjectNode ask = Json.obj()
+                .put("type", "permission.ask")
+                .put("partId", partId)
+                .put("permissionId", permissionId)
+                .put("permType", approval.operation() == null ? "operation" : approval.operation().name())
+                .put("title", renderText(approval.content()));
+            if (approval.operation() != null && approval.operation().arguments() != null
+                    && approval.operation().arguments().isObject()) {
+                ask.set("metadata", approval.operation().arguments());
+            }
+            facts.add(ask);
+        }
+    }
+
+    private ObjectNode immediateText(String text, String quoteMessageId, String atUser, boolean group) {
+        ArrayNode facts = Json.arr();
+        if (text != null && !text.isBlank()) {
+            appendTextMessageFacts(facts, text, group ? quoteMessageId : null, group ? atUser : null);
+        }
+        return immediateCompleted(facts, null, null);
+    }
+
+    private static ObjectNode immediateCompleted(ArrayNode facts, ObjectNode error, String outcome) {
+        ObjectNode out = Json.obj();
+        if (facts != null && !facts.isEmpty()) {
+            out.set("facts", facts);
+        }
+        ObjectNode end = out.putObject("immediateEnd")
+            .put("outcome", outcome == null ? "completed" : outcome);
+        if (error != null) {
+            end.set("error", error);
+        }
+        return out;
+    }
+
+    private static ObjectNode buildUpstreamBizExt(String quoteMessageId, List<String> atList) {
+        boolean hasQuote = quoteMessageId != null && !quoteMessageId.isBlank();
+        boolean hasAt = atList != null && !atList.isEmpty();
+        if (!hasQuote && !hasAt) return null;
+        ObjectNode bizExt = Json.obj();
+        if (hasQuote) bizExt.put("quoteMessageId", quoteMessageId);
+        if (hasAt) {
+            ArrayNode arr = bizExt.putArray("atList");
+            atList.forEach(arr::add);
+        }
+        return bizExt;
+    }
+
+    private static String renderText(List<ContentPart> parts) {
+        if (parts == null || parts.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (ContentPart part : parts) {
+            if (part instanceof ContentPart.Text t && t.text() != null) {
+                if (!sb.isEmpty()) sb.append("\n");
+                sb.append(t.text());
+            }
+        }
+        return sb.toString();
+    }
+
+    private String renderOperationResult(OperationResult result) {
+        if (result == null) return "操作已完成。";
+        if (result instanceof OperationResult.SessionList list) {
+            if (list.items().isEmpty()) return "当前没有已授权的 CoWork 会话，请先在 CoWork 中授权或使用 /new 创建。";
+            StringBuilder sb = new StringBuilder("可用会话列表：\n");
+            for (int i = 0; i < list.items().size(); i++) {
+                var item = list.items().get(i);
+                sb.append(i + 1).append(". ").append(item.label()).append(" (`").append(item.targetRef()).append("`)\n");
+            }
+            sb.append("发送 /use 1 切换目标会话。");
+            return sb.toString();
+        }
+        if (result instanceof OperationResult.SessionSelect sel) {
+            return "已切换当前目标会话：" + sel.targetRef();
+        }
+        if (result instanceof OperationResult.SessionCreate created) {
+            String label = created.session() == null ? "" : created.session().label();
+            String ref = created.session() == null ? "" : created.session().targetRef();
+            if (!label.isBlank() && !ref.isBlank()) {
+                return "已创建并切换到新会话：" + label + " (`" + ref + "`)";
+            }
+            return "已创建并切换到新会话" + (ref.isBlank() ? "。" : "：" + ref);
+        }
+        if (result instanceof OperationResult.WorkspaceList ws) {
+            if (ws.items().isEmpty()) return "当前没有可用的工作区。";
+            StringBuilder sb = new StringBuilder("可用工作区：\n");
+            for (int i = 0; i < ws.items().size(); i++) {
+                var item = ws.items().get(i);
+                if (item.sessionWorkspaceRef() != null && item.label() != null && !item.label().isBlank()) {
+                    workspaceLabels.put(item.sessionWorkspaceRef(), item.label());
+                }
+                sb.append(i + 1).append(". ").append(item.label()).append(" (`").append(item.sessionWorkspaceRef()).append("`)\n");
+            }
+            sb.append("发送 /workspace 1 选择工作区，再发送 /new 新建会话。");
+            return sb.toString();
+        }
+        if (result instanceof OperationResult.WorkspaceSelect wsSel) {
+            String wsRef = wsSel.selection() == null ? null : wsSel.selection().sessionWorkspaceRef();
+            if (wsRef == null || wsRef.isBlank()) return "已更新当前工作区。";
+            String label = workspaceLabels.get(wsRef);
+            String display = (label != null && !label.isBlank()) ? (label + " (`" + wsRef + "`)") : ("`" + wsRef + "`");
+            return "已选择工作区：" + display + "，发送 /new 可在此工作区新建会话。";
+        }
+        if (result instanceof OperationResult.SelectionGet sel) {
+            String cur = sel.selection() == null ? null : sel.selection().targetRef();
+            return (cur == null || cur.isBlank()) ? "当前尚未绑定目标会话，请使用 /list 查看并发送 /use 1 切换。"
+                : "当前目标会话：" + cur;
+        }
+        return "操作已完成。";
+    }
+
+    private static String nextMsgId() {
+        return "msg_" + UUID.randomUUID();
+    }
+
+    private static String nextPartId() {
+        return "prt_" + UUID.randomUUID();
+    }
+
+    private static Instant parseInstant(String value, Instant fallback) {
+        if (value == null || value.isBlank()) return fallback;
+        try {
+            return Instant.parse(value);
+        } catch (RuntimeException e) {
+            return fallback;
+        }
+    }
+
+    private static Throwable unwrap(Throwable t) {
+        Throwable cur = t;
+        while ((cur instanceof java.util.concurrent.CompletionException
+                || cur instanceof java.util.concurrent.ExecutionException) && cur.getCause() != null) {
+            cur = cur.getCause();
+        }
+        return cur;
+    }
+}

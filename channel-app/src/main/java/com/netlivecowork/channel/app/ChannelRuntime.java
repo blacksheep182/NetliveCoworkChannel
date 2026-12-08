@@ -10,6 +10,8 @@ import com.netlivecowork.channel.contract.json.Json;
 import com.netlivecowork.channel.contract.port.ApplicationIntakePort;
 import com.netlivecowork.channel.infra.Db;
 import com.netlivecowork.channel.l1.L1Registry;
+import com.netlivecowork.channel.l1.bridgeruntime.BridgeRuntimeAdapterFactory;
+import com.netlivecowork.channel.l1.bridgeruntime.BridgeRuntimeSidecarClient;
 import com.netlivecowork.channel.l1.fake.FakeAdapterFactory;
 import com.netlivecowork.channel.l1.web.WebAdapterFactory;
 import com.netlivecowork.channel.l2.L2Module;
@@ -232,7 +234,11 @@ public final class ChannelRuntime implements AutoCloseable {
 
     private static ChannelRuntime create(ChannelProperties properties, Db db) {
         Clock clock = Clock.systemUTC();
-        L1Registry l1 = new L1Registry(List.of(new WebAdapterFactory(), new FakeAdapterFactory()));
+        L1Registry l1 = new L1Registry(List.of(
+            new WebAdapterFactory(),
+            new BridgeRuntimeAdapterFactory(),
+            new FakeAdapterFactory()
+        ));
         SecretBox secretBox = SecretBox.fromEnvironment("CHANNEL_MASTER_KEY", properties.masterKeyId());
 
         // L3 需要把已验证事件转交 L2，而 L2 需要 L3 的访问端口：用委托切断构造环。
@@ -253,6 +259,10 @@ public final class ChannelRuntime implements AutoCloseable {
             300, 10, 2_000, 60_000, 900, 10_000, 5, 2_000, 300_000, 60, 20, 20,
             properties.autoProvisionIdentities());
         L2Module l2 = new L2Module(db, clock, l2Settings, l1, l3.access(), secretBox);
+        var welinkDefaults = resolveWelinkDefaults();
+        l2.setWelinkDefaultSettings(welinkDefaults, BridgeRuntimeSidecarClient.runtimeAvailable(
+            welinkDefaults.path(BridgeRuntimeAdapterFactory.SETTING_NODE_COMMAND).asText("node"),
+            BridgeRuntimeSidecarClient.resolveSidecarScript(null)));
         intake.bind(l2.intake());
         var runtime=new ChannelRuntime(properties, db, l1, l2, l3);
         runtime.identities=identities;
@@ -260,6 +270,38 @@ public final class ChannelRuntime implements AutoCloseable {
         runtime.secretBox=secretBox;
         credentials.setDynamicResolver(runtime::resolveDynamicServiceToken);
         return runtime;
+    }
+
+    private static com.fasterxml.jackson.databind.node.ObjectNode resolveWelinkDefaults() {
+        var defaults = Json.obj()
+            .put(BridgeRuntimeAdapterFactory.SETTING_ENV, envOrDefault("CHANNEL_WELINK_ENV", "prod"))
+            .put(BridgeRuntimeAdapterFactory.SETTING_CHANNEL, envOrDefault("CHANNEL_WELINK_CHANNEL", "netlivecowork"))
+            .put(BridgeRuntimeAdapterFactory.SETTING_TOOL_VERSION, envOrDefault("CHANNEL_WELINK_TOOL_VERSION", "1.0.0"))
+            .put(BridgeRuntimeAdapterFactory.SETTING_REQUEST_RUN_POLICY, envOrDefault("CHANNEL_WELINK_RUN_POLICY", "reject"))
+            .put(BridgeRuntimeAdapterFactory.SETTING_GROUP_CHAT_ENABLED,
+                !"false".equalsIgnoreCase(System.getenv("CHANNEL_WELINK_GROUP_CHAT_ENABLED")));
+        String gatewayUrl = System.getenv("CHANNEL_WELINK_GATEWAY_URL");
+        if (gatewayUrl != null && !gatewayUrl.isBlank()) {
+            defaults.put(BridgeRuntimeAdapterFactory.SETTING_GATEWAY_URL, gatewayUrl.trim());
+        }
+        String nodeCmd = System.getenv("CHANNEL_WELINK_NODE_COMMAND");
+        if (nodeCmd != null && !nodeCmd.isBlank()) {
+            defaults.put(BridgeRuntimeAdapterFactory.SETTING_NODE_COMMAND, nodeCmd.trim());
+        }
+        String sidecarScript = System.getenv("CHANNEL_WELINK_SIDECAR_SCRIPT");
+        if (sidecarScript != null && !sidecarScript.isBlank()) {
+            defaults.put(BridgeRuntimeAdapterFactory.SETTING_SIDECAR_SCRIPT, sidecarScript.trim());
+        }
+        String activePushUrl = System.getenv("CHANNEL_WELINK_ACTIVE_PUSH_URL");
+        if (activePushUrl != null && !activePushUrl.isBlank()) {
+            defaults.put(BridgeRuntimeAdapterFactory.SETTING_ACTIVE_PUSH_BASE_URL, activePushUrl.trim());
+        }
+        return defaults;
+    }
+
+    private static String envOrDefault(String name, String fallback) {
+        String v = System.getenv(name);
+        return (v == null || v.isBlank()) ? fallback : v.trim();
     }
 
     /** 启动：登记服务/目标/事件接收端，按配置建立接入，再从 L3 同步逻辑目标。 */

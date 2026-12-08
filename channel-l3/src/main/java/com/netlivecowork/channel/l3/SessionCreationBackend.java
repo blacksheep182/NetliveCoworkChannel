@@ -21,12 +21,15 @@ final class SessionCreationBackend {
     private record Workspace(BackendService service,String id,SessionWorkspace summary,long resourceEpoch,JsonNode capabilities) {}
     // Only a routing hint. The chosen service must still authorize the workspace on every call.
     private final Map<String,Set<String>> workspaceRefs = new java.util.concurrent.ConcurrentHashMap<>();
-    private Map<String,String> headers(BackendService service,TrustedCall call) {
+    private BackendIdentityResolver.Delegation creationIdentity(BackendService service,TrustedCall call) {
         var identity=identities.catalogIdentity(call,service.serviceRef());
         if(identity==null || identity.validUntil()==null || !identity.validUntil().isAfter(clock.instant())
             || !call.principalRef().equals(identities.principalRef(service.serviceRef(),identity.subjectIssuer(),identity.subject())))
             throw new ChannelContractException(ChannelErrorCode.AUTH_REQUIRED,"Current W3 authentication is required");
-        return Map.of("X-Channel-Delegation",identity.protectedProof());
+        return identity;
+    }
+    private Map<String,String> headers(BackendService service,TrustedCall call) {
+        return Map.of("X-Channel-Delegation",creationIdentity(service,call).protectedProof());
     }
     private List<Workspace> catalog(TrustedCall call) throws IOException,InterruptedException {
         return catalog(call, null);
@@ -44,8 +47,6 @@ final class SessionCreationBackend {
     private List<Workspace> catalogOn(TrustedCall call, BackendService service, Boolean originalLite) throws IOException,InterruptedException {
         var result=new ArrayList<Workspace>();
         if(!service.enabled() || identities.catalogIdentity(call,service.serviceRef())==null)return List.of();
-        if (originalLite==null && protocol.lite()!=null && protocol.lite().isLiteEnabled(service.serviceRef()))
-            originalLite=true;
         var rawCaps=originalLite==null ? protocol.rawCapabilities(service) : protocol.originalCapabilities(service,originalLite);
         if(originalLite==null ? protocol.isLite(service, rawCaps) : originalLite) {
             var lite=protocol.lite();
@@ -117,8 +118,7 @@ final class SessionCreationBackend {
         },key);
         if(original!=null && (!original.workspace().equals(workspace)||!original.digest().equals(digest)))
             throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT,"Original session creation parameters differ");
-        if(original==null && lookupOnly)
-            throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,"No backend dispatch is confirmed; do not resend the creation request");
+        if(original==null && lookupOnly) throw invalidCreationEvidence();
         if(original!=null && original.mode()==null) {
             // Pre-migration rows without a sink or epoch may belong to either protocol. Neither path resends.
             try { return dispatch(call,request,workspace,prompt,key,digest,original,false); }
@@ -137,6 +137,7 @@ final class SessionCreationBackend {
             Original original,Boolean originalLite) throws IOException,InterruptedException {
         Workspace chosen;
         Map<String,String> delegation;
+        String subject;
         Long sinkRevision = null;
         boolean liteMode = false;
         try {
@@ -144,7 +145,9 @@ final class SessionCreationBackend {
             if(original!=null && !original.id().equals(chosen.id()))
                 throw new ChannelContractException(ChannelErrorCode.BINDING_CONFLICT,"Original creation backend changed");
             liteMode = chosen.resourceEpoch()>0;
-            delegation=headers(chosen.service(),call);
+            var identity=creationIdentity(chosen.service(),call);
+            subject=identity.subject();
+            delegation=Map.of("X-Channel-Delegation",identity.protectedProof());
             if (!liteMode) {
                 sinkRevision=db.queryOne("SELECT revision FROM event_sink_registrations WHERE sink_ref=? AND service_ref=?",r->r.getLong(1),sink,chosen.service().serviceRef());
                 if(sinkRevision==null)throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Creation event sink is not registered");
@@ -163,12 +166,12 @@ final class SessionCreationBackend {
         }
         boolean send=original==null;
         try (var guard = send && protocol.lite()!=null ? protocol.lite().reserveCreation(chosen.service().serviceRef(), liteMode) : null) {
-            return sendOrLookup(call,request,workspace,prompt,key,digest,chosen,delegation,sinkRevision,liteMode,send);
+            return sendOrLookup(call,request,workspace,prompt,key,digest,chosen,delegation,subject,sinkRevision,liteMode,send);
         }
     }
 
     private SessionCreation.Created sendOrLookup(TrustedCall call,String request,String workspace,String prompt,String key,String digest,
-            Workspace chosen,Map<String,String> delegation,Long sinkRevision,boolean liteMode,boolean send)
+            Workspace chosen,Map<String,String> delegation,String subject,Long sinkRevision,boolean liteMode,boolean send)
             throws IOException,InterruptedException {
         Long pinnedEpoch = liteMode ? chosen.resourceEpoch() : null;
         if(send && db.update("""
@@ -179,7 +182,7 @@ final class SessionCreationBackend {
             return create(call,request,workspace,prompt,true);
         }
         if (liteMode) {
-            String session;
+            JsonNode result;
             long epoch;
             if (send) {
                 var liteBody = Json.obj().put("request_key", key).put("workspace_id", chosen.id()).put("prompt", prompt);
@@ -189,49 +192,33 @@ final class SessionCreationBackend {
                 liteHeaders.put("Content-Type", "application/json");
                 var reply = client.exchange(chosen.service(), "POST", BackendProtocol.PREFIX + "/sessions",
                     Json.write(liteBody), liteHeaders);
-                if (!reply.success()) {
-                    if (reply.status() >= 400 && reply.status() < 500) {
-                        ChannelErrorCode code = switch (reply.status()) {
-                            case 401 -> ChannelErrorCode.AUTH_REQUIRED;
-                            case 403 -> ChannelErrorCode.PERMISSION_DENIED;
-                            case 409 -> ChannelErrorCode.REQUEST_CONFLICT;
-                            default -> ChannelErrorCode.INVALID_ARGUMENT;
-                        };
-                        throw new SessionCreation.NotStarted(code, "宿主确认尚未创建会话，请检查登录、工作空间授权和默认模型配置。");
-                    }
-                    throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN, "创建结果尚未确认；请核对原请求。");
-                }
-                var result = Json.read(reply.body());
-                session = Json.text(result, "session_id");
-                epoch = result.path("resource_epoch").asLong(1L);
+                if (!reply.success()) throw liteCreationFailure(reply);
+                try { result = Json.read(reply.body()); }
+                catch (ChannelContractException invalidBody) { throw invalidCreationEvidence(); }
+                epoch = pinnedEpoch;
             } else {
-                var id = identities.catalogIdentity(call, chosen.service().serviceRef());
-                String subject = id != null ? id.subject() : call.principalRef();
                 Long savedEpoch = db.queryOne("SELECT resource_epoch FROM backend_session_creations WHERE request_key=?",
                     r -> { long v = r.getLong(1); return r.wasNull() ? null : v; }, key);
-                long lookupEpoch = (savedEpoch != null && savedEpoch > 0) ? savedEpoch : 0L;
-                if (lookupEpoch <= 0L) {
-                    try {
-                        lookupEpoch = protocol.lite().listAllowed(chosen.service()).resourceEpoch();
-                    } catch (RuntimeException ignored) {
-                        lookupEpoch = 1L;
-                    }
-                }
-                if (lookupEpoch <= 0L) lookupEpoch = 1L;
+                long lookupEpoch = savedEpoch!=null ? savedEpoch : chosen.resourceEpoch();
                 var lookup = protocol.lite().lookupReceipt(chosen.service(), key, "session.create", subject, null, lookupEpoch);
-                if ("rejected".equals(lookup.status())) {
-                    throw new SessionCreation.NotStarted(ChannelErrorCode.INVALID_ARGUMENT,
-                        "宿主确认尚未创建会话，请检查登录、工作空间授权和默认模型配置。");
-                }
-                if (!"accepted".equals(lookup.status()) && !"applied".equals(lookup.status())) {
-                    throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN, "创建结果尚未确认；请核对原请求。");
-                }
-                session = lookup.sessionId();
-                epoch = lookup.raw().path("resource_epoch").asLong(lookupEpoch);
+                result = lookup.raw();
+                epoch = lookupEpoch;
+                if (!"session.create".equals(result.path("action").textValue())
+                    || !subject.equals(result.path("principal").textValue())) throw invalidCreationEvidence();
             }
-            if (session == null || session.isBlank()) {
-                throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN, "Invalid original creation evidence");
+            var receipt = result.path("receipt");
+            String status = result.path("status").textValue();
+            if (!key.equals(result.path("request_key").textValue()) || !matchesEpoch(result,epoch)
+                || !("create:" + key).equals(receipt.path("request_id").textValue()) || !matchesEpoch(receipt,epoch)
+                || !"session.create".equals(receipt.path("action").textValue()) || !subject.equals(receipt.path("owner").textValue())
+                || status == null || !status.equals(receipt.path("state").textValue())) throw invalidCreationEvidence();
+            if (!send && "rejected".equals(status)) {
+                var error = BackendProtocol.rejectionError(receipt.path("error"));
+                throw new SessionCreation.NotStarted(error.errorCode(), error.message());
             }
+            String session = result.path("session_id").textValue();
+            if (!"accepted".equals(status) || session == null || session.isBlank()
+                || !session.equals(receipt.path("session_id").textValue())) throw invalidCreationEvidence();
             String title = prompt.length() > 60 ? prompt.substring(0, 60) : prompt;
             var registration = registry.discoveredTarget(call, chosen.service(), session, epoch, title);
             if (!registration.enabled()) throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Created resource registration is disabled");
@@ -239,10 +226,9 @@ final class SessionCreationBackend {
             var ownership = protocol.facts(chosen.service(),registration,chosen.capabilities(),true);
             if (!call.principalRef().equals(ownership.ownerPrincipalRef()))
                 throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Created session owner does not match the actual caller");
-            long finalEpoch = epoch;
             db.tx(c -> {
                 db.update("UPDATE backend_session_creations SET target_ref=COALESCE(target_ref,?), operation_ref=COALESCE(operation_ref,?), resource_epoch=COALESCE(resource_epoch,?) WHERE request_key=?",
-                    target, request, finalEpoch, key);
+                    target, request, epoch, key);
                 registry.upsertTarget(registration);
                 return null;
             });
@@ -277,5 +263,32 @@ final class SessionCreationBackend {
         if(!observed.success() || !"committed".equals(Json.read(observed.body()).path("status").asText()))
             throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,"Created session observation is not confirmed; query the original request");
         return new SessionCreation.Created(new SessionSummary(target,title,null,true,null,chosen.summary()),ownership);
+    }
+    private static boolean matchesEpoch(JsonNode body,long epoch) {
+        var value=body.path("resource_epoch");
+        return value.isIntegralNumber() && value.canConvertToLong() && value.longValue()==epoch;
+    }
+    private static ChannelContractException invalidCreationEvidence() {
+        return new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN,"宿主回执未能确认这次创建，请核对原请求。");
+    }
+    static ChannelContractException liteCreationFailure(PythonBackendClient.Reply reply) {
+        var unknown = new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN, "创建结果尚未确认；请核对原请求。");
+        if (reply.status() < 400 || reply.status() >= 500) return unknown;
+        JsonNode body;
+        try { body = Json.read(reply.body()); } catch (ChannelContractException invalidBody) { return unknown; }
+        var error = body.path("error");
+        // Older Lite Hosts use this exact response for the epoch check before create_session.
+        boolean epochPreflight = !body.has("creation_outcome") && reply.status() == 409
+            && "RESOURCE_EPOCH_MISMATCH".equals(error.path("code").asText())
+            && "Resource incarnation does not match".equals(error.path("message").asText());
+        if (!epochPreflight && !"not_started".equals(body.path("creation_outcome").asText())) return unknown;
+        ChannelErrorCode code = switch (reply.status()) {
+            case 401 -> ChannelErrorCode.AUTH_REQUIRED;
+            case 403 -> ChannelErrorCode.PERMISSION_DENIED;
+            case 409 -> ChannelErrorCode.REQUEST_CONFLICT;
+            case 429 -> ChannelErrorCode.RATE_LIMITED;
+            default -> ChannelErrorCode.INVALID_ARGUMENT;
+        };
+        return new SessionCreation.NotStarted(code, "宿主确认尚未创建会话，请检查登录、工作空间授权和默认模型配置。");
     }
 }

@@ -312,6 +312,50 @@ final class CoworkSessionAccessController {
         });
     }
 
+    @GetMapping("/managed-entries/welink/auth")
+    ResponseEntity<ObjectNode> managedWelinkAuth(@PathVariable String serviceRef,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof) {
+        return respond(() -> {
+            var manager = runtime.coworkManager(serviceRef, authorization, proof);
+            return runtime.l2().welinkEntryAuth(manager, serviceRef);
+        });
+    }
+
+    @PostMapping("/managed-entries/welink/push")
+    ResponseEntity<ObjectNode> pushWelinkMessage(@PathVariable String serviceRef,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof,
+            @RequestBody JsonNode body) {
+        return respond(() -> {
+            Json.onlyFields(body, "businessType", "businessId", "content", "toolSessionId", "atList", "quoteMessageId");
+            var manager = runtime.coworkManager(serviceRef, authorization, proof);
+            String entryRef = runtime.l2().connectedWelinkEntryRef(manager, serviceRef);
+            var instance = runtime.l2().connections().instance(entryRef);
+            if (!(instance instanceof com.netlivecowork.channel.l1.bridgeruntime.BridgeRuntimeAdapterInstance welink)) {
+                throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "WeLink adapter instance is not active");
+            }
+            String businessType = body.path("businessType").asText("direct");
+            String businessId = body.path("businessId").asText(manager.subject() == null ? "" : manager.subject());
+            String content = Json.text(body, "content");
+            String toolSessionId = Json.optText(body, "toolSessionId");
+            String quoteMessageId = Json.optText(body, "quoteMessageId");
+            List<String> atList = new ArrayList<>();
+            if (body.path("atList").isArray()) {
+                body.path("atList").forEach(n -> {
+                    if (n.isTextual() && !n.asText().isBlank()) atList.add(n.asText());
+                });
+            }
+            JsonNode result = welink.emitProactiveText(toolSessionId, businessType, businessId, content, atList, quoteMessageId)
+                .toCompletableFuture().join();
+            return Json.obj()
+                .put("status", "accepted")
+                .put("entryRef", entryRef)
+                .put("toolSessionId", result.path("toolSessionId").asText(""))
+                .put("runId", result.path("runId").asText(""));
+        });
+    }
+
     @PostMapping("/managed-entries/{kind}/disconnect")
     ResponseEntity<ObjectNode> disconnectManagedEntry(@PathVariable String serviceRef, @PathVariable String kind,
             @RequestHeader(value="Authorization",required=false) String authorization,

@@ -31,7 +31,9 @@ final class BackendProtocol {
         return r;
     }
     JsonNode rawCapabilities(BackendService service) throws IOException, InterruptedException {
-        if (lite != null && lite.isRolledBackToV1(service.serviceRef())) return originalCapabilities(service, false);
+        String mode = lite==null ? null : lite.storedProtocolMode(service.serviceRef());
+        if (L3LiteClient.MODE_V1_ROLLED_BACK.equals(mode)) return originalCapabilities(service,false);
+        if (L3LiteClient.MODE_LITE_V2.equals(mode)) return originalCapabilities(service,true);
         return rawCapabilities(service, V1_FEATURES + "," + L3LiteClient.LITE_FEATURE);
     }
     JsonNode originalCapabilities(BackendService service, boolean originalLite) throws IOException, InterruptedException {
@@ -75,7 +77,7 @@ final class BackendProtocol {
                             OR (phase='SENT_UNKNOWN' AND lease_until IS NOT NULL AND lease_until > ?))
                         """, rs -> rs.getLong(1), service.serviceRef(), excludeOperationRef, clock.instant().toString());
                 if (inFlight != null && inFlight > 0L) {
-                    throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT,
+                    throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,
                         "In-flight legacy dispatches must drain before auto-switching " + service.serviceRef() + " to L3_LITE_V2");
                 }
                 try {
@@ -102,6 +104,7 @@ final class BackendProtocol {
         return validateV1Capabilities(service, rawCapabilities(service));
     }
     JsonNode validateV1Capabilities(BackendService service, JsonNode n) {
+        if (L3LiteClient.isLiteCapabilities(n)) throw failure("V1 capabilities are unavailable");
         var r = registration(service);
         Json.onlyFields(n, "protocol_version", "profile", "backend_id", "features", "limits", "retention", "auth");
         require("1".equals(Json.text(n,"protocol_version")) && "personal-text-v1".equals(Json.text(n,"profile"))
@@ -374,7 +377,14 @@ final class BackendProtocol {
         require(r.backendId().equals(binding(row.operationRef(),call,"backend_id"))
             && r.clientId().equals(binding(row.operationRef(),call,"client_id")),"original backend identity changed");
         Map<String,String> headers = new java.util.HashMap<>(epoch(row.resourceEpoch()));
-        if (capabilities(service).path("features").path("input_receipts").asBoolean(false))
+        var caps = rawCapabilities(service);
+        if (L3LiteClient.isLiteCapabilities(caps)) {
+            var v1 = client.exchange(service,"GET",PREFIX + "/capabilities",null,Map.of("X-Channel-Features","input-receipts-v1"));
+            if (v1.status() == 406) return unknown(row.operationRef());
+            caps = successful(v1);
+            if (L3LiteClient.isLiteCapabilities(caps)) return unknown(row.operationRef());
+        }
+        if (validateV1Capabilities(service, caps).path("features").path("input_receipts").asBoolean(false))
             headers.put("X-Channel-Features", "input-receipts-v1");
         JsonNode n = successful(client.exchange(service,"GET",sessionPath(row.sessionId()) + "/requests/"
             + PythonBackendClient.encode(row.requestKey()),null,headers));

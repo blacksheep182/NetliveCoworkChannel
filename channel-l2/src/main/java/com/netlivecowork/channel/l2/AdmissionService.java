@@ -56,6 +56,9 @@ public final class AdmissionService {
         String callerRef;
         long bindingRevision;
         if (binding == null) {
+            if ("bridgeruntime".equals(entry.adapterType())) {
+                throw new ChannelContractException(ChannelErrorCode.IDENTITY_UNBOUND, "WeLink sender is not bound to a Channel caller");
+            }
             boolean jwtEntry = "jwt".equalsIgnoreCase(entry.settings().path("authMode").asText(""));
             if (jwtEntry) {
                 callerRef = "user-" + input.externalSubject().key();

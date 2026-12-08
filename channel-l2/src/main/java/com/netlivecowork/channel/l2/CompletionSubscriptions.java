@@ -154,7 +154,8 @@ final class CompletionSubscriptions implements AutoCloseable {
             try {
                 poll(row);
             } catch (RuntimeException error) {
-                LOG.log(System.Logger.Level.DEBUG, "Completion reminder polling will retry", error);
+                LOG.log(System.Logger.Level.WARNING, "Completion reminder polling will retry: sub="
+                    + row.ref() + " target=" + row.basis().targetRef(), error);
             }
         }
     }

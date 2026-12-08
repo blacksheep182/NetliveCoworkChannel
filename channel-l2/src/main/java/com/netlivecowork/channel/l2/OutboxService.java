@@ -170,8 +170,12 @@ public final class OutboxService {
         // Complete relation must retain the original operation basis; new grants cannot revive it.
         boolean disclosure;
         try {
-            disclosure = destination.callerRef() != null
-                && grants.beginDelivery(row.deliveryId(), destination.callerRef(), entry.entryRef());
+            boolean sharedDest = "SHARED".equals(destination.audience())
+                && entry.settings().path("groupChatEnabled").asBoolean(false);
+            disclosure = sharedDest
+                ? grants.beginSharedDelivery(row.deliveryId(), entry.entryRef())
+                : (destination.callerRef() != null
+                    && grants.beginDelivery(row.deliveryId(), destination.callerRef(), entry.entryRef()));
         } catch (com.netlivecowork.channel.contract.ChannelContractException unavailable) {
             transientFailure(row, owner, attemptNumber, unavailable.getMessage());
             return true;

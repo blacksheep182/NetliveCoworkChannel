@@ -1,0 +1,16 @@
+{
+  "name": "netlive-cowork-bridge-runtime-sidecar",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node sidecar.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@wecode/bridge-runtime-sdk": "*"
+  }
+}

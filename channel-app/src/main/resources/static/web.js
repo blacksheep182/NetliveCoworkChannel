@@ -328,8 +328,9 @@
     if(!message.targetRef){notice('收到一条未标注会话的旧格式消息，请在 CoWork 中查看。');return;}
     if(!session(message.targetRef)){state.deliveries.push(message);return;}
     if(message.packet?.type?.startsWith('interaction.')){interactionEvent(message.packet);return;}
-    if(message.type==='task.completed'&&message.deliveryId) {
-      if(!state.completions.has(message.deliveryId))state.completions.set(message.deliveryId,{message,card:item(message.targetRef,'任务完成',message.text)});
+    if((message.type==='task.completed'||message.type==='task.failed'||message.type==='task.cancelled')&&message.deliveryId) {
+      const caption=message.type==='task.failed'?'任务失败':message.type==='task.cancelled'?'任务已取消':'任务完成';
+      if(!state.completions.has(message.deliveryId))state.completions.set(message.deliveryId,{message,card:item(message.targetRef,caption,message.text)});
       refreshCompletions();renderSessions();return;
     }
     const caption=message.type==='message.ready'?'CoWork':message.type==='task.failed'?'执行失败':'会话动态';
@@ -344,7 +345,7 @@
     for(const {message,card} of state.completions.values()) {
       const refs=message.packet?.payload?.resultMessageRefs||[];
       const available=new Set(conversation(message.targetRef).cards.map(c=>c.messageRef).filter(Boolean));
-      card.body.textContent=refs.some(ref=>!available.has(ref))?'任务已完成，结果同步中…':'任务已完成。';
+      card.body.textContent=refs.some(ref=>!available.has(ref))?'任务已完成，结果同步中…':(message.text||'任务已完成。');
     }
   }
   async function markRead(ids) {
@@ -355,11 +356,15 @@
     const signature=JSON.stringify([...state.notifications.keys()])+!!state.showAllNotices;
     if(region.dataset.signature===signature)return;region.dataset.signature=signature;region.replaceChildren();
     const notices=[...state.notifications.values()];
-    if(notices.length>1){const count=document.createElement('p');count.textContent=`有 ${notices.length} 个任务完成`;region.append(count);}
+    if(notices.length>1){const count=document.createElement('p');count.textContent=`有 ${notices.length} 条任务提醒`;region.append(count);}
     if(notices.length>3&&!state.showAllNotices){const more=document.createElement('button');more.type='button';more.textContent='查看全部提醒';more.addEventListener('click',()=>{state.showAllNotices=true;renderNotifications();});region.append(more);}
     for(const message of state.showAllNotices?notices:notices.slice(-3)) {
       const box=document.createElement('article'),label=document.createElement('p'),open=document.createElement('button'),close=document.createElement('button');
-      box.className='task-notice';label.textContent=['任务已完成',message.presentation?.source?.workspaceLabel,message.presentation?.source?.sessionLabel||message.sourceLabel,message.presentation?.source?.taskSummary].filter(Boolean).join(' · ');
+      const r=message.receipt,src=message.presentation?.source,kind=message.presentation?.notification?.kind;
+      const statusText=kind==='task_failed'?'任务失败':kind==='task_cancelled'?'任务已取消':'任务已完成';
+      box.className='task-notice';
+      const header=[statusText,r?.workspaceLabel||src?.workspaceLabel,r?.sessionLabel||src?.sessionLabel||message.sourceLabel,r?.query||src?.taskSummary].filter(Boolean).join(' · ');
+      label.textContent=r?.result?`${header}\n${r.result}`:header;
       open.type=close.type='button';open.textContent='查看原会话';close.textContent='关闭提醒';
       open.dataset.sourceNavigation='';open.disabled=$('workspace').disabled;
       open.addEventListener('click',()=>action(async()=>{
@@ -621,7 +626,8 @@
         if(mobileShell&&!conversationVisible()&&session(message.targetRef))refreshMobileCatalog=true;
         if(mobileShell&&state.consumerRef&&message.deliveryId&&!message.readAt&&session(message.targetRef))
           conversation(message.targetRef).readPending.add(message.deliveryId);
-        if(message.presentation?.notification?.kind==='task_completed'&&!message.readAt&&
+        const nKind=message.presentation?.notification?.kind;
+        if((nKind==='task_completed'||nKind==='task_failed'||nKind==='task_cancelled')&&!message.readAt&&
           (message.targetRef!==state.selected||!conversationVisible()))state.notifications.set(message.deliveryId,message);
       }
       if(refreshMobileCatalog)renderSessions();

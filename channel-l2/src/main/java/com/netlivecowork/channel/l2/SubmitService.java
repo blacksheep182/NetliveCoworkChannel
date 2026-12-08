@@ -45,6 +45,7 @@ import java.util.function.Supplier;
  */
 public final class SubmitService {
 
+    private static final String GROUP_NAVIGATION_MESSAGE = "当前群聊不支持查看或绑定个人会话，请在与助手的私聊中操作。";
     private final NavigationService navigation;
     private final SessionCreationService creation;
     private final Db db;
@@ -103,9 +104,13 @@ public final class SubmitService {
         }
         DirectoryRepository.ScopeRow admittedScope = scopeRef == null ? null
             : directory.scope(tenant, workspace, scopeRef);
-        if (admittedScope != null && admittedScope.shared()) {
+        if (admittedScope != null && admittedScope.shared() && !isGroupChatAllowed(entry)) {
             throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
                 "shared group scopes are not supported");
+        }
+
+        if (admittedScope != null && admittedScope.shared() && CommandInterpreter.privateNavigation(request.operation())) {
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, GROUP_NAVIGATION_MESSAGE);
         }
 
         RequestFingerprint fingerprint = fingerprint(entry, admission, request);
@@ -128,20 +133,20 @@ public final class SubmitService {
                 ? navigation.read(entry,admission.callerRef(),null)
                 : operation instanceof ChannelOperation.SessionSelect select ? navigation.read(entry,admission.callerRef(),select.targetRef()) : List.of();
         if(operation instanceof ChannelOperation.SessionCreate create) {
-            requirePrivateScope(tenant,workspace,scopeRef);
+            requirePrivateScope(entry,tenant,workspace,scopeRef);
             return creation.submit(entry,admission,request,scopeRef,replyTarget,create,()->requireBindingCurrent(entry,admission));
         }
         return switch (operation) {
             case ChannelOperation.SelectionGet get -> local(entry,admission,request,scopeRef,get,()-> {
-                requirePrivateScope(tenant,workspace,scopeRef);
+                requirePrivateScope(entry,tenant,workspace,scopeRef);
                 return new OperationResult.SelectionGet(navigation.current(entry,scopeRef,admission.callerRef()));
             });
             case ChannelOperation.WorkspaceList list -> local(entry,admission,request,scopeRef,list,()-> {
-                requirePrivateScope(tenant,workspace,scopeRef);
+                requirePrivateScope(entry,tenant,workspace,scopeRef);
                 return navigation.list(entry,scopeRef,admission.callerRef(),metadata);
             });
             case ChannelOperation.WorkspaceSelect select -> local(entry,admission,request,scopeRef,select,()-> {
-                requirePrivateScope(tenant,workspace,scopeRef);
+                requirePrivateScope(entry,tenant,workspace,scopeRef);
                 return navigation.select(entry,scopeRef,admission.callerRef(),select,metadata);
             });
             case ChannelOperation.SessionSelect select -> local(entry, admission, request, scopeRef, select,
@@ -267,9 +272,15 @@ public final class SubmitService {
             binding == null ? 1L : binding.revision(), sessionWorkspace);
     }
 
-    private void requirePrivateScope(String tenant,String workspace,String scope) {
+    private static boolean isGroupChatAllowed(EntryConfig entry) {
+        return entry != null && entry.settings() != null
+            && entry.settings().path("groupChatEnabled").asBoolean(false);
+    }
+
+    private void requirePrivateScope(EntryConfig entry,String tenant,String workspace,String scope) {
         if(scope==null)throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,"Navigation requires an interaction scope");
-        if(requireScope(tenant,workspace,scope).shared())throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Verified shared membership is required");
+        if(requireScope(tenant,workspace,scope).shared() && !isGroupChatAllowed(entry))
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Verified shared membership is required");
     }
 
     void ensureCompletionSource(EntryConfig entry, String caller, String target) {
@@ -387,6 +398,8 @@ public final class SubmitService {
                 targetRef = submit.targetRef() != null ? submit.targetRef()
                     : boundTarget(tenant, workspace, scopeRef);
                 if (targetRef == null) {
+                    if (scopeRef != null && requireScope(tenant, workspace, scopeRef).shared())
+                        throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, GROUP_NAVIGATION_MESSAGE);
                     throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
                         "no target selected for this scope; use /use or pass an explicit target");
                 }
@@ -396,7 +409,7 @@ public final class SubmitService {
                 requireBoundCaller(admission.callerRef());
                 DirectoryRepository.DestinationRow destination = requireDestination(tenant, workspace,
                     replyTarget, entry.entryRef());
-                if ("SHARED".equals(destination.audience())) {
+                if ("SHARED".equals(destination.audience()) && !isGroupChatAllowed(entry)) {
                     throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
                         "shared delivery is not supported");
                 }

@@ -79,6 +79,29 @@ public final class ManagementService {
         return entries.find(entryRef);
     }
 
+    /** 本部署是否注册了 WeLink（bridgeruntime）适配器工厂。 */
+    public boolean supportsWelink() {
+        return catalog.factory("bridgeruntime") != null;
+    }
+
+    /** 本部署启用的 WeLink（bridgeruntime）入口；未配置时返回 null。 */
+    public EntryConfig welinkEntry() {
+        for (EntryConfig config : entries.all()) {
+            if ("bridgeruntime".equals(config.adapterType()) && config.enabled()) return config;
+        }
+        return null;
+    }
+
+    /** 停用或断开指定入口的连接（用于用户点击断开 WeLink）。 */
+    public void stopManagedEntry(String entryRef) {
+        EntryConfig existing = entries.find(entryRef);
+        if (existing != null && existing.enabled()) {
+            setEntryEnabled(entryRef, false, existing.revision());
+        } else {
+            connections.stopEntry(entryRef, com.netlivecowork.channel.contract.adapter.StopReason.DISABLED);
+        }
+    }
+
     /** 同时校验公共字段与 Adapter 配置；不执行联网检测。 */
     public ValidationResult validateEntryConfig(EntryConfig draft) {
         if (draft.entryRef() == null || draft.entryRef().isBlank()) {

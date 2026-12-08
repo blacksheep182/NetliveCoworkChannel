@@ -79,7 +79,29 @@ public final class L2Module implements AutoCloseable {
         this.managementClock=clock;
         this.sessionAccess=new UserSessionAccessService(db,clock,directory,backend,grants);
         this.durableInbox=new DurableInboxService(db,clock,deliveries,directory,grants);
-        this.managedEntries=new ManagedEntryService(db,clock,grants.entryPermissions());
+        ManagementService[] managementHolder = new ManagementService[1];
+        this.managedEntries=new ManagedEntryService(db,clock,grants.entryPermissions(),new ManagedEntryService.WelinkAuth() {
+            @Override public boolean available() {
+                return welinkRuntimeAvailable && managementHolder[0] != null && managementHolder[0].supportsWelink();
+            }
+            @Override public com.netlivecowork.channel.contract.adapter.AuthSession begin(String entryRef) {
+                return managementHolder[0].beginEntryAuth(entryRef);
+            }
+            @Override public com.netlivecowork.channel.contract.adapter.AuthSession status(String entryRef, String authRef) {
+                return managementHolder[0].entryAuthStatus(entryRef, authRef);
+            }
+            @Override public void cancel(String entryRef, String authRef) {
+                managementHolder[0].cancelEntryAuth(entryRef, authRef);
+            }
+            @Override public void disconnect(String entryRef) {
+                managementHolder[0].stopManagedEntry(entryRef);
+            }
+            @Override public boolean isEntryConnected(String entryRef) {
+                if (managementHolder[0] == null) return false;
+                EntryConfig cfg = managementHolder[0].findEntry(entryRef);
+                return cfg != null && cfg.enabled();
+            }
+        });
         this.hosts = new HostFacilities(clock, admission,
             (entryRef, event) -> managerHolder[0].handleEvent(entryRef, event), entries, directory, deliveries,
             backend, secretBox, dispositionFactory, sessionAccess,
@@ -96,6 +118,7 @@ public final class L2Module implements AutoCloseable {
         this.dispatcher.bindInteractionIntake(this.intake);
         this.management = new ManagementService(db, clock, settings, entries, directory, deliveries, catalog,
             connections, backend, hosts);
+        managementHolder[0] = this.management;
         this.ownershipRefresh = new OwnershipRefreshPump(directory, management, settings, clock);
     }
 
@@ -163,14 +186,27 @@ public final class L2Module implements AutoCloseable {
     }
     public com.netlivecowork.channel.contract.SessionAccess.Saved lookupSessionAccess(com.netlivecowork.channel.contract.SessionAccess.Manager m,String requestId) {return sessionAccess.lookup(managerCall(m),requestId,()->requireManager(m));}
 
+    private volatile boolean welinkRuntimeAvailable;
+    private volatile com.fasterxml.jackson.databind.node.ObjectNode welinkDefaultSettings =
+        com.netlivecowork.channel.contract.json.Json.obj();
+
+    public void setWelinkDefaultSettings(com.fasterxml.jackson.databind.node.ObjectNode defaults, boolean runtimeAvailable) {
+        this.welinkDefaultSettings = defaults == null ? com.netlivecowork.channel.contract.json.Json.obj() : defaults.deepCopy();
+        this.welinkRuntimeAvailable = runtimeAvailable;
+    }
+
     public synchronized void registerHostEntry(com.netlivecowork.channel.contract.SessionAccess.Manager manager,
                                                String service, String entryRef, String permission, String kind, String relayDigest) {
         requireManager(manager);
         var reference = EntryPermissionService.reference(service, permission);
         if (!entryRef.matches("[A-Za-z0-9][A-Za-z0-9._~-]{0,127}")
-                || !java.util.Set.of("chat", "console").contains(kind) || !relayDigest.matches("[a-f0-9]{64}"))
+                || !java.util.Set.of("chat", "console", "welink").contains(kind) || !relayDigest.matches("[a-f0-9]{64}"))
             throw new com.netlivecowork.channel.contract.ChannelContractException(
-                com.netlivecowork.channel.contract.ChannelErrorCode.INVALID_ARGUMENT, "Invalid browser entry");
+                com.netlivecowork.channel.contract.ChannelErrorCode.INVALID_ARGUMENT, "Invalid managed entry");
+        if ("welink".equals(kind)) {
+            registerWelinkHostEntry(manager, reference, entryRef);
+            return;
+        }
         var existing = management.findEntry(entryRef);
         if (existing == null) {
             existing = management.createEntry(new EntryConfig(settings.tenantRef(), settings.workspaceRef(), entryRef,
@@ -190,6 +226,32 @@ public final class L2Module implements AutoCloseable {
         }
     }
 
+    private void registerWelinkHostEntry(com.netlivecowork.channel.contract.SessionAccess.Manager manager,
+                                         EntryPermissionService.Reference reference, String entryRef) {
+        var existing = management.findEntry(entryRef);
+        if (existing == null) {
+            var entrySettings = welinkDefaultSettings.deepCopy();
+            if (!entrySettings.has("env")) entrySettings.put("env", "prod");
+            if (!entrySettings.has("channel")) entrySettings.put("channel", "NetLIVE Cowork");
+            if (!entrySettings.has("groupChatEnabled")) entrySettings.put("groupChatEnabled", true);
+            existing = management.createEntry(new EntryConfig(settings.tenantRef(), settings.workspaceRef(), entryRef,
+                "WeLink", "bridgeruntime", 1, 1, 1, true,
+                entrySettings, java.util.Map.of(), null, reference.stored()), "welink:" + entryRef);
+        } else if (!existing.enabled()) {
+            existing = management.setEntryEnabled(entryRef, true, existing.revision());
+        }
+        var identity = directory.identity(entryRef, existing.accountBindingEpoch(), "USER", "host-welink");
+        if (!existing.channelPolicyRef().equals(reference.stored())
+                || !"bridgeruntime".equals(existing.adapterType())
+                || (identity != null && !identity.callerRef().equals(manager.principalRef())))
+            throw new com.netlivecowork.channel.contract.ChannelContractException(
+                com.netlivecowork.channel.contract.ChannelErrorCode.PERMISSION_DENIED, "The WeLink entry binding changed");
+        if (identity == null) {
+            requireManager(manager);
+            management.bindIdentity(entryRef, "USER", "host-welink", manager.principalRef());
+        }
+    }
+
     public java.util.List<com.netlivecowork.channel.contract.SessionWorkspace> hostEntryWorkspaces(
             com.netlivecowork.channel.contract.SessionAccess.Manager manager, String service) {
         return backendAccess.creationWorkspaces(managerCall(manager), service).toCompletableFuture().join();
@@ -201,25 +263,37 @@ public final class L2Module implements AutoCloseable {
         requireManager(manager);
         var entry = management.findEntry(entryRef);
         var reference = EntryPermissionService.reference(service, permissionRef);
+        boolean isWelink = "welink".equals(kind);
+        String expectedAdapter = isWelink ? "bridgeruntime" : "web";
+        String subjectKey = isWelink ? "host-welink" : "host-web";
         if (entry == null || !entry.enabled())
             throw new com.netlivecowork.channel.contract.ChannelContractException(
-                com.netlivecowork.channel.contract.ChannelErrorCode.UNAVAILABLE, "The Web entry is unavailable");
-        if (!java.util.Set.of("chat", "console").contains(kind) || !"web".equals(entry.adapterType())
+                com.netlivecowork.channel.contract.ChannelErrorCode.UNAVAILABLE,
+                isWelink ? "The WeLink entry is unavailable" : "The Web entry is unavailable");
+        if (!java.util.Set.of("chat", "console", "welink").contains(kind) || !expectedAdapter.equals(entry.adapterType())
                 || !reference.stored().equals(entry.channelPolicyRef()))
             throw new com.netlivecowork.channel.contract.ChannelContractException(
-                com.netlivecowork.channel.contract.ChannelErrorCode.PERMISSION_DENIED, "The Web inbox belongs to another owner");
-        var identity = directory.identity(entryRef, entry.accountBindingEpoch(), "USER", "host-web");
+                com.netlivecowork.channel.contract.ChannelErrorCode.PERMISSION_DENIED, "The entry inbox belongs to another owner");
+        var identity = directory.identity(entryRef, entry.accountBindingEpoch(), "USER", subjectKey);
         if (identity == null || !manager.principalRef().equals(identity.callerRef()))
             throw new com.netlivecowork.channel.contract.ChannelContractException(
-                com.netlivecowork.channel.contract.ChannelErrorCode.PERMISSION_DENIED, "The Web inbox identity is no longer authorized");
+                com.netlivecowork.channel.contract.ChannelErrorCode.PERMISSION_DENIED, "The entry inbox identity is no longer authorized");
         var destination = grants.withEntryPermissions(entryRef, true, () -> {
             if (!grants.canAct(entry.tenantRef(),entry.workspaceRef(),entryRef,manager.principalRef(),targetRef,"target.read"))
                 throw new com.netlivecowork.channel.contract.ChannelContractException(
                     com.netlivecowork.channel.contract.ChannelErrorCode.PERMISSION_DENIED, "Channel has no access to the subscription session");
             grants.currentHostEntry(entryRef, targetRef, null, null);
+            VerifiedIngress.ExternalReplyTarget replyTarget = isWelink
+                ? new VerifiedIngress.ExternalReplyTarget(
+                    VerifiedIngress.Audience.PERSONAL, "direct:" + subjectKey,
+                    com.netlivecowork.channel.contract.json.Json.obj()
+                        .put("businessSessionDomain", "im")
+                        .put("businessSessionType", "direct")
+                        .put("sendUserAccount", manager.subject() == null ? "" : manager.subject())
+                        .put("businessSessionId", manager.subject() == null ? "" : manager.subject()))
+                : VerifiedIngress.ExternalReplyTarget.personalConversation(subjectKey);
             String destinationRef = admission.ensureDestination(entry, identity.callerRef(), identity.revision(),
-                new VerifiedIngress.Subject(VerifiedIngress.SubjectKind.USER, "host-web"),
-                VerifiedIngress.ExternalReplyTarget.personalConversation("host-web"));
+                new VerifiedIngress.Subject(VerifiedIngress.SubjectKind.USER, subjectKey), replyTarget);
             return directory.destination(destinationRef);
         });
         submit.ensureCompletionSource(entry, identity.callerRef(), targetRef);
@@ -303,6 +377,18 @@ public final class L2Module implements AutoCloseable {
         return managedEntries.connect(serviceRef, manager.principalRef(), kind,
             (entryRef, permissionRef, entryKind, relayDigest) ->
                 registerHostEntry(manager, serviceRef, entryRef, permissionRef, entryKind, relayDigest));
+    }
+
+    public com.fasterxml.jackson.databind.node.ObjectNode welinkEntryAuth(
+            com.netlivecowork.channel.contract.SessionAccess.Manager manager, String serviceRef) {
+        requireManager(manager);
+        return managedEntries.welinkAuth(serviceRef, manager.principalRef());
+    }
+
+    public String connectedWelinkEntryRef(
+            com.netlivecowork.channel.contract.SessionAccess.Manager manager, String serviceRef) {
+        requireManager(manager);
+        return managedEntries.connectedEntry(serviceRef, manager.principalRef(), "welink").entryRef();
     }
 
     public com.fasterxml.jackson.databind.node.ObjectNode disconnectManagedEntry(

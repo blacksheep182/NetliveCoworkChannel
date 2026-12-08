@@ -12,6 +12,18 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class SessionCreationBackendTest {
+    @Test void onlyPreDispatchCreationFailuresAreDefinitive() {
+        String epochError = "{\"error\":{\"code\":\"RESOURCE_EPOCH_MISMATCH\",\"message\":\"%s\"}}";
+        var pre = new PythonBackendClient.Reply(409, epochError.formatted("Resource incarnation does not match"), null);
+        var post = new PythonBackendClient.Reply(409, epochError.formatted("Native receipt belongs to another or unknown resource epoch"), null);
+        assertInstanceOf(SessionCreation.NotStarted.class, SessionCreationBackend.liteCreationFailure(pre));
+        assertEquals(ChannelErrorCode.OUTCOME_UNKNOWN, SessionCreationBackend.liteCreationFailure(post).code());
+        assertEquals(ChannelErrorCode.OUTCOME_UNKNOWN, SessionCreationBackend.liteCreationFailure(
+            new PythonBackendClient.Reply(403, "{}", null)).code());
+        assertEquals(ChannelErrorCode.PERMISSION_DENIED, assertInstanceOf(SessionCreation.NotStarted.class,
+            SessionCreationBackend.liteCreationFailure(new PythonBackendClient.Reply(403, "{\"creation_outcome\":\"not_started\"}", null))).code());
+    }
+
     @TempDir Path temp;
     @Test void existingCreationTableKeepsItsRowsWhenAddingTheProtocolColumn() {
         try(var db=TestFixtures.db(temp)) {
@@ -137,6 +149,51 @@ class SessionCreationBackendTest {
             String workspace=f.workspace();f.mode="wrong-key";
             assertEquals(ChannelErrorCode.OUTCOME_UNKNOWN,f.failure(workspace,false).code());
             f.mode="ok";assertNotNull(f.create(workspace,true));assertEquals(1,f.creates);
+        }
+    }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"immediate","recovered","rejected"})
+    void liteCreationOnlyRegistersTheSessionProvenByTheOriginalReceipt(String outcome) throws Exception {
+        try(var f=new Fixture(false)) {
+            f.backend.liteInteractions=true;
+            f.backend.handler(call->{
+                if(call.path().endsWith("/sessions") && "GET".equals(call.method())) {
+                    var list=Json.obj().put("backend_id","backend-1").put("resource_epoch",7);
+                    list.set("sessions",Json.arr());
+                    list.set("workspaces",Json.arr().add(Json.obj().put("workspace_id",WORKSPACE).put("label","Project")));
+                    return TestBackend.Response.json(200,Json.write(list));
+                }
+                boolean post="POST".equals(call.method());
+                if(!post && !call.path().equals(TestBackend.PREFIX+"/receipts/"+f.key))
+                    return TestBackend.Response.status(404);
+                if(post) { f.creates++;f.key=Json.text(Json.read(call.body()),"request_key"); }
+                String state="rejected".equals(f.mode)?"rejected":"accepted";
+                var receipt=Json.obj().put("request_id","create:"+f.key).put("action","session.create").put("owner","user-1")
+                    .put("session_id","created-session").put("resource_epoch","wrong-epoch".equals(f.mode)?8:7).put("state",state);
+                if("rejected".equals(state))
+                    receipt.set("error",Json.obj().put("code","REQUEST_CONFLICT").put("message","Conflict").put("retryable",false));
+                var result=Json.obj().put("request_key",post && !"immediate".equals(outcome)?"wrong-key":f.key).put("status",state).put("resource_epoch",7)
+                    .put("session_id","wrong-session".equals(f.mode)?"another-session":"created-session");
+                if(!post) result.put("action","session.create").put("principal","user-1");
+                return TestBackend.Response.json(200,Json.write(result.set("receipt",receipt)));
+            });
+            String workspace=f.workspace();
+            if("immediate".equals(outcome)) {
+                assertNotNull(f.create(workspace,false));
+            } else {
+                assertEquals(ChannelErrorCode.OUTCOME_UNKNOWN,f.failure(workspace,false).code());
+                f.module.cutover().rollbackToV1(TestFixtures.SERVICE);
+                for(String mismatch:java.util.List.of("wrong-session","wrong-epoch")) {
+                    f.mode=mismatch;
+                    assertEquals(ChannelErrorCode.OUTCOME_UNKNOWN,f.failure(workspace,true).code());
+                }
+                assertNull(f.db.queryOne("SELECT target_ref FROM backend_session_creations WHERE request_key=?",r->r.getString(1),f.key));
+                f.mode=outcome;
+                if("rejected".equals(outcome)) assertEquals(ChannelErrorCode.REQUEST_CONFLICT,
+                    assertInstanceOf(SessionCreation.NotStarted.class,f.failure(workspace,true)).code());
+                else assertNotNull(f.create(workspace,true));
+            }
+            assertEquals(1,f.creates);
         }
     }
     @Test void recoveryIgnoresFailuresOnUnrelatedHosts() throws Exception {

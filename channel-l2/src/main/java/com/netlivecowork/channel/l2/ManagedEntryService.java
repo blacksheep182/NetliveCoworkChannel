@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.netlivecowork.channel.contract.ChannelContractException;
 import com.netlivecowork.channel.contract.ChannelErrorCode;
+import com.netlivecowork.channel.contract.adapter.AuthSession;
 import com.netlivecowork.channel.contract.json.Json;
 import com.netlivecowork.channel.infra.Db;
 import com.netlivecowork.channel.infra.Digests;
@@ -13,12 +14,15 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.*;
 
-/** Channel-owned managed browser entry lifecycle (zero Host SQLite). */
+/** Channel-owned managed entry lifecycle (Web Chat / Web Console / WeLink, zero Host SQLite). */
 final class ManagedEntryService {
     private static final SecureRandom RNG = new SecureRandom();
     private static final long TICKET_TTL_SECONDS = 90L;
     private static final long BROWSER_TTL_SECONDS = 8L * 60L * 60L;
     private static final Set<String> BROWSER_KINDS = Set.of("chat", "console");
+    private static final Set<String> MANAGED_KINDS = Set.of("chat", "console", "welink");
+    private static final String WELINK_KIND = "welink";
+    private static final String WELINK_UNAVAILABLE = "WeLink 托管入口不可用，请确认已部署 sidecar、Node.js 22+ 和 @wecode/bridge-runtime-sdk 后重启 Channel。";
     // MANAGED_ENTRY.num_val was zero when creation also required a personal workspace grant.
     static final long ENTRY_SCOPED_CREATION = 1L;
 
@@ -27,21 +31,51 @@ final class ManagedEntryService {
         void register(String entryRef, String permissionRef, String kind, String relayDigest);
     }
 
+    /** WeLink（bridgeruntime）入口的扫码授权与连接端口；由装配层适配 ManagementService/AuthPort。 */
+    interface WelinkAuth {
+        /** 当前部署是否支持 WeLink 入口（已注册 bridgeruntime 适配器）。 */
+        boolean available();
+
+        AuthSession begin(String entryRef);
+
+        AuthSession status(String entryRef, String authRef);
+
+        void cancel(String entryRef, String authRef);
+
+        void disconnect(String entryRef);
+
+        boolean isEntryConnected(String entryRef);
+    }
+
+    private record WelinkRow(String entryRef, String authRef, boolean connected) {}
+
     record EntryRecord(String entryRef, String permissionRef, String relayToken) {}
 
     private final Db db;
     private final Clock clock;
     private final EntryPermissionService permissions;
+    private final WelinkAuth welink;
 
     ManagedEntryService(Db db, Clock clock, EntryPermissionService permissions) {
+        this(db, clock, permissions, null);
+    }
+
+    ManagedEntryService(Db db, Clock clock, EntryPermissionService permissions, WelinkAuth welink) {
         this.db = db;
         this.clock = clock;
         this.permissions = permissions;
+        this.welink = welink;
     }
 
     private static void requireBrowserKind(String kind) {
         if (kind == null || !BROWSER_KINDS.contains(kind)) {
             throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Unsupported browser entry kind");
+        }
+    }
+
+    private static void requireManagedKind(String kind) {
+        if (kind == null || !MANAGED_KINDS.contains(kind)) {
+            throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Unsupported managed entry kind");
         }
     }
 
@@ -74,17 +108,18 @@ final class ManagedEntryService {
     }
 
     private EntryRecord ensureRecord(String serviceRef, String owner, String kind) {
-        requireBrowserKind(kind);
+        requireManagedKind(kind);
         return db.tx(c -> {
             EntryRecord existing = findRecord(serviceRef, owner, kind);
             if (existing != null) return existing;
-            EntryRecord created = new EntryRecord("web-" + randomHex32(), "ep-" + randomHex32(),
+            String prefix = WELINK_KIND.equals(kind) ? "welink-" : "web-";
+            EntryRecord created = new EntryRecord(prefix + randomHex32(), "ep-" + randomHex32(),
                 Digests.sha256(randomHex32() + ":" + randomHex32()));
             ObjectNode payload = Json.obj()
                 .put("entryRef", created.entryRef())
                 .put("permissionRef", created.permissionRef())
                 .put("relayToken", created.relayToken())
-                .put("directBrowserV2", true);
+                .put("directBrowserV2", !WELINK_KIND.equals(kind));
             db.update("""
                 INSERT INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
                 VALUES('MANAGED_ENTRY', ?, ?, ?, ?, ?, ?, NULL)
@@ -141,17 +176,174 @@ final class ManagedEntryService {
             .put("state", stateOf(serviceRef, owner, "chat")));
         items.add(Json.obj().put("kind", "console").put("label", "Web Console").put("available", true)
             .put("state", stateOf(serviceRef, owner, "console")));
-        items.add(Json.obj().put("kind", "welink").put("label", "WeLink").put("available", false)
-            .put("state", "disconnected"));
+        boolean welinkReady = welink != null && welink.available();
+        ObjectNode welinkItem = items.addObject().put("kind", "welink").put("label", "WeLink").put("available", welinkReady)
+            .put("state", welinkReady ? welinkState(serviceRef, owner) : "disconnected");
+        if (!welinkReady) welinkItem.put("unavailableReason", WELINK_UNAVAILABLE);
         items.add(Json.obj().put("kind", "h5").put("label", "H5").put("available", false)
             .put("state", "disconnected"));
         return items;
     }
 
+    // ---------------------------------------------------------------- WeLink（bridgeruntime）入口
+
+    private WelinkRow welinkRow(String serviceRef, String owner) {
+        String payload = db.queryOne("""
+            SELECT payload FROM l2_kv_store
+            WHERE kind='ENTRY_WELINK_AUTH' AND k1=? AND k2=? AND k3=?
+            """, rs -> rs.getString(1), serviceRef, owner, WELINK_KIND);
+        if (payload == null) return null;
+        JsonNode n = Json.read(payload);
+        String entryRef = Json.text(n, "entryRef");
+        String authRef = Json.text(n, "authRef");
+        boolean connected = n.path("connected").asBoolean(false);
+        return entryRef == null || authRef == null ? null : new WelinkRow(entryRef, authRef, connected);
+    }
+
+    private void saveWelinkRow(String serviceRef, String owner, String entryRef, String authRef, boolean connected) {
+        db.tx(c -> {
+            db.update("DELETE FROM l2_kv_store WHERE kind='ENTRY_WELINK_AUTH' AND k1=? AND k2=? AND k3=?",
+                serviceRef, owner, WELINK_KIND);
+            db.update("""
+                INSERT INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
+                VALUES('ENTRY_WELINK_AUTH', ?, ?, ?, ?, ?, ?, NULL)
+                """, serviceRef, owner, WELINK_KIND, connected ? 1L : 0L, entryRef,
+                Json.write(Json.obj().put("entryRef", entryRef).put("authRef", authRef).put("connected", connected)));
+            return null;
+        });
+    }
+
+    private static String welinkStateOf(AuthSession session) {
+        return switch (session.status()) {
+            case PENDING -> "pending";
+            case COMPLETED -> "connected";
+            default -> "disconnected";
+        };
+    }
+
+    private String welinkState(String serviceRef, String owner) {
+        EntryRecord rec = findRecord(serviceRef, owner, WELINK_KIND);
+        if (rec == null || !isEnabled(rec.permissionRef())) return "disconnected";
+        WelinkRow row = welinkRow(serviceRef, owner);
+        if (row == null) return "disconnected";
+        try {
+            AuthSession session = welink.status(row.entryRef(), row.authRef());
+            String st = welinkStateOf(session);
+            if ("connected".equals(st) && !row.connected()) {
+                saveWelinkRow(serviceRef, owner, row.entryRef(), row.authRef(), true);
+            }
+            return st;
+        } catch (RuntimeException e) {
+            if (row.connected() && welink.isEntryConnected(row.entryRef())) {
+                return "connected";
+            }
+            return "disconnected";
+        }
+    }
+
+    private static JsonNode welinkPresentation(AuthSession session) {
+        if (session.presentation() instanceof AuthSession.Presentation.Qr qr) {
+            return Json.obj().put("type", "qr").put("value", qr.value());
+        }
+        if (session.presentation() instanceof AuthSession.Presentation.Redirect redirect) {
+            return Json.obj().put("type", "redirect").put("url", redirect.url());
+        }
+        return null;
+    }
+
+    private static ObjectNode welinkAuthJson(AuthSession session) {
+        ObjectNode out = Json.obj().put("authRef", session.authRef()).put("state", welinkStateOf(session))
+            .put("status", session.status().name());
+        if (session.expiresAt() != null) out.put("expiresAt", session.expiresAt().toString());
+        if (session.externalAccountKey() != null) out.put("accountKey", session.externalAccountKey());
+        JsonNode presentation = welinkPresentation(session);
+        if (presentation != null) out.set("presentation", presentation);
+        if (session.error() != null) {
+            out.set("error", Json.obj().put("code", session.error().code())
+                .put("message", session.error().message()));
+        }
+        return out;
+    }
+
+    /** 连接 WeLink 入口：零配置按用户自动创建专属 bridgeruntime 入口并启动扫码授权。 */
+    private ObjectNode connectWelink(String serviceRef, String owner, EntryRegistrar registrar) {
+        if (welink == null || !welink.available()) {
+            throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,
+                WELINK_UNAVAILABLE);
+        }
+        EntryRecord rec = ensureRecord(serviceRef, owner, WELINK_KIND);
+        ensurePermissionRow(rec, serviceRef, owner, true);
+        String relayDigest = Digests.sha256(rec.relayToken());
+        registrar.register(rec.entryRef(), rec.permissionRef(), WELINK_KIND, relayDigest);
+        AuthSession session = welink.begin(rec.entryRef());
+        boolean completed = session.status() == AuthSession.Status.COMPLETED;
+        saveWelinkRow(serviceRef, owner, rec.entryRef(), session.authRef(), completed);
+        ObjectNode out = welinkAuthJson(session);
+        out.put("entryRef", rec.entryRef());
+        out.put("permissionRef", rec.permissionRef());
+        return out;
+    }
+
+    /** 当前用户的 WeLink 入口授权状态；无授权会话时返回 disconnected。 */
+    ObjectNode welinkAuth(String serviceRef, String owner) {
+        EntryRecord rec = findRecord(serviceRef, owner, WELINK_KIND);
+        WelinkRow row = welinkRow(serviceRef, owner);
+        if (rec == null || row == null || !isEnabled(rec.permissionRef())) {
+            return Json.obj().put("state", "disconnected");
+        }
+        try {
+            AuthSession session = welink.status(row.entryRef(), row.authRef());
+            if (session.status() == AuthSession.Status.COMPLETED && !row.connected()) {
+                saveWelinkRow(serviceRef, owner, row.entryRef(), row.authRef(), true);
+            }
+            ObjectNode out = welinkAuthJson(session);
+            out.put("entryRef", row.entryRef());
+            out.put("permissionRef", rec.permissionRef());
+            return out;
+        } catch (RuntimeException e) {
+            if (row.connected() && welink != null && welink.isEntryConnected(row.entryRef())) {
+                return Json.obj()
+                    .put("state", "connected")
+                    .put("status", AuthSession.Status.COMPLETED.name())
+                    .put("entryRef", row.entryRef())
+                    .put("permissionRef", rec.permissionRef());
+            }
+            return Json.obj().put("state", "disconnected").put("entryRef", row.entryRef());
+        }
+    }
+
+    private ObjectNode disconnectWelink(String serviceRef, String owner) {
+        EntryRecord rec = findRecord(serviceRef, owner, WELINK_KIND);
+        WelinkRow row = welinkRow(serviceRef, owner);
+        if (row != null) {
+            if (welink != null) {
+                try {
+                    welink.cancel(row.entryRef(), row.authRef());
+                } catch (RuntimeException ignored) {
+                    // best effort cancel
+                }
+                try {
+                    welink.disconnect(row.entryRef());
+                } catch (RuntimeException ignored) {
+                    // best effort disconnect
+                }
+            }
+            db.update("DELETE FROM l2_kv_store WHERE kind='ENTRY_WELINK_AUTH' AND k1=? AND k2=? AND k3=?",
+                serviceRef, owner, WELINK_KIND);
+        }
+        if (rec != null) {
+            permissions.disconnectLocalPermission(rec.permissionRef());
+        }
+        return Json.obj().put("state", "disconnected");
+    }
+
     EntryRecord connectedEntry(String serviceRef, String owner, String kind) {
-        requireBrowserKind(kind);
-        if (!"connected".equals(stateOf(serviceRef, owner, kind))) {
-            throw new ChannelContractException(ChannelErrorCode.DESTINATION_STALE, "Open and connect the Web entry before enabling reminders");
+        requireManagedKind(kind);
+        String state = WELINK_KIND.equals(kind) ? welinkState(serviceRef, owner) : stateOf(serviceRef, owner, kind);
+        if (!"connected".equals(state)) {
+            String label = WELINK_KIND.equals(kind) ? "WeLink" : "Web";
+            throw new ChannelContractException(ChannelErrorCode.DESTINATION_STALE,
+                "Open and connect the " + label + " entry before enabling reminders");
         }
         return findRecord(serviceRef, owner, kind);
     }
@@ -236,6 +428,7 @@ final class ManagedEntryService {
     }
 
     ObjectNode connect(String serviceRef, String owner, String kind, EntryRegistrar registrar) {
+        if (WELINK_KIND.equals(kind)) return connectWelink(serviceRef, owner, registrar);
         EntryRecord rec = ensureRecord(serviceRef, owner, kind);
         ensurePermissionRow(rec, serviceRef, owner, true);
         String relayDigest = Digests.sha256(rec.relayToken());
@@ -263,6 +456,7 @@ final class ManagedEntryService {
     }
 
     ObjectNode disconnect(String serviceRef, String owner, String kind) {
+        if (WELINK_KIND.equals(kind)) return disconnectWelink(serviceRef, owner);
         requireBrowserKind(kind);
         EntryRecord rec = findRecord(serviceRef, owner, kind);
         if (rec != null) {

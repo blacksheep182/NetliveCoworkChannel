@@ -52,6 +52,7 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
     /** 读操作可有界重试；写操作永不自动重试（l3-backend.md §3）。 */
     private static final int MAX_READ_ATTEMPTS = 3;
 
+    private final Db db;
     private DeviceRegistry devices;
     private ConnectorHub connectorHub;
     private L3LiteClient liteClient;
@@ -84,6 +85,7 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
     BackendAccessService(Db db, Clock clock, L3Settings settings, BackendRegistry registry,
                          DispatchStore dispatches, InteractionStore interactions,
                          BackendTransport client, Executor executor, BackendProtocol protocol) {
+        this.db = db;
         this.protocol = protocol;
         this.creation = protocol.creationBackend(registry,settings.sinkRef());
         this.settings = settings;
@@ -231,6 +233,7 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
 
             Prepared prepared;
             BackendProtocol.Authorized authorization;
+            Dispatch claimed;
             String liteSubject = null;
             try {
                 if (command.type() != CommandType.INPUT_SUBMIT && command.type()!=CommandType.INTERACTION_RESPOND
@@ -266,9 +269,15 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                         authorization = new BackendProtocol.Authorized(authorization.headers(), "lite:" + authorization.digest());
                     }
                 }
-                protocol.bind(row, call, authorization, settings.sinkRef(), receipt(command,
-                    new ReceiptPayload.Accepted(ReceiptPayload.AcceptedBy.AGENT)));
-                if(interaction)protocol.bindInteraction(row.operationRef(),((CommandPayload.InteractionRespond)command.payload()).payload().interactionRef());
+                var auth = authorization;
+                claimed = db.tx(c -> {
+                    if (isLiteSvc != (liteClient != null && liteClient.isLiteEnabled(row.serviceRef())))
+                        throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Host protocol changed during dispatch preparation");
+                    protocol.bind(row, call, auth, settings.sinkRef(), receipt(command,
+                        new ReceiptPayload.Accepted(ReceiptPayload.AcceptedBy.AGENT)));
+                    if(interaction)protocol.bindInteraction(row.operationRef(),((CommandPayload.InteractionRespond)command.payload()).payload().interactionRef());
+                    return dispatches.claim(operationRef, owner, clock.instant(), lease);
+                });
             } catch (IOException e) {
                 return notSent(command, operationRef, ChannelErrorCode.UNAVAILABLE.error("backend facts unavailable"));
             } catch (InterruptedException e) {
@@ -282,7 +291,6 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                 return new CommandOutcome(DispatchStatus.NOT_SENT, operationRef, receipt, e.toError());
             }
 
-            Dispatch claimed = dispatches.claim(operationRef, owner, clock.instant(), lease);
             if (claimed == null) {
                 Dispatch fresh = dispatches.load(operationRef);
                 if (fresh != null && fresh.phase() == Dispatch.Phase.AGENT_ACCEPTED) {
@@ -661,16 +669,15 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                 if(row.commandType()==CommandType.INTERACTION_RESPOND)return protocol.lookupInteraction(svc,target,row,call,dispatches);
                 if(row.commandType()==CommandType.SESSION_RESUME)return protocol.lookupResume(svc,target,row,call,dispatches);
                 String origDigest = protocol.dispatchDigest(row.operationRef(), call);
-                boolean wasLite;
                 if (origDigest != null && origDigest.startsWith("lite:")) {
-                    wasLite = true;
-                } else {
-                    var rawCaps = protocol.rawCapabilities(svc);
-                    wasLite = protocol.isLite(svc, rawCaps)
-                        && L3LiteClient.isLiteCapabilities(rawCaps)
-                        && !protocol.hasRegisteredSink(svc);
+                    return protocol.lookupLite(svc, target, row, call, dispatches);
                 }
-                if (wasLite) {
+                var rawCaps = protocol.rawCapabilities(svc);
+                if (L3LiteClient.isLiteCapabilities(rawCaps) && protocol.isLite(svc, rawCaps)) {
+                    if (protocol.hasRegisteredSink(svc)) {
+                        var legacy = protocol.lookup(svc, row, call, dispatches);
+                        if (legacy.status() != DispatchStatus.OUTCOME_UNKNOWN) return legacy;
+                    }
                     return protocol.lookupLite(svc, target, row, call, dispatches);
                 }
                 return protocol.lookup(svc, row, call, dispatches);

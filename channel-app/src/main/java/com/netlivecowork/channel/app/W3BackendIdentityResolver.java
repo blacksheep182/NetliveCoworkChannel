@@ -17,9 +17,12 @@ import java.util.HexFormat;
 import java.util.Objects;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Uses each actual operator's existing W3 proof, with a short-lived HTTP request binding. */
 final class W3BackendIdentityResolver implements BackendIdentityResolver {
+    private static final Logger log = LoggerFactory.getLogger(W3BackendIdentityResolver.class);
     private final ChannelProperties properties;
     private final ServiceCredentialResolver credentials;
     private final Clock clock;
@@ -57,7 +60,13 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
         String current=verifiedDesktopProofs.get(serviceRef+"\u0000"+principal.principalRef());
         if (current != null) return current;
         if ("desktop-runtime".equals(principal.sessionProofRef())) return null;
-        return credentials.resolve(principal.sessionProofRef());
+        try {
+            return credentials.resolve(principal.sessionProofRef());
+        } catch (ChannelContractException e) {
+            log.warn("session proof for principal {} is unavailable; backend call continues without W3 delegation ({})",
+                principal.principalRef(), e.getMessage());
+            return null;
+        }
     }
 
     W3BackendIdentityResolver(ChannelProperties properties, ServiceCredentialResolver credentials, Clock clock) {

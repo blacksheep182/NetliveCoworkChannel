@@ -331,8 +331,10 @@ public final class WebAdapterInstance implements AdapterInstance, DeliveryPort, 
         try {
             var destination=host.destinations().resolve(delivery.routing().destinationRef(),delivery.routing().destinationRevision()).toCompletableFuture().join();
             String subject = destination.protocolData().path("conversation").asText();
+            boolean jwtMode = "jwt".equalsIgnoreCase(config.settings().path(WebAdapterFactory.SETTINGS_AUTH_MODE).asText(""));
             boolean known = config.settings().has(WebAdapterFactory.RELAY_DIGEST)
-                ? WebAdapterFactory.RELAY_SUBJECT.equals(subject) : users().containsKey(subject);
+                ? WebAdapterFactory.RELAY_SUBJECT.equals(subject)
+                : (jwtMode ? (subject != null && !subject.isBlank()) : users().containsKey(subject));
             if (!known)
                 return new DeliveryReceipt.Failed(delivery.deliveryId(),ChannelErrorCode.IDENTITY_UNBOUND.error("Unknown receiver"));
             var receipt=host.inbox().append(delivery.deliveryId()).toCompletableFuture().join();
@@ -367,7 +369,7 @@ public final class WebAdapterInstance implements AdapterInstance, DeliveryPort, 
         if (item.readAt() != null) message.put("readAt", item.readAt());
         if (packet.payload() instanceof EventPayload.MessageReady ready)
             message.put("messageRef", ready.message().messageRef());
-        if (packet.type().wire().startsWith("interaction.") || packet.type() == EventType.TASK_COMPLETED)
+        if (packet.type().wire().startsWith("interaction.") || packet.type().terminalTaskStatus() != null)
             message.set("packet", PacketJson.enc(packet));
         return message;
     }

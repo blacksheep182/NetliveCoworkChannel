@@ -171,6 +171,10 @@ Invoke-RestMethod -Method Post -Headers $headers -ContentType application/json `
 
 ## 4. 和两个测试前端交互
 
+默认 Docker 镜像已内置 Node.js 22 与 `bridge-runtime-sidecar/sidecar.mjs`（构建时自动安装 `@wecode/bridge-runtime-sdk`，也支持离线预装后构建）。若脱离 Docker 本地直接运行 JAR 并启用 WeLink 托管入口，需本机部署 Node.js 22+、`bridge-runtime-sidecar/sidecar.mjs` 及其 SDK 依赖并重启 Channel；启动检查未通过时，托管入口显示不可用。
+
+使用 WeLink 托管入口时，先通过管理接口 `POST /api/v1/channel/entries/{entryRef}/bindings` 登记实际发送人的身份。`subjectKind` 填 `USER`，`subjectKey` 填已核实的 WeLink 账号，`callerRef` 填对应的 Channel 用户。单聊、群聊和卡片回复都按发送人授权。扫码连接助手后仍需完成此绑定；旧配置的 `ownerSubject` 不再代替发送人。缺少可信发送人信息的回调会被拒绝。
+
 在独立前端仓库执行 `npm ci`，分别在两个终端运行：
 
 ```powershell

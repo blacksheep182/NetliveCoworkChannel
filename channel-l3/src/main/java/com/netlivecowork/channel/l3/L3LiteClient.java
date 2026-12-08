@@ -140,10 +140,12 @@ public final class L3LiteClient {
         }
     }
 
-    public String protocolMode(String serviceRef) {
-        String mode = db.queryOne("SELECT protocol_mode FROM backend_services WHERE service_ref=?",
+    String storedProtocolMode(String serviceRef) {
+        return db.queryOne("SELECT protocol_mode FROM backend_services WHERE service_ref=?",
             rs -> rs.getString(1), serviceRef);
-        return MODE_LITE_V2.equals(mode) ? MODE_LITE_V2 : MODE_V1;
+    }
+    public String protocolMode(String serviceRef) {
+        return MODE_LITE_V2.equals(storedProtocolMode(serviceRef)) ? MODE_LITE_V2 : MODE_V1;
     }
 
     public boolean isLiteEnabled(String serviceRef) {
@@ -151,9 +153,7 @@ public final class L3LiteClient {
     }
 
     public boolean isRolledBackToV1(String serviceRef) {
-        String mode = db.queryOne("SELECT protocol_mode FROM backend_services WHERE service_ref=?",
-            rs -> rs.getString(1), serviceRef);
-        return MODE_V1_ROLLED_BACK.equals(mode);
+        return MODE_V1_ROLLED_BACK.equals(storedProtocolMode(serviceRef));
     }
 
     /** Switch a single Host (service_ref) between L3_V1 and L3_LITE_V2 atomically (enables instant rollback). */

@@ -40,6 +40,26 @@ public final class CommandInterpreter {
     public record Interpreted(ChannelOperation operation, String rawText) {
     }
 
+    private static String commandText(ChannelOperation.InputSubmit input) {
+        return input.content().stream().filter(ContentPart.Text.class::isInstance)
+            .map(part -> ((ContentPart.Text) part).text()).reduce("", String::concat).trim();
+    }
+
+    // Check the wire operation before replay or command interpretation can return personal navigation data.
+    static boolean privateNavigation(ChannelOperation operation) {
+        if (operation instanceof ChannelOperation.InputSubmit input) {
+            if (input.interpretation() != ChannelOperation.Interpretation.COMMAND_AWARE) return false;
+            return switch (commandText(input).split("\\s+", 2)[0]) {
+                case "/list", "/workspaces", "/workspace", "/status", "/new", "/use" -> true;
+                default -> false;
+            };
+        }
+        return operation instanceof ChannelOperation.SessionList || operation instanceof ChannelOperation.WorkspaceList
+            || operation instanceof ChannelOperation.WorkspaceSelect || operation instanceof ChannelOperation.SessionSelect
+            || operation instanceof ChannelOperation.SelectionGet || operation instanceof ChannelOperation.SessionGet
+            || operation instanceof ChannelOperation.SessionCreate;
+    }
+
     /** 非 commandAware 输入或非命令文本原样作为 input.submit 返回。 */
     public Interpreted interpret(String tenantRef, String workspaceRef, String scopeRef, IngressRequest request) {
         ChannelOperation operation = request.operation();
@@ -47,11 +67,7 @@ public final class CommandInterpreter {
             || submit.interpretation() != ChannelOperation.Interpretation.COMMAND_AWARE) {
             return new Interpreted(operation, null);
         }
-        String text = submit.content().stream()
-            .filter(part -> part instanceof ContentPart.Text)
-            .map(part -> ((ContentPart.Text) part).text())
-            .reduce("", String::concat)
-            .trim();
+        String text = commandText(submit);
         if (!text.startsWith("/")) {
             return new Interpreted(operation, null);
         }
