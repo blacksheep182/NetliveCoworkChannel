@@ -25,7 +25,7 @@ import java.util.Map;
 public final class L3LiteClient {
     public static final String MODE_V1 = "L3_V1";
     public static final String MODE_LITE_V2 = "L3_LITE_V2";
-    private static final String LITE_FEATURE = "l3-lite-v2";
+    static final String LITE_FEATURE = "l3-lite-v2";
 
     public record AllowedWorkspace(
         String workspaceId,
@@ -453,6 +453,26 @@ public final class L3LiteClient {
             });
         }
         return new EventPullResult(false, ingested, nextCursor, body.path("has_more").asBoolean(false));
+    }
+
+    /** Calibrate a GAP cursor using the Host's current session detail cursor so polling does not stall permanently. */
+    public boolean reconcileGapIfNeeded(BackendService service, TargetRegistration target)
+            throws IOException, InterruptedException {
+        var cursorState = cursors.load(service.serviceRef(), target.sessionId(), target.resourceEpoch());
+        if (!"GAP".equals(cursorState.gapState())) {
+            return false;
+        }
+        var detail = sessionDetail(service, target);
+        String calibrated = detail.raw().path("history_cursor").asText("");
+        if (calibrated.isBlank() || !calibrated.matches("d:\\d+")) {
+            calibrated = "d:" + Math.max(0L, detail.revision() - 1L);
+        }
+        String finalCursor = calibrated;
+        db.tx(c -> {
+            cursors.advanceInTx(service.serviceRef(), target.sessionId(), target.resourceEpoch(), finalCursor);
+            return null;
+        });
+        return true;
     }
 
     private static JsonNode requireOk(PythonBackendClient.Reply reply, String message) {

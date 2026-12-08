@@ -93,6 +93,8 @@ class OwnedSessionCatalogTest {
                      "message_submit":true,"interaction_response":true,"session_resume":false,
                      "events_paginated":true,"receipts_lookup":true},
                      "limits":{"max_body_bytes":1048576,"max_text_bytes":65536,"max_event_page_limit":200}}""";
+            } else if (path.equals("/api/v1/channel/v1/principal")) {
+                body = "{\"backend_id\":\"backend-1\",\"subject_issuer\":\"w3\",\"subject\":\"user-1\"}";
             } else if (path.equals("/api/v1/channel/v1/sessions")) {
                 body = """
                     {"backend_id":"backend-1","resource_epoch":1,"sessions":["ses-lite-1"],
@@ -118,6 +120,7 @@ class OwnedSessionCatalogTest {
              var m = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(), new TestFixtures.RecordingIntake(),
                  ServiceCredentialResolver.NOOP, TestFixtures.identities())) {
             TestFixtures.seed(m, "http://127.0.0.1:" + server.getAddress().getPort());
+            m.lite().setProtocolMode(TestFixtures.SERVICE, L3LiteClient.MODE_LITE_V2);
             String proof = java.util.Base64.getUrlEncoder().withoutPadding()
                 .encodeToString("{\"uid\":\"user-1\",\"session_proof\":\"proof-ok\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
             var manager = m.access().verifySessionManager(TestFixtures.SERVICE, proof).toCompletableFuture().join();

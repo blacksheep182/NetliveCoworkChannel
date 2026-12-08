@@ -50,14 +50,10 @@ public final class ChannelRuntime implements AutoCloseable {
     private String resolveDynamicServiceToken(String serviceRef) {
         String raw = db.queryOne("SELECT payload FROM l2_kv_store WHERE kind='AUTO_SERVICE' AND k1=? AND k2='' AND k3=''",
             rs -> rs.getString(1), serviceRef);
-        if (raw == null) return null;
+        if (raw == null || secretBox == null) return null;
         var node = com.netlivecowork.channel.contract.json.Json.read(raw);
         String sealed = node.path("sealedToken").asText("");
-        if (!sealed.isBlank() && secretBox != null) {
-            return secretBox.decrypt(sealed, secretBox.keyId());
-        }
-        String plain = node.path("serviceToken").asText("");
-        return plain.isBlank() ? null : plain;
+        return sealed.isBlank() ? null : secretBox.decrypt(sealed, secretBox.keyId());
     }
 
     private void loadDynamicServices() {
@@ -68,10 +64,11 @@ public final class ChannelRuntime implements AutoCloseable {
                 String serviceRef = n.path("serviceRef").asText("");
                 String deviceRef = n.path("deviceRef").asText("");
                 String backendId = n.path("backendId").asText("netlivecowork-desktop");
+                String clientId = n.path("clientId").asText(serviceRef);
                 if (serviceRef.isBlank() || deviceRef.isBlank()) continue;
                 identities.registerDynamicService(new ChannelProperties.Service(
                     serviceRef, n.path("label").asText(serviceRef), "", "CONNECTOR",
-                    "db:" + serviceRef, true, backendId, "channel-local",
+                    "db:" + serviceRef, true, backendId, clientId,
                     "tenant-local", "workspace-local", "w3-desktop-session", List.of(), deviceRef));
             } catch (RuntimeException ignored) {
                 // Skip malformed legacy rows safely.
@@ -86,6 +83,11 @@ public final class ChannelRuntime implements AutoCloseable {
                 com.netlivecowork.channel.contract.ChannelErrorCode.UNSUPPORTED_CAPABILITY,
                 "Auto-enrollment requires CHANNEL_JWT_SECRET or JWT_SECRET on the Channel server");
         }
+        if (secretBox == null) {
+            throw new com.netlivecowork.channel.contract.ChannelContractException(
+                com.netlivecowork.channel.contract.ChannelErrorCode.UNSUPPORTED_CAPABILITY,
+                "Auto-enrollment requires CHANNEL_MASTER_KEY to protect generated service tokens");
+        }
         if (authorization == null || !authorization.startsWith("Bearer ")) {
             throw new com.netlivecowork.channel.contract.ChannelContractException(
                 com.netlivecowork.channel.contract.ChannelErrorCode.AUTH_REQUIRED,
@@ -98,16 +100,28 @@ public final class ChannelRuntime implements AutoCloseable {
                 com.netlivecowork.channel.contract.ChannelErrorCode.AUTH_REQUIRED,
                 "Invalid or expired W3 Substrate token");
         }
-        String safeUid = uid.trim().replaceAll("[^A-Za-z0-9._-]", "-");
-        if (safeUid.length() > 48) safeUid = safeUid.substring(0, 48);
+        String canonicalUid = uid.trim();
+        String uidHash = com.netlivecowork.channel.infra.Digests.sha256(canonicalUid).substring(0, 8);
+        String safeUid = canonicalUid.replaceAll("[^A-Za-z0-9._-]", "-");
+        if (safeUid.length() > 32) safeUid = safeUid.substring(0, 32);
         String suffix = (installId != null && !installId.isBlank())
             ? "-" + com.netlivecowork.channel.infra.Digests.sha256(installId.trim()).substring(0, 8)
             : "";
-        String serviceRef = "svc-desktop-" + safeUid + suffix;
-        String deviceRef = "dev-" + safeUid + suffix;
+        String serviceRef = "svc-desktop-" + safeUid + "-" + uidHash + suffix;
+        String deviceRef = "dev-" + safeUid + "-" + uidHash + suffix;
         String effectiveBackendId = (backendId != null && !backendId.isBlank() && backendId.length() <= 64)
             ? backendId.trim() : "netlivecowork-desktop";
 
+        String existingRaw = db.queryOne("SELECT payload FROM l2_kv_store WHERE kind='AUTO_SERVICE' AND k1=? AND k2='' AND k3=''",
+            rs -> rs.getString(1), serviceRef);
+        if (existingRaw != null) {
+            String existingUid = com.netlivecowork.channel.contract.json.Json.read(existingRaw).path("uid").asText("");
+            if (!existingUid.isBlank() && !existingUid.equals(canonicalUid)) {
+                throw new com.netlivecowork.channel.contract.ChannelContractException(
+                    com.netlivecowork.channel.contract.ChannelErrorCode.PERMISSION_DENIED,
+                    "Device identity belongs to another account");
+            }
+        }
         String existingToken = resolveDynamicServiceToken(serviceRef);
         String serviceToken = existingToken != null ? existingToken : java.util.HexFormat.of().formatHex(
             java.security.SecureRandom.getSeed(32));
@@ -115,14 +129,11 @@ public final class ChannelRuntime implements AutoCloseable {
         var meta = com.netlivecowork.channel.contract.json.Json.obj()
             .put("serviceRef", serviceRef)
             .put("deviceRef", deviceRef)
-            .put("uid", uid.trim())
-            .put("label", "CoWork Desktop (" + uid.trim() + ")")
-            .put("backendId", effectiveBackendId);
-        if (secretBox != null) {
-            meta.put("sealedToken", secretBox.encrypt(serviceToken));
-        } else {
-            meta.put("serviceToken", serviceToken);
-        }
+            .put("uid", canonicalUid)
+            .put("label", "CoWork Desktop (" + canonicalUid + ")")
+            .put("backendId", effectiveBackendId)
+            .put("clientId", serviceRef)
+            .put("sealedToken", secretBox.encrypt(serviceToken));
 
         db.tx(c -> {
             db.update("""
@@ -135,11 +146,11 @@ public final class ChannelRuntime implements AutoCloseable {
 
         l3.registry().upsertLiteConnectorService(new BackendService(
             serviceRef, properties.tenantRef(), properties.workspaceRef(),
-            "CoWork Desktop (" + uid.trim() + ")",
+            "CoWork Desktop (" + canonicalUid + ")",
             null, AccessType.CONNECTOR, "db:" + serviceRef, true, deviceRef));
         identities.registerDynamicService(new ChannelProperties.Service(
-            serviceRef, "CoWork Desktop (" + uid.trim() + ")", "", "CONNECTOR",
-            "db:" + serviceRef, true, effectiveBackendId, "channel-local",
+            serviceRef, "CoWork Desktop (" + canonicalUid + ")", "", "CONNECTOR",
+            "db:" + serviceRef, true, effectiveBackendId, serviceRef,
             "tenant-local", "workspace-local", "w3-desktop-session", List.of(), deviceRef));
 
         var cred = l3.devices().autoEnroll(serviceRef, deviceRef, properties.tenantRef(), properties.workspaceRef());

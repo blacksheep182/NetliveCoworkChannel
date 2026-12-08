@@ -319,6 +319,10 @@ public final class L2Module implements AutoCloseable {
         return managedEntries.redeemBrowserDirect(kind, ticket);
     }
 
+    public String resolveManagedBrowserToken(String entryRef, String browserToken) {
+        return managedEntries.resolveBrowserRelayToken(entryRef, browserToken);
+    }
+
     public com.fasterxml.jackson.databind.node.ObjectNode verifyManagedBrowser(String serviceRef, String kind, String browserToken) {
         return managedEntries.verifyBrowser(serviceRef, kind, browserToken);
     }

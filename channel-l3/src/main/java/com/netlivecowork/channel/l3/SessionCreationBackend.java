@@ -44,7 +44,7 @@ final class SessionCreationBackend {
                 var seen=new HashSet<String>();
                 for(var ws:allowed.workspaces()) {
                     String id=ws.workspaceId();
-                    if(!id.matches("ws-[a-f0-9]{32}") || !seen.add(id))
+                    if((!id.matches("ws-[a-f0-9]{32}") && !id.matches("ws_[a-f0-9]{24}")) || !seen.add(id))
                         throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid workspace identity");
                     result.add(new Workspace(service,id,protocol.workspace(service,id,ws.label(),true)));
                 }
@@ -79,15 +79,19 @@ final class SessionCreationBackend {
             throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT,"Original session creation parameters differ");
         Workspace chosen;
         Map<String,String> delegation;
-        Long sinkRevision;
+        Long sinkRevision = null;
+        boolean liteMode = false;
         try {
             chosen=catalog(call).stream().filter(w->workspace.equals(w.summary().sessionWorkspaceRef())).findFirst()
                 .orElseThrow(()->new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Workspace is not authorized for session creation"));
             if(original!=null && (!original.get(0).equals(chosen.service().serviceRef()) || !original.get(1).equals(chosen.id())))
                 throw new ChannelContractException(ChannelErrorCode.BINDING_CONFLICT,"Original creation backend changed");
+            liteMode = protocol.isLite(chosen.service(), protocol.rawCapabilities(chosen.service()));
             delegation=headers(chosen.service(),call);
-            sinkRevision=db.queryOne("SELECT revision FROM event_sink_registrations WHERE sink_ref=? AND service_ref=?",r->r.getLong(1),sink,chosen.service().serviceRef());
-            if(sinkRevision==null)throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Creation event sink is not registered");
+            if (!liteMode) {
+                sinkRevision=db.queryOne("SELECT revision FROM event_sink_registrations WHERE sink_ref=? AND service_ref=?",r->r.getLong(1),sink,chosen.service().serviceRef());
+                if(sinkRevision==null)throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Creation event sink is not registered");
+            }
             if(call.deadline()!=null && !clock.instant().isBefore(call.deadline()))
                 throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Creation deadline passed before dispatch");
         } catch(ChannelContractException error) {
@@ -111,6 +115,52 @@ final class SessionCreationBackend {
         var pinned=db.queryOne("SELECT service_ref,workspace_id,workspace_ref,digest FROM backend_session_creations WHERE request_key=?",r->List.of(r.getString(1),r.getString(2),r.getString(3),r.getString(4)),key);
         if(pinned==null || !pinned.equals(List.of(chosen.service().serviceRef(),chosen.id(),workspace,digest)))
             throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT,"Concurrent creation parameters differ from the original request");
+        if (liteMode) {
+            String session;
+            long epoch;
+            if (send) {
+                var liteBody = Json.obj().put("request_key", key).put("workspace_id", chosen.id()).put("prompt", prompt);
+                var liteHeaders = new java.util.HashMap<>(delegation);
+                liteHeaders.put("X-Channel-Features", L3LiteClient.LITE_FEATURE);
+                liteHeaders.put("Content-Type", "application/json");
+                var reply = client.exchange(chosen.service(), "POST", BackendProtocol.PREFIX + "/sessions",
+                    Json.write(liteBody), liteHeaders);
+                if (!reply.success()) {
+                    ChannelErrorCode code = reply.status() == 401 ? ChannelErrorCode.AUTH_REQUIRED
+                        : reply.status() == 403 ? ChannelErrorCode.PERMISSION_DENIED
+                        : reply.status() == 400 ? ChannelErrorCode.INVALID_ARGUMENT : ChannelErrorCode.OUTCOME_UNKNOWN;
+                    if (reply.status() == 400 || reply.status() == 401 || reply.status() == 403)
+                        throw new SessionCreation.NotStarted(code, "宿主确认尚未创建会话，请检查登录、工作空间授权和默认模型配置。");
+                    throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN, "创建结果尚未确认；请核对原请求。");
+                }
+                var result = Json.read(reply.body());
+                session = Json.text(result, "session_id");
+                epoch = result.path("resource_epoch").asLong(1L);
+            } else {
+                var id = identities.catalogIdentity(call, chosen.service().serviceRef());
+                String subject = id != null ? id.subject() : call.principalRef();
+                var lookup = protocol.lite().lookupReceipt(chosen.service(), key, "session.create", subject, null, 1L);
+                if (!"accepted".equals(lookup.status()) && !"applied".equals(lookup.status())) {
+                    throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN, "创建结果尚未确认；请核对原请求。");
+                }
+                session = lookup.sessionId();
+                epoch = lookup.raw().path("resource_epoch").asLong(1L);
+            }
+            if (session == null || session.isBlank()) {
+                throw new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN, "Invalid original creation evidence");
+            }
+            String title = prompt.length() > 60 ? prompt.substring(0, 60) : prompt;
+            var registration = registry.discoveredTarget(call, chosen.service(), session, epoch, title);
+            if (!registration.enabled()) throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Created resource registration is disabled");
+            String target = registration.targetRef();
+            var ownership = protocol.facts(chosen.service(), registration);
+            if (!call.principalRef().equals(ownership.ownerPrincipalRef()))
+                throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Created session owner does not match the actual caller");
+            registry.upsertTarget(registration);
+            db.update("UPDATE backend_session_creations SET target_ref=COALESCE(target_ref,?), operation_ref=COALESCE(operation_ref,?), resource_epoch=COALESCE(resource_epoch,?) WHERE request_key=?",
+                target, request, epoch, key);
+            return new SessionCreation.Created(new SessionSummary(target, title, null, true, null, chosen.summary()), ownership);
+        }
         var body=Json.obj().put("request_key",key).put("workspace_id",chosen.id()).put("user_prompt",prompt);
         var reply=client.exchange(chosen.service(),send?"POST":"GET",BackendProtocol.PREFIX+(send?"/sessions":"/session-creations/"+key),
             send?Json.write(body):null,delegation);

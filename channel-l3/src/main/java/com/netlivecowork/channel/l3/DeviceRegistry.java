@@ -82,12 +82,16 @@ public final class DeviceRegistry {
             db.update("""
                 INSERT INTO connector_devices(device_ref,tenant_ref,workspace_ref) VALUES(?,?,?) ON CONFLICT DO NOTHING
                 """, deviceRef, tenantRef, workspaceRef);
-            var domain = db.queryOne("SELECT tenant_ref,workspace_ref FROM connector_devices WHERE device_ref=?",
-                rs -> java.util.List.of(rs.getString(1), rs.getString(2)), deviceRef);
+            var domain = db.queryOne("SELECT tenant_ref,workspace_ref,revoked FROM connector_devices WHERE device_ref=?",
+                rs -> java.util.List.of(rs.getString(1), rs.getString(2), Integer.toString(rs.getInt(3))), deviceRef);
             if (!domain.get(0).equals(tenantRef) || !domain.get(1).equals(workspaceRef)) {
                 throw denied("Device belongs to another trusted resource domain");
             }
-            db.update("UPDATE connector_devices SET token_digest=?,credential_epoch=credential_epoch+1,revoked=0 WHERE device_ref=?",
+            if (!"0".equals(domain.get(2))) {
+                throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
+                    "Device has been revoked by an administrator");
+            }
+            db.update("UPDATE connector_devices SET token_digest=?,credential_epoch=credential_epoch+1 WHERE device_ref=? AND revoked=0",
                 Digests.sha256(token), deviceRef);
             return null;
         });

@@ -82,7 +82,7 @@ final class WebController {
         var web=adapter(entryRef);if(web==null)return ResponseEntity.status(503).body(Json.obj().put("status","rejected"));
         try {
             Json.onlyFields(body,"requestId","viewId","sessionWorkspaceRef","userPrompt","expectedBindingRevision");
-            return ResponseEntity.ok(PacketJson.enc(web.createSession(pageToken(authorization,null),Json.text(body,"requestId"),Json.text(body,"viewId"),
+            return ResponseEntity.ok(PacketJson.enc(web.createSession(pageToken(entryRef,authorization,null),Json.text(body,"requestId"),Json.text(body,"viewId"),
                 Json.text(body,"sessionWorkspaceRef"),Json.text(body,"userPrompt"),Json.reqLong(body,"expectedBindingRevision"))));
         }catch(SecurityException e){return unauthorized();}
         catch(IllegalArgumentException | com.netlivecowork.channel.contract.ChannelContractException e){
@@ -100,7 +100,7 @@ final class WebController {
         if(web==null)return ResponseEntity.status(503).body(Json.obj().put("status","rejected"));
         try {
             Json.onlyFields(body,"requestId","viewId","sessionWorkspaceRef","targetRef","expectedBindingRevision");
-            String token=pageToken(authorization,null),request=Json.text(body,"requestId"),view=Json.text(body,"viewId");
+            String token=pageToken(entryRef,authorization,null),request=Json.text(body,"requestId"),view=Json.text(body,"viewId");
             var result=switch(action) {
                 case "getSelection" -> web.getSelection(token,request,view);
                 case "listWorkspaces" -> web.listWorkspaces(token,request,view);
@@ -145,8 +145,8 @@ final class WebController {
         if (web == null) return ResponseEntity.status(503).body(Json.obj().put("status", "rejected"));
         try {
             return ResponseEntity.ok(PacketJson.enc(body.has("viewId")
-                ? web.submitChat(pageToken(authorization,null),Json.text(body,"requestId"),Json.text(body,"text"),Json.text(body,"targetRef"),Json.text(body,"viewId"),Json.reqLong(body,"expectedBindingRevision"))
-                : web.submitChat(pageToken(authorization,null),Json.text(body,"requestId"),Json.text(body,"text"),Json.text(body,"targetRef"))));
+                ? web.submitChat(pageToken(entryRef,authorization,null),Json.text(body,"requestId"),Json.text(body,"text"),Json.text(body,"targetRef"),Json.text(body,"viewId"),Json.reqLong(body,"expectedBindingRevision"))
+                : web.submitChat(pageToken(entryRef,authorization,null),Json.text(body,"requestId"),Json.text(body,"text"),Json.text(body,"targetRef"))));
         } catch (SecurityException e) { return unauthorized(); }
         catch (IllegalArgumentException | com.netlivecowork.channel.contract.ChannelContractException e) {
             return ResponseEntity.badRequest().body(Json.obj().put("status", "rejected").set("error",
@@ -161,7 +161,7 @@ final class WebController {
         if(web==null)return ResponseEntity.status(503).body(Json.obj().put("status","rejected"));
         try {
             Json.onlyFields(body,"requestId","viewId","interactionRef","expectedRevision","response");
-            return ResponseEntity.ok(PacketJson.enc(web.respond(pageToken(authorization,null),Json.text(body,"requestId"),
+            return ResponseEntity.ok(PacketJson.enc(web.respond(pageToken(entryRef,authorization,null),Json.text(body,"requestId"),
                 Json.text(body,"viewId"),Json.text(body,"interactionRef"),Json.reqLong(body,"expectedRevision"),body.get("response"))));
         } catch(SecurityException e){return unauthorized();}
         catch(IllegalArgumentException | com.netlivecowork.channel.contract.ChannelContractException e){
@@ -177,8 +177,8 @@ final class WebController {
         if (web == null) return ResponseEntity.status(503).body(Json.obj().put("status", "rejected"));
         try {
             return ResponseEntity.ok(PacketJson.enc(body.has("viewId")
-                ? web.getSession(pageToken(authorization,null),Json.text(body,"requestId"),Json.text(body,"targetRef"),Json.text(body,"viewId"))
-                : web.getSession(pageToken(authorization,null),Json.text(body,"requestId"),Json.text(body,"targetRef"))));
+                ? web.getSession(pageToken(entryRef,authorization,null),Json.text(body,"requestId"),Json.text(body,"targetRef"),Json.text(body,"viewId"))
+                : web.getSession(pageToken(entryRef,authorization,null),Json.text(body,"requestId"),Json.text(body,"targetRef"))));
         } catch (SecurityException e) { return unauthorized(); }
         catch (IllegalArgumentException | com.netlivecowork.channel.contract.ChannelContractException e) {
             return ResponseEntity.badRequest().body(Json.obj().put("status", "rejected").set("error",
@@ -194,7 +194,7 @@ final class WebController {
         try {
             Json.onlyFields(body, "requestId", "targetRef", "viewId");
             return ResponseEntity.ok(PacketJson.enc(web.resumeSession(
-                pageToken(authorization, null), Json.text(body, "requestId"),
+                pageToken(entryRef, authorization, null), Json.text(body, "requestId"),
                 Json.text(body, "targetRef"), Json.text(body, "viewId"))));
         } catch (SecurityException e) { return unauthorized(); }
         catch (IllegalArgumentException | com.netlivecowork.channel.contract.ChannelContractException e) {
@@ -217,8 +217,8 @@ final class WebController {
                 limit = body.get("limit").intValue();
             }
             return ResponseEntity.ok(PacketJson.enc(body.has("viewId")
-                ? web.listSessions(pageToken(authorization,null),Json.text(body,"requestId"),Json.optText(body,"cursor"),limit,Json.text(body,"viewId"),Json.optText(body,"sessionWorkspaceRef"))
-                : web.listSessions(pageToken(authorization,Json.optText(body,"token")),Json.text(body,"requestId"),Json.optText(body,"cursor"),limit)));
+                ? web.listSessions(pageToken(entryRef,authorization,null),Json.text(body,"requestId"),Json.optText(body,"cursor"),limit,Json.text(body,"viewId"),Json.optText(body,"sessionWorkspaceRef"))
+                : web.listSessions(pageToken(entryRef,authorization,Json.optText(body,"token")),Json.text(body,"requestId"),Json.optText(body,"cursor"),limit)));
         } catch (SecurityException e) { return unauthorized(); }
         catch (IllegalArgumentException | com.netlivecowork.channel.contract.ChannelContractException e) {
             return ResponseEntity.badRequest().body(Json.obj().put("status", "rejected").set("error",
@@ -239,7 +239,7 @@ final class WebController {
             if(body.has("limit") && (!body.path("limit").isIntegralNumber() || !body.path("limit").canConvertToInt()))
                 throw new IllegalArgumentException("invalid limit");
             Integer limit=body.has("limit")?body.path("limit").intValue():null;
-            var page=web.queryHistory(pageToken(authorization,null),selected?null:Json.text(body,"targetRef"),Json.optText(body,"cursor"),limit);
+            var page=web.queryHistory(pageToken(entryRef,authorization,null),selected?null:Json.text(body,"targetRef"),Json.optText(body,"cursor"),limit);
             var result=Json.obj().put("targetRef",page.targetRef());
             var items=Json.arr();
             for(var item:page.items())items.add(Json.obj().put("messageRef",item.messageRef()).put("role",item.role())
@@ -271,16 +271,24 @@ final class WebController {
         if (web == null) return ResponseEntity.status(503).body(Json.obj().put("status", "rejected")
             .set("error", Json.obj().put("code", "UNAVAILABLE").put("message", "entry is not active")));
         try {
-            return ResponseEntity.ok(PacketJson.enc(web.lookupInbound(pageToken(authorization, null), requestId)));
+            return ResponseEntity.ok(PacketJson.enc(web.lookupInbound(pageToken(entryRef, authorization, null), requestId)));
         } catch (SecurityException e) {
             return unauthorized();
         }
     }
 
-    private static String pageToken(String authorization, String legacyToken) {
-        if (authorization == null) return legacyToken;
-        if (!authorization.startsWith("Bearer ") || authorization.length() <= 7) throw new SecurityException();
-        return authorization.substring(7);
+    private String pageToken(String entryRef, String authorization, String legacyToken) {
+        String raw;
+        if (authorization == null) raw = legacyToken;
+        else {
+            if (!authorization.startsWith("Bearer ") || authorization.length() <= 7) throw new SecurityException();
+            raw = authorization.substring(7);
+        }
+        if (raw != null && raw.length() == 43) {
+            String relay = runtime.l2().resolveManagedBrowserToken(entryRef, raw);
+            if (relay != null) return relay;
+        }
+        return raw;
     }
 
     private static ResponseEntity<ObjectNode> unauthorized() {
@@ -294,7 +302,7 @@ final class WebController {
             @RequestParam String consumerKey,@RequestParam(required=false) String cursor,@RequestParam(required=false) Integer limit) {
         var web=adapter(entryRef);if(web==null)return ResponseEntity.status(503).body(Json.obj().put("status","unavailable"));
         try {
-            var result=web.readInbox(pageToken(authorization,null),new com.netlivecowork.channel.contract.DeliveryInbox.Request(consumerKey,cursor,limit));
+            var result=web.readInbox(pageToken(entryRef,authorization,null),new com.netlivecowork.channel.contract.DeliveryInbox.Request(consumerKey,cursor,limit));
             var response=Json.obj().put("status",result.status());
             if(result.page()!=null) {
                 var page=result.page();var messages=Json.arr();
@@ -313,7 +321,7 @@ final class WebController {
             Json.onlyFields(body,"consumerRef","kind","throughCursor","deliveryIds");
             java.util.List<String> ids=null;
             if(body.has("deliveryIds")) { ids=new java.util.ArrayList<>();for(var id:Json.optArray(body,"deliveryIds")) { if(!id.isTextual())throw new IllegalArgumentException();ids.add(id.asText()); } }
-            web.acknowledgeInbox(pageToken(authorization,null),new com.netlivecowork.channel.contract.DeliveryInbox.Acknowledgement(
+            web.acknowledgeInbox(pageToken(entryRef,authorization,null),new com.netlivecowork.channel.contract.DeliveryInbox.Acknowledgement(
                 Json.text(body,"consumerRef"),Json.text(body,"kind"),Json.optText(body,"throughCursor"),ids));
             return ResponseEntity.ok(Json.obj().put("status","completed"));
         } catch(RuntimeException e) {return inboxError(e);}
@@ -342,7 +350,7 @@ final class WebController {
             // An instance restart resets its in-memory sequence. A known old stream must
             // restart from zero; no other caller's sequence or buffer is exposed.
             long cursor = stream != null && !stream.isBlank() && !web.streamId().equals(stream) ? 0 : Math.max(0, after);
-            var delivered = web.poll(pageToken(authorization, token), cursor);
+            var delivered = web.poll(pageToken(entryRef, authorization, token), cursor);
             ArrayNode messages = Json.arr();
             long next = cursor;
             for (WebAdapterInstance.Delivered item : delivered) {

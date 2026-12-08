@@ -160,6 +160,7 @@ public final class L3Module implements AutoCloseable {
                     }
                     for (TargetRegistration target : registry.enabledTargetsForService(service.serviceRef())) {
                         try {
+                            lite.reconcileGapIfNeeded(service, target);
                             for (int page = 0; page < 10; page++) {
                                 var pulled = lite.pullEventsPage(service, target, 100, false);
                                 if (!pulled.hasMore() || pulled.cursorExpired()) break;

@@ -652,9 +652,13 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
         }
         if (row.phase() == Dispatch.Phase.SENT_UNKNOWN) {
             try {
-                if(row.commandType()==CommandType.INTERACTION_RESPOND)return protocol.lookupInteraction(expectedService(row.serviceRef()),target,row,call,dispatches);
-                if(row.commandType()==CommandType.SESSION_RESUME)return protocol.lookupResume(expectedService(row.serviceRef()),target,row,call,dispatches);
-                return protocol.lookup(expectedService(row.serviceRef()), row, call, dispatches);
+                var svc = expectedService(row.serviceRef());
+                if(row.commandType()==CommandType.INTERACTION_RESPOND)return protocol.lookupInteraction(svc,target,row,call,dispatches);
+                if(row.commandType()==CommandType.SESSION_RESUME)return protocol.lookupResume(svc,target,row,call,dispatches);
+                if (protocol.isLite(svc, protocol.rawCapabilities(svc))) {
+                    return protocol.lookupLite(svc, target, row, call, dispatches);
+                }
+                return protocol.lookup(svc, row, call, dispatches);
             }
             catch (InterruptedException e) { Thread.currentThread().interrupt(); return BackendProtocol.unknown(operationRef); }
             catch (IOException | RuntimeException e) { return BackendProtocol.unknown(operationRef); }

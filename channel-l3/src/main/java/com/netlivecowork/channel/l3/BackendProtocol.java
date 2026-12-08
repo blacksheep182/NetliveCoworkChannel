@@ -42,7 +42,7 @@ final class BackendProtocol {
         return fresh;
     }
     boolean isLite(BackendService service, JsonNode rawCaps) {
-        return lite != null && (lite.isLiteEnabled(service.serviceRef()) || L3LiteClient.isLiteCapabilities(rawCaps));
+        return lite != null && lite.isLiteEnabled(service.serviceRef());
     }
     JsonNode capabilities(BackendService service) throws IOException, InterruptedException {
         return validateV1Capabilities(service, rawCapabilities(service));
@@ -119,20 +119,18 @@ final class BackendProtocol {
             var reg=registration(service);
             var caps=lite.parseCapabilities(rawCaps);
             require(reg.backendId().equals(caps.backendId()),"backend protocol identity mismatch");
-            String uid;
-            try {
-                var envelope=Json.read(new String(java.util.Base64.getUrlDecoder().decode(proof),java.nio.charset.StandardCharsets.UTF_8));
-                Json.onlyFields(envelope,"uid","session_proof");
-                uid=Json.text(envelope,"uid");
-                String sessionProof=Json.text(envelope,"session_proof");
-                if(uid.isBlank() || sessionProof.isBlank()) throw new IllegalArgumentException();
-            } catch(RuntimeException e) {
+            var reply=client.exchange(service,"GET",PREFIX+"/principal",null,Map.of("X-Channel-Delegation",proof));
+            if(reply.status()==401 || reply.status()==403)
                 throw new com.netlivecowork.channel.contract.ChannelContractException(ChannelErrorCode.AUTH_REQUIRED,"Current CoWork W3 authentication is required");
-            }
-            String principal=identities.principalRef(service.serviceRef(),"w3",uid);
+            var body=successful(reply);
+            Json.onlyFields(body,"backend_id","subject_issuer","subject");
+            String issuer=Json.text(body,"subject_issuer"), uid=Json.text(body,"subject");
+            if(!reg.backendId().equals(Json.text(body,"backend_id")) || uid.isBlank())
+                throw new com.netlivecowork.channel.contract.ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"This actual CoWork user has no registered Channel identity");
+            String principal=identities.principalRef(service.serviceRef(),issuer,uid);
             if(principal==null)
                 throw new com.netlivecowork.channel.contract.ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"This actual CoWork user has no registered Channel identity");
-            return new com.netlivecowork.channel.contract.SessionAccess.Manager(principal,com.netlivecowork.channel.infra.Ids.next("cowork-auth"),clock.instant().plusSeconds(30),"w3",uid);
+            return new com.netlivecowork.channel.contract.SessionAccess.Manager(principal,com.netlivecowork.channel.infra.Ids.next("cowork-auth"),clock.instant().plusSeconds(30),issuer,uid);
         }
         var supported=validateV1Capabilities(service, rawCaps);
         require(supported.path("features").path("session_catalog").asBoolean(false),"backend session catalog is unavailable");
@@ -354,6 +352,36 @@ final class BackendProtocol {
             return new OperationLookup(row.operationRef(),DispatchStatus.NOT_SENT,receipt,rejected);
         }
         // A malformed or unknown response never becomes authority to resend.
+        return unknown(row.operationRef());
+    }
+    OperationLookup lookupLite(BackendService service, TargetRegistration target, Dispatch row, TrustedCall call,
+                               DispatchStore dispatches) throws IOException, InterruptedException {
+        if (lite == null) return unknown(row.operationRef());
+        require(target != null && row.targetRef().equals(target.targetRef())
+            && row.sessionId().equals(target.sessionId()) && row.resourceEpoch() == target.resourceEpoch(),
+            "Original message resource changed");
+        var owner = requireLiteOwner(service, target, call);
+        String subject = owner.ownerSubject();
+        var looked = lite.lookupReceipt(service, row.requestKey(), "message.submit", subject,
+            row.sessionId(), row.resourceEpoch());
+        if ("accepted".equals(looked.status()) || "applied".equals(looked.status())) {
+            String stored = binding(row.operationRef(), call, "accepted_receipt");
+            if (stored == null) return unknown(row.operationRef());
+            ReceiptPacket receipt = ReceiptCodec.decode(stored);
+            dispatches.recordAccepted(row.operationRef(), receipt);
+            return new OperationLookup(row.operationRef(), DispatchStatus.AGENT_ACCEPTED, receipt, null);
+        }
+        if ("rejected".equals(looked.status())) {
+            String stored = binding(row.operationRef(), call, "accepted_receipt");
+            if (stored == null) return unknown(row.operationRef());
+            ChannelError rejected = ChannelErrorCode.INVALID_ARGUMENT.error("Backend rejected the original request");
+            ReceiptPacket original = ReceiptCodec.decode(stored);
+            ReceiptPacket receipt = new ReceiptPacket(original.version(),
+                com.netlivecowork.channel.infra.Ids.next("receipt"), clock.instant(), original.correlation(),
+                original.context(), original.producer(), new ReceiptPayload.Rejected(rejected));
+            dispatches.recordRejected(row.operationRef(), receipt, rejected.message());
+            return new OperationLookup(row.operationRef(), DispatchStatus.NOT_SENT, receipt, rejected);
+        }
         return unknown(row.operationRef());
     }
     JsonNode registerSink(BackendService service, String sink, String key, long revision, String receiver,

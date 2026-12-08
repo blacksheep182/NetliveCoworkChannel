@@ -39,7 +39,7 @@ public final class HostCutoverService {
         String mode = lite.protocolMode(serviceRef);
         Long inFlight = db.queryOne("""
             SELECT COUNT(*) FROM dispatches
-            WHERE service_ref=? AND phase IN ('QUEUED', 'DISPATCHING')
+            WHERE service_ref=? AND phase IN ('REGISTERED', 'QUEUED', 'DISPATCHING')
             """, rs -> rs.getLong(1), serviceRef);
         List<String> unknownKeys = db.query("""
             SELECT request_key FROM dispatches

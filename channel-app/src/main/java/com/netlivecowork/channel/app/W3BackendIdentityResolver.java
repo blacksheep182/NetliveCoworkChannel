@@ -128,7 +128,8 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
             && Objects.equals(item.clientId(), binding.clientId())
             && Objects.equals(item.backendTenantId(), binding.tenantId())
             && Objects.equals(item.backendWorkspaceId(), binding.workspaceId())
-            && "w3-desktop-session".equals(item.adapterId())).findFirst().orElse(null);
+            && "w3-desktop-session".equals(item.adapterId())
+            && resolvePrincipal(item, call.principalRef()) != null).findFirst().orElse(null);
         if (service == null) return null;
         var principal = resolvePrincipal(service, call.principalRef());
         if (principal == null || !text(principal.sessionProofRef())) return null;

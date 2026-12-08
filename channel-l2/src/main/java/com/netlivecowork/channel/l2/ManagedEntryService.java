@@ -339,9 +339,30 @@ final class ManagedEntryService {
                 """, serviceRef, kind, Digests.sha256(browserToken), permissionRef, payload, browserExpires);
             return Json.obj()
                 .put("entryRef", Json.text(info, "entryRef"))
-                .put("token", Json.text(info, "relayToken"))
+                .put("token", browserToken)
                 .put("kind", kind);
         });
+    }
+
+    /** Resolve an active, non-expired direct browser token into its internal relay token for WebController. */
+    String resolveBrowserRelayToken(String entryRef, String browserToken) {
+        if (entryRef == null || entryRef.isBlank() || browserToken == null
+                || browserToken.length() != 43 || !browserToken.matches("[A-Za-z0-9_-]{43}")) {
+            return null;
+        }
+        String now = clock.instant().toString();
+        String payload = db.queryOne("""
+            SELECT payload FROM l2_kv_store
+            WHERE kind='ENTRY_BROWSER' AND k3=? AND (expires_at IS NULL OR expires_at > ?)
+            LIMIT 1
+            """, rs -> rs.getString(1), Digests.sha256(browserToken), now);
+        if (payload == null) return null;
+        JsonNode info = Json.read(payload);
+        if (!entryRef.equals(info.path("entryRef").asText(""))) return null;
+        String permissionRef = info.path("permissionRef").asText("");
+        if (permissionRef.isBlank() || !isEnabled(permissionRef)) return null;
+        String relay = info.path("relayToken").asText("");
+        return relay.isBlank() ? null : relay;
     }
 
     ObjectNode verifyBrowser(String serviceRef, String kind, String browserToken) {

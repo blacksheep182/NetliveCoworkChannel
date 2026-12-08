@@ -473,6 +473,7 @@ class BackendDispatchTest {
                    "outcome":"accepted"}}
                 """.formatted(key.get(), epoch.get(), session, key.get(), session));
         }); var module = module(TestFixtures.settings(), backend, db)) {
+            module.lite().setProtocolMode(TestFixtures.SERVICE, L3LiteClient.MODE_LITE_V2);
             backend.liteInteractions = true;
             epoch.set(module.registry().target(TestFixtures.TARGET).resourceEpoch());
             var query = TestFixtures.command("op-lite-query", TestFixtures.TARGET,

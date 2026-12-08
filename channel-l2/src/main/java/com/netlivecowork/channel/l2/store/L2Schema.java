@@ -271,6 +271,12 @@ public final class L2Schema {
               ref TEXT PRIMARY KEY, mailbox TEXT NOT NULL, client_key TEXT NOT NULL, received BIGINT NOT NULL DEFAULT 0,
               baseline BIGINT NOT NULL DEFAULT 0, cursor_key %s, UNIQUE(mailbox,client_key))
             """.formatted(cursorType));
+        if (db.isOpenGauss()) {
+            ensureColumn(db, "l2_inbox_consumers", "cursor_key", "BYTEA");
+        } else {
+            ensureColumn(db, "l2_inbox_consumers", "cursor_key", "BLOB");
+            db.update("UPDATE l2_inbox_consumers SET cursor_key = randomblob(32) WHERE cursor_key IS NULL");
+        }
     }
 
     private static void migrateLegacy(Db db) {
@@ -291,10 +297,29 @@ public final class L2Schema {
         if (tableExists(db, "l2_personal_creation_access")) {
             db.update("""
                 INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
-                SELECT 'ACCESS', tenant_ref || char(0) || workspace_ref, principal_ref, '', 0, creation_refs, NULL, NULL
-                FROM l2_personal_creation_access
+                SELECT 'ACCESS', tenant_ref || char(0) || workspace_ref, principal_ref, '', 0, creation_refs, '[]', NULL
+                FROM l2_personal_creation_access WHERE true
                 ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET meta=excluded.meta
                 """);
+        }
+        if (tableExists(db, "l2_interaction_actions")) {
+            db.query("""
+                SELECT action_ref, interaction_ref, revision, response_kind, entry_ref, scope_ref, destination_ref, consumed, expires_at
+                FROM l2_interaction_actions
+                """, rs -> {
+                var payload = com.netlivecowork.channel.contract.json.Json.obj()
+                    .put("revision", rs.getLong(3))
+                    .put("responseKind", rs.getString(4))
+                    .put("entryRef", rs.getString(5));
+                if (rs.getString(6) != null) payload.put("scopeRef", rs.getString(6));
+                if (rs.getString(7) != null) payload.put("destinationRef", rs.getString(7));
+                db.update("""
+                    INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                    VALUES('ITX_ACT', ?, ?, '', ?, NULL, ?, ?)
+                    """, rs.getString(1), rs.getString(2), rs.getInt(8) != 0 ? 1 : 0,
+                    com.netlivecowork.channel.contract.json.Json.write(payload), rs.getString(9));
+                return null;
+            });
         }
         if (tableExists(db, "l2_personal_session_denials")) {
             db.update("""
