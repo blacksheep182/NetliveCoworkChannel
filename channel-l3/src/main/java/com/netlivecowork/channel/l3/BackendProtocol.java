@@ -275,7 +275,6 @@ final class BackendProtocol {
         require(registration.backendId().equals(binding(row.operationRef(),call,"backend_id"))&&registration.clientId().equals(binding(row.operationRef(),call,"client_id")),"Original backend identity changed");
         String digest = binding(row.operationRef(), call, "request_digest");
         if (digest != null && digest.startsWith("lite:")) {
-            require(isLite(service, rawCapabilities(service)), "Original L3-lite interaction protocol changed");
             var owner = requireLiteOwner(service, target, call);
             var receipt = lite.lookupReceipt(service, row.requestKey(), "interaction.respond",
                 owner.ownerSubject(), row.sessionId(), row.resourceEpoch());

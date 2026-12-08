@@ -415,11 +415,21 @@ public final class L2Schema {
                 """);
         }
         if (tableExists(db, "l2_adapter_state")) {
-            db.update("""
-                INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
-                SELECT 'ADAPTER_ST', entry_ref, generation || char(0) || adapter_version, key, revision, updated_at, value, NULL
-                FROM l2_adapter_state
-                """);
+            db.tx(c -> {
+                if (db.update("""
+                    INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,payload)
+                    VALUES('MIGRATION','legacy_adapter_state_v1','','',1,'{}')
+                    """) == 1) {
+                    // Previous releases wrote the v3 relay marker after importing adapter state.
+                    db.update("""
+                        INSERT OR IGNORE INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                        SELECT 'ADAPTER_ST', entry_ref, generation || char(0) || adapter_version, key, revision, updated_at, value, NULL
+                        FROM l2_adapter_state WHERE NOT EXISTS (
+                            SELECT 1 FROM l2_kv_store WHERE kind='MIGRATION' AND k1='rotate_managed_relay_v3' AND k2='' AND k3='')
+                        """);
+                }
+                return null;
+            });
         }
         if (tableExists(db, "l2_authorization_basis")) {
             db.update("""

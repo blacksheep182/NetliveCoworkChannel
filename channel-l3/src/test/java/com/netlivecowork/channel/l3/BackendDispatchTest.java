@@ -435,6 +435,14 @@ class BackendDispatchTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void liteInteractionDiscoversAndConfirmsTheOriginalDecision(boolean loseResponse) throws Exception {
+        verifyLiteInteractionDecision(loseResponse, false);
+    }
+
+    @Test void lostLiteInteractionCanBeConfirmedAfterRollback() throws Exception {
+        verifyLiteInteractionDecision(true, true);
+    }
+
+    private void verifyLiteInteractionDecision(boolean loseResponse, boolean rollback) throws Exception {
         var key = new java.util.concurrent.atomic.AtomicReference<String>();
         var epoch = new java.util.concurrent.atomic.AtomicReference<Long>();
         var db = TestFixtures.db(tempDir);
@@ -475,6 +483,7 @@ class BackendDispatchTest {
         }); var module = module(TestFixtures.settings(), backend, db)) {
             module.lite().setProtocolMode(TestFixtures.SERVICE, L3LiteClient.MODE_LITE_V2);
             backend.liteInteractions = true;
+            backend.dualProtocol = rollback;
             epoch.set(module.registry().target(TestFixtures.TARGET).resourceEpoch());
             var query = TestFixtures.command("op-lite-query", TestFixtures.TARGET,
                 com.netlivecowork.channel.contract.CommandType.SESSION_GET,
@@ -489,8 +498,10 @@ class BackendDispatchTest {
                 InteractionResponse.Approve.plain());
             var submitted = module.access().submitCommand(command, TestFixtures.call()).toCompletableFuture().get();
             assertEquals(loseResponse ? DispatchStatus.OUTCOME_UNKNOWN : DispatchStatus.AGENT_ACCEPTED, submitted.status());
+            if (rollback) module.cutover().rollbackToV1(TestFixtures.SERVICE);
             var result = module.access().lookupOperation("op-lite", TestFixtures.call()).toCompletableFuture().get();
             assertEquals(DispatchStatus.AGENT_ACCEPTED, result.status());
+            if (rollback) assertTrue(module.lite().isRolledBackToV1(TestFixtures.SERVICE));
             assertInstanceOf(ReceiptPayload.Completed.class, result.receipt().payload());
             assertEquals(1, backend.calls().stream().filter(call -> call.method().equals("POST")).count());
         }

@@ -18,6 +18,37 @@ import org.junit.jupiter.api.io.TempDir;
 class L3LiteClientAndCursorTest {
 
     @Test
+    void acknowledgedFilteredPageResumesFromItsScannedTail() throws Exception {
+        var intake = new TestFixtures.RecordingIntake();
+        try (var db = Db.memory(); var host = new TestBackend(call -> {
+            if (call.query().contains("after=d:5")) return TestBackend.Response.json(200, """
+                {"session_id":"session-1","resource_epoch":1,"next_cursor":"d:5","has_more":false,"events":[]}
+                """);
+            return TestBackend.Response.json(200, """
+                {"session_id":"session-1","resource_epoch":1,"next_cursor":"d:5","has_more":false,"events":[
+                 {"version":"1","eventId":"first","type":"message.ready","occurredAt":"2026-12-01T00:00:01Z",
+                  "resource":{"sessionId":"session-1","taskId":"task-1"},"cursor":"d:1",
+                  "payload":{"backendMessageId":"m","revision":1,
+                             "content":[{"partId":"p","type":"text","text":"hello","format":"plain"}]}}]}
+                """);
+        }); var module = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(), intake)) {
+            TestFixtures.seed(module, host.baseUrl());
+            var service = module.registry().service(TestFixtures.SERVICE);
+            var target = module.registry().target(TestFixtures.TARGET);
+            intake.accepting = false;
+            assertThrows(ChannelContractException.class, () -> module.lite().pullEventsPage(service, target, 50, true));
+            assertEquals("d:0", module.cursors().load(service.serviceRef(), target.sessionId(), 1).committedCursor());
+
+            intake.accepting = true;
+            assertEquals("d:5", module.lite().pullEventsPage(service, target, 50, true).nextCursor());
+            assertEquals("d:5", module.cursors().load(service.serviceRef(), target.sessionId(), 1).committedCursor());
+            assertEquals(0, module.lite().pullEventsPage(service, target, 50, true).ingestedCount());
+            assertTrue(host.lastCall().query().contains("after=d:5"));
+            assertEquals(1, intake.received().size());
+        }
+    }
+
+    @Test
     void cursorAdvanceGapCalibrationReceiptLookupAndProtocolSwitch(@TempDir Path tempDir) throws Exception {
         try (Db db = TestFixtures.db(tempDir)) {
             L3Schema.apply(db);

@@ -459,6 +459,10 @@ public final class L3LiteClient {
             throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Host allowlist denied event pull");
         }
         JsonNode body = requireOk(reply, "L3-lite paginated event pull failed");
+        if (!target.sessionId().equals(Json.text(body, "session_id")) || target.resourceEpoch() != Json.reqLong(body, "resource_epoch")
+                || !body.path("events").isArray()) {
+            throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Invalid event page for this session");
+        }
         int ingested = 0;
         String lastCursor = cursorState.committedCursor();
         for (JsonNode evNode : body.path("events")) {
@@ -479,7 +483,10 @@ public final class L3LiteClient {
             ingested++;
         }
         String nextCursor = body.path("next_cursor").asText(lastCursor);
-        if (ingested == 0 && !nextCursor.equals(cursorState.committedCursor())) {
+        long tail = SessionCursorStore.parseSeq(nextCursor);
+        long last = SessionCursorStore.parseSeq(lastCursor);
+        if (tail < last) throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Event page cursor regressed");
+        if (tail > last) {
             db.tx(c -> {
                 cursors.advanceInTx(service.serviceRef(), target.sessionId(), target.resourceEpoch(), nextCursor);
                 return null;

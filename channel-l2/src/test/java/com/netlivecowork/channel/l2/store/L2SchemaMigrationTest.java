@@ -9,6 +9,35 @@ import org.junit.jupiter.api.Test;
 class L2SchemaMigrationTest {
 
     @Test
+    void removedLegacyAdapterStateStaysDeletedAfterRestart(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+        for (boolean previouslyMigrated : List.of(false, true)) {
+            var file = dir.resolve(previouslyMigrated ? "previous.db" : "fresh.db");
+            try (Db db = Db.file(file)) {
+                db.ddl("""
+                    CREATE TABLE l2_adapter_state(entry_ref TEXT, generation INTEGER, adapter_version TEXT, key TEXT,
+                        value TEXT, revision INTEGER, updated_at TEXT, PRIMARY KEY(entry_ref,generation,adapter_version,key))
+                    """);
+                db.update("INSERT INTO l2_adapter_state VALUES('entry',1,'v1','sync','{}',7,'2026-01-01T00:00:00Z')");
+                L2Schema.apply(db);
+                var entries = new EntryRepository(db, java.time.Clock.systemUTC());
+                assertEquals(7L, entries.state("entry", 1, "v1", "sync").revision());
+                entries.removeState("entry", 1, "v1", "sync", 7);
+                if (previouslyMigrated) {
+                    // The preceding release completed migration without a dedicated adapter-state marker.
+                    db.update("DELETE FROM l2_kv_store WHERE kind='MIGRATION' AND k1='legacy_adapter_state_v1'");
+                }
+            }
+            try (Db db = Db.file(file)) {
+                L2Schema.apply(db);
+                var entries = new EntryRepository(db, java.time.Clock.systemUTC());
+                assertNull(entries.state("entry", 1, "v1", "sync"));
+                assertEquals(1L, entries.putState("entry", 1, "v1", "sync", null,
+                    com.netlivecowork.channel.contract.json.Json.obj()));
+            }
+        }
+    }
+
+    @Test
     void freshDatabaseAppliesSchemaSetsVersionAndUsesHotIndexes() {
         try (Db db = Db.memory()) {
             assertEquals(0, db.userVersion());
