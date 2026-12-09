@@ -250,6 +250,14 @@ public final class L2Module implements AutoCloseable {
             requireManager(manager);
             management.bindIdentity(entryRef, "USER", "host-welink", manager.principalRef());
         }
+        String ownerSubject = manager.subject() == null ? "" : manager.subject().trim();
+        if (!ownerSubject.isBlank() && !"host-welink".equals(ownerSubject)) {
+            var ownerBinding = directory.identity(entryRef, existing.accountBindingEpoch(), "USER", ownerSubject);
+            if (ownerBinding == null) {
+                requireManager(manager);
+                management.bindIdentity(entryRef, "USER", ownerSubject, manager.principalRef());
+            }
+        }
     }
 
     public java.util.List<com.netlivecowork.channel.contract.SessionWorkspace> hostEntryWorkspaces(
