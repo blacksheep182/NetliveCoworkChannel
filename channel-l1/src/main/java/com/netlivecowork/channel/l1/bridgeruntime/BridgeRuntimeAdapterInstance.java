@@ -539,7 +539,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
 
     private void handleSidecarExit() {
         if (!active || stopped) return;
-        host.events().report(new ConnectionEvent.Disconnected(currentGeneration, eventSeq.incrementAndGet(),
+        host.events().report(new ConnectionEvent.Error(currentGeneration, eventSeq.incrementAndGet(),
             ChannelError.of(ChannelErrorCode.UNAVAILABLE, "WeLink sidecar exited unexpectedly")));
     }
 

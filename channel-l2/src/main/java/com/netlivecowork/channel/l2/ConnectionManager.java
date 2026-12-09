@@ -218,16 +218,16 @@ public final class ConnectionManager implements OutboxService.AdapterDeliveryAcc
             }
             case ConnectionEvent.Heartbeat ignored -> saveRuntime(entryRef, current.generation(),
                 EntryRepository.ConnectionState.ONLINE, clock.instant(), 0, null);
-            case ConnectionEvent.Disconnected disconnected -> onDisconnected(current, current.generation());
-            case ConnectionEvent.Error error -> onDisconnected(current, current.generation());
+            case ConnectionEvent.Disconnected disconnected -> onDisconnected(current, current.generation(), false);
+            case ConnectionEvent.Error error -> onDisconnected(current, current.generation(), true);
             case ConnectionEvent.AuthRequired authRequired -> saveRuntime(entryRef, current.generation(),
                 EntryRepository.ConnectionState.AUTH_REQUIRED, clock.instant(), 0, null);
         }
     }
 
-    private void onDisconnected(Active current, long generation) {
+    private void onDisconnected(Active current, long generation, boolean terminalFailure) {
         EntryRepository.Runtime runtime = entries.runtime(current.entry().entryRef());
-        if (current.descriptor().capabilities().lifecycle() == LifecycleMode.SDK_MANAGED) {
+        if (!terminalFailure && current.descriptor().capabilities().lifecycle() == LifecycleMode.SDK_MANAGED) {
             saveRuntime(current.entry().entryRef(), generation, EntryRepository.ConnectionState.CONNECTING,
                 runtime.lastSeen(), runtime.retryCount(), null);
             return;

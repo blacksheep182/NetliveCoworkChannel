@@ -76,7 +76,14 @@ export function createSidecarCore({ input, output, sdk = null, loadSdk = null, o
     if (!d || typeof d !== 'object') throw new Error('runtime.start requires payload');
     if (!d.ak || !d.sk) throw new Error('runtime.start requires ak/sk');
     if (!d.channel) throw new Error('runtime.start requires channel');
-    if (state.runtime) throw Object.assign(new Error('runtime already started'), { code: 'already_started' });
+    if (state.runtime) {
+      const currentState = state.runtime.getStatus?.()?.state;
+      if (currentState === 'failed' || currentState === 'idle') {
+        await runtimeStop();
+      } else {
+        throw Object.assign(new Error('runtime already started'), { code: 'already_started' });
+      }
+    }
     if (state.stopping) throw Object.assign(new Error('sidecar is stopping'), { code: 'stopping' });
     // 并发去重：宿主（activate/connect/onSpawned）可能同时触发 runtime.start，
     // 若不做在飞合并，会创建多个 runtime、开多条网关连接并互相挤占（duplicate_connection）。
@@ -107,10 +114,10 @@ export function createSidecarCore({ input, output, sdk = null, loadSdk = null, o
       },
       ...(d.requestRunPolicy ? { requestRunPolicy: { activeRunChatPolicy: d.requestRunPolicy } } : {}),
       logger: {
-        debug: (m) => log('debug', m),
-        info: (m) => log('info', m),
-        warn: (m) => log('warn', m),
-        error: (m) => log('error', m),
+        debug: (m, meta) => log('debug', meta !== undefined ? `${m} ${safeStringify(meta)}` : m),
+        info: (m, meta) => log('info', meta !== undefined ? `${m} ${safeStringify(meta)}` : m),
+        warn: (m, meta) => log('warn', meta !== undefined ? `${m} ${safeStringify(meta)}` : m),
+        error: (m, meta) => log('error', meta !== undefined ? `${m} ${safeStringify(meta)}` : m),
       },
     });
     state.runtime = runtime;
