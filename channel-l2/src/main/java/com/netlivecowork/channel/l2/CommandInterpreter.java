@@ -40,16 +40,23 @@ public final class CommandInterpreter {
     public record Interpreted(ChannelOperation operation, String rawText) {
     }
 
+    private static final String WS_SPLIT = "[\\s\\p{Zs}]+";
+
+    private static String stripUnicodeSpace(String value) {
+        if (value == null) return "";
+        return value.replace('\u00A0', ' ').replace("\u200B", "").replace("\uFEFF", "").strip();
+    }
+
     private static String commandText(ChannelOperation.InputSubmit input) {
-        return input.content().stream().filter(ContentPart.Text.class::isInstance)
-            .map(part -> ((ContentPart.Text) part).text()).reduce("", String::concat).trim();
+        return stripUnicodeSpace(input.content().stream().filter(ContentPart.Text.class::isInstance)
+            .map(part -> ((ContentPart.Text) part).text()).reduce("", String::concat));
     }
 
     // Check the wire operation before replay or command interpretation can return personal navigation data.
     static boolean privateNavigation(ChannelOperation operation) {
         if (operation instanceof ChannelOperation.InputSubmit input) {
             if (input.interpretation() != ChannelOperation.Interpretation.COMMAND_AWARE) return false;
-            return switch (commandText(input).split("\\s+", 2)[0]) {
+            return switch (commandText(input).split(WS_SPLIT, 2)[0]) {
                 case "/list", "/workspaces", "/workspace", "/status", "/new", "/use" -> true;
                 default -> false;
             };
@@ -71,16 +78,17 @@ public final class CommandInterpreter {
         if (!text.startsWith("/")) {
             return new Interpreted(operation, null);
         }
-        String[] parts = text.split("\\s+", 3);
+        String[] parts = text.split(WS_SPLIT, 3);
         String command = parts[0];
         String first = parts.length > 1 ? parts[1] : "";
         String rest = parts.length > 2 ? parts[2] : "";
         return switch (command) {
             case "/new" -> {
                 var binding=directory.binding(tenantRef,workspaceRef,scopeRef);
-                if(binding==null || binding.sessionWorkspaceRef()==null || text.length()<=5)
+                String prompt = stripUnicodeSpace(text.substring(command.length()));
+                if(binding==null || binding.sessionWorkspaceRef()==null || prompt.isEmpty())
                     throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,"Select a workspace with /workspaces and /workspace, then use /new <first message>");
-                yield new Interpreted(new ChannelOperation.SessionCreate(binding.sessionWorkspaceRef(),text.substring(5).strip(),binding.revision()),text);
+                yield new Interpreted(new ChannelOperation.SessionCreate(binding.sessionWorkspaceRef(),prompt,binding.revision()),text);
             }
             case "/workspaces" -> new Interpreted(new ChannelOperation.WorkspaceList(),text);
             case "/workspace" -> new Interpreted(workspace(tenantRef,workspaceRef,scopeRef,first),text);

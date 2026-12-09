@@ -58,6 +58,11 @@ final class WelinkManagedEntryAndGroupChatTest {
             List.of(new ContentPart.Text("p1","/list")),null);
         var req=new IngressRequest("1","menu",new IngressRequest.Identity("entry","caller"),new IngressRequest.Routing("scope","dest"),op);
         assertInstanceOf(ChannelOperation.SessionList.class,new CommandInterpreter(null,null,null).interpret("t","w","scope",req).operation());
+        // WeLink slash menu / @mention may append Unicode four-per-em space (U+2005).
+        var wsOp=new ChannelOperation.InputSubmit(null,ChannelOperation.Interpretation.COMMAND_AWARE,
+            List.of(new ContentPart.Text("p1","/workspaces\u2005")),null);
+        var wsReq=new IngressRequest("1","menu-ws",new IngressRequest.Identity("entry","caller"),new IngressRequest.Routing("scope","dest"),wsOp);
+        assertInstanceOf(ChannelOperation.WorkspaceList.class,new CommandInterpreter(null,null,null).interpret("t","w","scope",wsReq).operation());
     }
 
     @Test void unavailableWelinkExplainsMissingRuntimeWithoutRegisteringAnEntry() {
