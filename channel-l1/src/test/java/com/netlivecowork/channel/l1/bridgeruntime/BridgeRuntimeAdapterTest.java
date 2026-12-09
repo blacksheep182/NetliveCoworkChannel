@@ -12,6 +12,7 @@ import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import org.junit.jupiter.api.Test;
 
 final class BridgeRuntimeAdapterTest {
@@ -20,6 +21,7 @@ final class BridgeRuntimeAdapterTest {
         final List<Map.Entry<String, ObjectNode>> calls = new CopyOnWriteArrayList<>();
         volatile boolean running;
         BridgeRuntimeAdapterInstance owner;
+        final AtomicReference<CompletableFuture<JsonNode>> nextPushResponse = new AtomicReference<>();
 
         @Override
         public void start() {
@@ -53,6 +55,8 @@ final class BridgeRuntimeAdapterTest {
                 return CompletableFuture.completedFuture(Json.obj().put("state", "ready"));
             }
             if ("run.push".equals(method)) {
+                var response = nextPushResponse.getAndSet(null);
+                if (response != null) return response;
                 return CompletableFuture.completedFuture(Json.obj().put("ackedSeq", payload.path("seq").asLong()));
             }
             if ("outbound.emit".equals(method)) {
@@ -71,6 +75,15 @@ final class BridgeRuntimeAdapterTest {
                                  AtomicReference<IngressRequest> capturedReq,
                                  AtomicReference<String> storedSecret,
                                  AtomicReference<ResolvedDestination> resolvedDest) {
+        return stubHost(capturedIngress, capturedReq, storedSecret, resolvedDest, request ->
+            CompletableFuture.completedFuture(new ChannelResponse.Accepted(request.requestId(), "op-1", "task-1")));
+    }
+
+    private AdapterHost stubHost(AtomicReference<VerifiedIngress> capturedIngress,
+                                 AtomicReference<IngressRequest> capturedReq,
+                                 AtomicReference<String> storedSecret,
+                                 AtomicReference<ResolvedDestination> resolvedDest,
+                                 Function<IngressRequest, CompletionStage<ChannelResponse>> submit) {
         IngressPort ingress = new IngressPort() {
             @Override
             public CompletionStage<IngressResolution> resolve(VerifiedIngress input) {
@@ -86,8 +99,7 @@ final class BridgeRuntimeAdapterTest {
             @Override
             public CompletionStage<ChannelResponse> submit(String admissionRef, IngressRequest request) {
                 capturedReq.set(request);
-                return CompletableFuture.completedFuture(
-                    new ChannelResponse.Accepted(request.requestId(), "op-1", "task-1"));
+                return submit.apply(request);
             }
 
             @Override
@@ -137,6 +149,91 @@ final class BridgeRuntimeAdapterTest {
         };
         ConnectionEventSink events = e -> CompletableFuture.completedFuture(null);
         return new AdapterHost(ingress, events, secrets, state, destinations, files, dispositions);
+    }
+
+    @Test
+    void interleavedRepliesUseTheirOwnRunsAndRetryTerminalInPlace() {
+        FakeTransport transport = new FakeTransport();
+        CompletableFuture<ChannelResponse> secondAcceptance = new CompletableFuture<>();
+        CompletableFuture<Void> secondSubmitted = new CompletableFuture<>();
+        var host = stubHost(new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(),
+            new AtomicReference<>(), request -> {
+                if ("wl-second".equals(request.requestId())) {
+                    secondSubmitted.complete(null);
+                    return secondAcceptance;
+                }
+                return CompletableFuture.completedFuture(new ChannelResponse.Accepted(request.requestId(), "op-first", null));
+            });
+        var config = new AdapterInstanceConfig("t", "w", "welink-1", 1, 1L, 1L, "welink:welink-1",
+            Json.obj(), List.of());
+        var instance = new BridgeRuntimeAdapterInstance(config, host, ignored -> transport);
+        instance.activate().toCompletableFuture().join();
+        instance.handleProviderRequest("provider.runMessage", runInput("first"));
+        var second = CompletableFuture.supplyAsync(() -> instance.handleProviderRequest("provider.runMessage", runInput("second")));
+        secondSubmitted.orTimeout(5, TimeUnit.SECONDS).join();
+
+        var attempt = new DeliveryAttempt(1000);
+        var secondMessage = reply("op-second", "task-second", false);
+        try {
+            assertInstanceOf(DeliveryReceipt.Accepted.class,
+                instance.deliver(reply("op-first", "task-first", false), attempt).toCompletableFuture().join());
+            assertEquals("first", transport.calls.getFirst().getValue().path("runId").asText());
+            assertInstanceOf(DeliveryReceipt.Failed.class, instance.deliver(secondMessage, attempt).toCompletableFuture().join());
+        } finally {
+            secondAcceptance.complete(new ChannelResponse.Accepted("wl-second", "op-second", null));
+        }
+        second.orTimeout(5, TimeUnit.SECONDS).join();
+
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(secondMessage, attempt).toCompletableFuture().join());
+        var terminal = reply("op-first", "task-first", true);
+        transport.nextPushResponse.set(CompletableFuture.failedFuture(new IllegalStateException("IPC unavailable")));
+        assertInstanceOf(DeliveryReceipt.Failed.class, instance.deliver(terminal, attempt).toCompletableFuture().join());
+        var receipt = assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(terminal, attempt).toCompletableFuture().join());
+        assertTrue(receipt.receiptRef().startsWith("wl-run-first-"));
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(reply("op-second", "task-second", true), attempt).toCompletableFuture().join());
+
+        assertEquals(List.of("first", "second", "first", "first", "second"), transport.calls.stream()
+            .filter(call -> "run.push".equals(call.getKey()))
+            .map(call -> call.getValue().path("runId").asText()).toList());
+        assertTrue(transport.calls.stream().noneMatch(call -> "outbound.emit".equals(call.getKey())));
+    }
+
+    @Test
+    void sharedTaskWithoutAnOperationDoesNotChooseAnActiveRun() {
+        var transport = new FakeTransport();
+        var host = stubHost(new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(),
+            new AtomicReference<>(), request -> CompletableFuture.completedFuture(
+                new ChannelResponse.Accepted(request.requestId(), "op-" + request.requestId(), "shared-task")));
+        var config = new AdapterInstanceConfig("t", "w", "welink-1", 1, 1L, 1L, "welink:welink-1",
+            Json.obj(), List.of());
+        var instance = new BridgeRuntimeAdapterInstance(config, host, ignored -> transport);
+        instance.activate().toCompletableFuture().join();
+        instance.handleProviderRequest("provider.runMessage", runInput("first"));
+        instance.handleProviderRequest("provider.runMessage", runInput("second"));
+
+        var receipt = assertInstanceOf(DeliveryReceipt.Accepted.class,
+            instance.deliver(reply(null, "shared-task", false), new DeliveryAttempt(1000)).toCompletableFuture().join());
+        assertTrue(receipt.receiptRef().startsWith("wl-out-"));
+        assertTrue(transport.calls.stream().noneMatch(call -> "run.push".equals(call.getKey())));
+    }
+
+    private static ObjectNode runInput(String runId) {
+        var input = Json.obj().put("runId", runId).put("toolSessionId", "session").put("text", runId);
+        input.putObject("context").put("sendUserAccount", "alice");
+        return input;
+    }
+
+    private static ChannelDelivery reply(String operation, String task, boolean terminal) {
+        Instant now = Instant.now();
+        String flow = operation != null ? operation : task;
+        String id = flow + (terminal ? "-end" : "-text");
+        var packet = new EventPacket("1", id, terminal ? EventType.TASK_COMPLETED : EventType.MESSAGE_READY, now,
+            Correlation.of(flow), new PacketContext("t", "w", "target", operation, task),
+            new Producer(Layer.L2, "channel-l2"), new EventSource("resource", id), now, null,
+            terminal ? new EventPayload.TaskCompleted(1, List.of(), List.of())
+                : new EventPayload.MessageReady(new ChannelMessage("message", List.of(new ContentPart.Text("p", flow)), null)));
+        return new ChannelDelivery("1", id, packet, new ChannelDelivery.Routing("welink-1", "dest-1", 1L),
+            new ChannelDelivery.Presentation("CoWork"), List.of());
     }
 
     @Test

@@ -111,6 +111,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         final String businessMessageId;
         final String sendUserAccount;
         final AtomicLong seq = new AtomicLong(0);
+        volatile String operationRef;
         volatile String taskRef;
         volatile boolean emittedText;
         volatile boolean ended;
@@ -142,8 +143,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
     private final Map<String, CompletableFuture<AuthSession>> initialQrWaiters = new ConcurrentHashMap<>();
     private final Map<String, SessionRoute> sessionRoutes = new ConcurrentHashMap<>();
     private final Map<String, ActiveRun> runsById = new ConcurrentHashMap<>();
-    private final Map<String, ActiveRun> runsByTaskRef = new ConcurrentHashMap<>();
-    private final Map<String, ActiveRun> latestRunBySession = new ConcurrentHashMap<>();
+    private final Map<String, ActiveRun> runsByOperation = new ConcurrentHashMap<>();
     private final Map<String, PendingInteraction> pendingQuestions = new ConcurrentHashMap<>();
     private final Map<String, PendingInteraction> pendingPermissions = new ConcurrentHashMap<>();
     private final Map<String, String> workspaceLabels = new ConcurrentHashMap<>();
@@ -647,7 +647,6 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
 
         ActiveRun run = new ActiveRun(runId, toolSessionId, isGroup, businessMessageId, sendUserAccount);
         runsById.put(runId, run);
-        latestRunBySession.put(toolSessionId, run);
 
         try {
             IngressResolution resolution = host.ingress().resolve(verified).toCompletableFuture().join();
@@ -666,7 +665,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             ChannelResponse response = host.ingress().submit(resolution.admissionRef(), req).toCompletableFuture().join();
             return mapIngressResponse(run, response);
         } catch (RuntimeException e) {
-            runsById.remove(runId);
+            closeRun(run);
             Throwable cause = unwrap(e);
             String msg = cause.getMessage() == null ? "无法处理该消息" : cause.getMessage();
             return immediateText("处理失败：" + msg, isGroup ? businessMessageId : null,
@@ -676,29 +675,29 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
 
     private JsonNode mapIngressResponse(ActiveRun run, ChannelResponse response) {
         if (response instanceof ChannelResponse.Completed completed) {
-            runsById.remove(run.runId);
-            run.ended = true;
+            closeRun(run);
             String text = renderOperationResult(completed.result());
             return immediateText(text, run.group ? run.businessMessageId : null,
                 run.group ? run.sendUserAccount : null, run.group);
         }
         if (response instanceof ChannelResponse.Rejected rejected) {
-            runsById.remove(run.runId);
-            run.ended = true;
+            closeRun(run);
             String msg = rejected.error() == null ? "请求被拒绝" : rejected.error().message();
             return immediateText(msg, run.group ? run.businessMessageId : null,
                 run.group ? run.sendUserAccount : null, run.group);
         }
         if (response instanceof ChannelResponse.Accepted accepted) {
-            if (accepted.taskRef() != null && !accepted.taskRef().isBlank()) {
-                run.taskRef = accepted.taskRef();
-                runsByTaskRef.put(accepted.taskRef(), run);
+            synchronized (run) {
+                if (!run.ended) {
+                    runsByOperation.put(accepted.operationRef(), run);
+                    run.taskRef = accepted.taskRef();
+                    run.operationRef = accepted.operationRef();
+                }
             }
             return Json.obj();
         }
         // Unknown
-        runsById.remove(run.runId);
-        run.ended = true;
+        closeRun(run);
         return immediateText("消息已提交，状态待确认。", run.group ? run.businessMessageId : null,
             run.group ? run.sendUserAccount : null, run.group);
     }
@@ -824,7 +823,6 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         String toolSessionId = data.path("toolSessionId").asText("");
         if (!toolSessionId.isBlank()) {
             sessionRoutes.remove(toolSessionId);
-            latestRunBySession.remove(toolSessionId);
         }
         return Json.obj().put("applied", true);
     }
@@ -834,14 +832,19 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         if (runIds.isArray()) {
             for (JsonNode n : runIds) {
                 String runId = n.asText("");
-                ActiveRun run = runsById.remove(runId);
-                if (run != null) {
-                    run.ended = true;
-                    if (run.taskRef != null) runsByTaskRef.remove(run.taskRef);
-                }
+                ActiveRun run = runsById.get(runId);
+                if (run != null) closeRun(run);
             }
         }
         return Json.obj().put("applied", true);
+    }
+
+    private void closeRun(ActiveRun run) {
+        synchronized (run) {
+            run.ended = true;
+            runsById.remove(run.runId, run);
+            if (run.operationRef != null) runsByOperation.remove(run.operationRef, run);
+        }
     }
 
     // ---------------------------------------------------------------- DeliveryPort
@@ -863,21 +866,41 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         if (toolSessionId.isBlank()) {
             toolSessionId = "ses_" + dest.destinationRef();
         }
-        String taskRef = delivery.packet().context().taskRef();
-        ActiveRun run = taskRef != null ? runsByTaskRef.get(taskRef) : null;
-        if (run == null) {
-            ActiveRun candidate = latestRunBySession.get(toolSessionId);
-            ChannelDelivery.Notification notice = delivery.presentation().notification();
-            boolean forRequestReply = notice == null || "request_reply".equals(notice.origin());
-            if (candidate != null && !candidate.ended && forRequestReply) {
-                run = candidate;
-            }
+        ChannelDelivery.Notification notice = delivery.presentation().notification();
+        if (notice != null && !"request_reply".equals(notice.origin())) {
+            return deliverProactiveOutbound(delivery, toolSessionId, proto, attempt);
         }
-
-        if (run != null && !run.ended) {
+        String operationRef = delivery.packet().context().operationRef();
+        String taskRef = delivery.packet().context().taskRef();
+        ActiveRun run;
+        if (operationRef != null) {
+            run = runsByOperation.get(operationRef);
+            if (run == null && isIngressPending(toolSessionId)) {
+                // L2 can dispatch and enqueue a reply before submit returns its operationRef.
+                return CompletableFuture.completedFuture(new DeliveryReceipt.Failed(delivery.deliveryId(),
+                    ChannelErrorCode.UNAVAILABLE.error("Waiting for the WeLink request to be accepted")));
+            }
+            if (run == null) run = runsByOperation.get(operationRef);
+        } else {
+            run = taskRef != null ? findRunForTask(toolSessionId, taskRef) : null;
+        }
+        if (run != null && !run.ended && run.toolSessionId.equals(toolSessionId)) {
             return deliverIntoActiveRun(delivery, run, proto, attempt);
         }
         return deliverProactiveOutbound(delivery, toolSessionId, proto, attempt);
+    }
+
+    private ActiveRun findRunForTask(String toolSessionId, String taskRef) {
+        // Follow-ups can share a task; an ambiguous task reference cannot identify a request run.
+        List<ActiveRun> matches = runsById.values().stream()
+            .filter(run -> !run.ended && toolSessionId.equals(run.toolSessionId) && taskRef.equals(run.taskRef))
+            .limit(2).toList();
+        return matches.size() == 1 ? matches.getFirst() : null;
+    }
+
+    private boolean isIngressPending(String toolSessionId) {
+        return runsById.values().stream()
+            .anyMatch(run -> run.toolSessionId.equals(toolSessionId) && !run.ended && run.operationRef == null);
     }
 
     private CompletionStage<DeliveryReceipt> deliverIntoActiveRun(ChannelDelivery delivery, ActiveRun run,
@@ -885,6 +908,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         EventPayload payload = delivery.packet().payload();
         ArrayNode facts = Json.arr();
         ObjectNode endNode = null;
+        boolean includesText = false;
         String quoteId = run.group ? run.businessMessageId : null;
         String atUser = run.group ? run.sendUserAccount : null;
 
@@ -892,7 +916,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             String text = renderText(ready.message().content());
             if (!text.isBlank()) {
                 appendTextMessageFacts(facts, text, quoteId, atUser);
-                run.emittedText = true;
+                includesText = true;
             }
         } else if (payload instanceof EventPayload.TaskProgress progress) {
             if (progress.summary() != null && !progress.summary().isBlank()) {
@@ -909,7 +933,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             if (!run.emittedText && completed.completion() != null
                     && completed.completion().result() != null && !completed.completion().result().isBlank()) {
                 appendTextMessageFacts(facts, completed.completion().result(), quoteId, atUser);
-                run.emittedText = true;
+                includesText = true;
             }
             endNode = Json.obj().put("outcome", "completed");
         } else if (payload instanceof EventPayload.TaskFailed failed) {
@@ -936,15 +960,15 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         pushReq.set("facts", facts);
         if (endNode != null) {
             pushReq.set("end", endNode);
-            run.ended = true;
-            runsById.remove(run.runId);
-            latestRunBySession.remove(run.toolSessionId, run);
-            if (run.taskRef != null) runsByTaskRef.remove(run.taskRef);
         }
 
+        boolean terminal = endNode != null;
+        boolean sentText = includesText;
         return sidecar.request("run.push", pushReq, Math.max(attempt.timeoutMs(), 10_000))
             .handle((res, err) -> {
                 if (err == null) {
+                    if (sentText) run.emittedText = true;
+                    if (terminal) closeRun(run);
                     return (DeliveryReceipt) new DeliveryReceipt.Accepted(delivery.deliveryId(),
                         "wl-run-" + run.runId + "-" + pushReq.path("seq").asLong());
                 }
@@ -952,6 +976,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
                 if (cause instanceof BridgeRuntimeSidecarClient.SidecarRpcException sre
                         && "run_not_found".equals(sre.rpcCode())) {
                     // Run already closed (e.g. aborted); treat as accepted to avoid endless retries
+                    closeRun(run);
                     return new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-closed-" + run.runId);
                 }
                 return new DeliveryReceipt.Failed(delivery.deliveryId(),

@@ -30,8 +30,67 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class CompletionSubscriptionsTest {
+    @ParameterizedTest(name = "observed first={0}, same source={1}, newer terminal before replay={2}")
+    @CsvSource({"true,true,false", "true,false,false", "false,true,false", "false,false,false", "true,true,true"})
+    void completionStillClosesOriginalReplyWhenSubscriptionAndLiveEventsRace(
+        boolean observedFirst, boolean sameSourceId, boolean newerTerminalBeforeReplay) {
+        var test = new TestModule();
+        try (var db = test.db) {
+            test.createEntry();
+            var requests = test.module.requests();
+            var intake = test.module.intake();
+            var now = test.clock.instant();
+            var tenant = TestModule.TENANT;
+            var workspace = TestModule.WORKSPACE;
+            var entry = TestModule.ENTRY;
+            test.module.directory().upsertDestination(new DirectoryRepository.DestinationRow(
+                "reply-dest", tenant, workspace, entry, 1, "owner", "USER", "owner", "PERSONAL", 1, Json.obj()));
+            requests.saveInbox(new RequestRepository.InboxRow("key", tenant, workspace, entry, 1, "owner",
+                "request", "digest", "command", "operation", "flow", "input.submit", "{}",
+                RequestRepository.OperationStatus.DISPATCHED, null, 0, null, now, "USER", "owner", 1));
+            requests.saveReplyRelation(new RequestRepository.ReplyRelation("relation", "flow", "operation", tenant,
+                workspace, entry, "reply-dest", 1, "owner", null, false, "REQUEST", "ACTIVE"));
+            requests.ensureTask(tenant, workspace, "target-1", "flow", "operation", "backend-task");
+            var payload = new AgentEventPayload.TaskCompleted("backend-task", 11, List.of(), List.of());
+            var live = new VerifiedBackendEvent("live", new EventSource("resource-1", "live"), "operation",
+                "target-1", null, EventType.TASK_COMPLETED, now, null, payload);
+            var observed = sameSourceId ? live : new VerifiedBackendEvent("snapshot",
+                new EventSource("resource-1", "snapshot"), null, "target-1", null, EventType.TASK_COMPLETED,
+                now, null, payload);
+            var sameEntry = new HostSubscriptionDeliveries.Basis("svc", "sink", "same", 1,
+                observed.source().sourceEventId(), entry, "reply-dest", 1, "owner", "target-1", "permission", 1, 1);
+            try {
+                if (!observedFirst) assertTrue(intake.receiveEvent(live).toCompletableFuture().join().accepted());
+                assertTrue(intake.receiveCompletion(observed, sameEntry).accepted());
+                if (newerTerminalBeforeReplay) {
+                    var newer = new VerifiedBackendEvent("newer", new EventSource("resource-1", "newer"), "operation",
+                        "target-1", null, EventType.TASK_COMPLETED, now, null,
+                        new AgentEventPayload.TaskCompleted("backend-task", 12, List.of(), List.of()));
+                    assertTrue(intake.receiveEvent(newer).toCompletableFuture().join().accepted());
+                }
+                assertTrue(intake.receiveEvent(live).toCompletableFuture().join().accepted());
+                assertTrue(intake.receiveEvent(live).toCompletableFuture().join().accepted());
+                var deliveries = db.query("SELECT delivery_json FROM l2_outbox",
+                    row -> PacketJson.decDelivery(row.getString(1)));
+                assertEquals(1, deliveries.size());
+                var delivery = deliveries.getFirst();
+                assertEquals("reply-dest", delivery.routing().destinationRef());
+                assertEquals("request_reply", delivery.presentation().notification().origin());
+                assertEquals("operation", delivery.packet().context().operationRef());
+                if (sameSourceId) {
+                    String sourceId = newerTerminalBeforeReplay ? "newer" : "live";
+                    assertEquals(intake.events().find("resource-1", sourceId).packetId(), delivery.packet().packetId());
+                }
+            } finally {
+                test.module.close();
+            }
+        }
+    }
+
     @Test
     void persistsAndPollsOnceThenResumesFromAnExplicitNewHead(@TempDir Path tmp) throws InterruptedException {
         try (Db db = Db.file(tmp.resolve("completion.db"))) {

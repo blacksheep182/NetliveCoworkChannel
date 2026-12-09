@@ -87,21 +87,23 @@ public final class EventIntakeService implements ApplicationIntakePort {
         IntakeAck precheck = db.tx(connection -> {
             EventRepository.EventRow existing = events.find(event.source().resourceRef(),
                 event.source().sourceEventId());
-            if (existing != null) {
-                if (existing.payloadDigest().equals(digest)) {
-                    return IntakeAck.ok();
+            if (existing == null) {
+                if (events.insert(new EventRepository.EventRow(event.source().resourceRef(),
+                    event.source().sourceEventId(), event.backendEventRef(), digest,
+                    Json.write(PacketJson.enc(event)), null, null, EventRepository.EventState.PENDING_RELATION, null))) {
+                    return null;
                 }
-                events.markState(existing.resourceRef(), existing.sourceEventId(),
-                    EventRepository.EventState.QUARANTINED, existing.packetId(), existing.packetJson(),
-                    "同一来源事件 ID 出现不同内容，已隔离待核对");
-                return IntakeAck.rejected(ChannelError.of(
-                    ChannelErrorCode.REQUEST_CONFLICT, "source event ID was already received with different content"));
+                existing = events.find(event.source().resourceRef(), event.source().sourceEventId());
             }
-            boolean inserted = events.insert(new EventRepository.EventRow(event.source().resourceRef(),
-                event.source().sourceEventId(), event.backendEventRef(), digest,
-                Json.write(PacketJson.enc(event)), null, null,
-                EventRepository.EventState.PENDING_RELATION, null));
-            return inserted ? null : IntakeAck.ok();
+            if (existing.payloadDigest().equals(digest)) {
+                return existing.state() == EventRepository.EventState.PACKETIZED
+                    && event.type().terminalTaskStatus() != null ? null : IntakeAck.ok();
+            }
+            events.markState(existing.resourceRef(), existing.sourceEventId(),
+                EventRepository.EventState.QUARANTINED, existing.packetId(), existing.packetJson(),
+                "同一来源事件 ID 出现不同内容，已隔离待核对");
+            return IntakeAck.rejected(ChannelError.of(
+                ChannelErrorCode.REQUEST_CONFLICT, "source event ID was already received with different content"));
         });
         if (precheck != null) {
             return CompletableFuture.completedFuture(precheck);
@@ -109,10 +111,14 @@ public final class EventIntakeService implements ApplicationIntakePort {
         try {
             normalize(event, digest);
         } catch (RuntimeException e) {
+            if (event.type().terminalTaskStatus() != null) {
+                // Keep the original packet if scheduling a terminal reply needs a retry.
+                return CompletableFuture.completedFuture(IntakeAck.rejected(
+                    ChannelErrorCode.UNAVAILABLE.error("Completion reply could not be scheduled")));
+            }
             // 已持久保存待关联记录：确认接管，等待后续核对（不丢事件，也不提前宣称已投递）。
             events.markState(event.source().resourceRef(), event.source().sourceEventId(),
-                EventRepository.EventState.PENDING_RELATION, null, null,
-                sanitize(e.getMessage()));
+                EventRepository.EventState.PENDING_RELATION, null, null, sanitize(e.getMessage()));
         }
         return CompletableFuture.completedFuture(IntakeAck.ok());
     }
@@ -148,7 +154,7 @@ public final class EventIntakeService implements ApplicationIntakePort {
                 scheduleDeliveries(packet, target, target.tenantRef(), target.workspaceRef(), packet.context().taskRef(), basis);
                 return IntakeAck.ok();
             }
-            normalizeInTx(canonical, target, target.tenantRef(), target.workspaceRef(), new ArrayList<>(), basis);
+            normalizeInTx(canonical, digest, target, target.tenantRef(), target.workspaceRef(), new ArrayList<>(), basis);
             return IntakeAck.ok();
         });
     }
@@ -266,7 +272,7 @@ public final class EventIntakeService implements ApplicationIntakePort {
         String workspace = target.workspaceRef();
         // 跨层登记（L2 → L3）必须在本层事务提交之后执行：端口是异步契约，且两层不得共享事务。
         List<Runnable> afterCommit = new ArrayList<>();
-        Boolean normalized = db.tx(connection -> normalizeInTx(event, target, tenant, workspace, afterCommit, null));
+        Boolean normalized = db.tx(connection -> normalizeInTx(event, digest, target, tenant, workspace, afterCommit, null));
         if (Boolean.TRUE.equals(normalized)) {
             afterCommit.forEach(Runnable::run);
             return true;
@@ -274,15 +280,26 @@ public final class EventIntakeService implements ApplicationIntakePort {
         return false;
     }
 
-    private Boolean normalizeInTx(VerifiedBackendEvent event, DirectoryRepository.TargetRow target, String tenant,
+    private Boolean normalizeInTx(VerifiedBackendEvent event, String digest, DirectoryRepository.TargetRow target, String tenant,
                                   String workspace, List<Runnable> afterCommit, HostSubscriptionDeliveries.Basis observed) {
         // 只允许未完成规范化的状态进入：已 PACKETIZED/SKIPPED_STALE/QUARANTINED 的事件不得被
         // 二次规范化覆盖（否则会清空 packetId 并重复投递）。
         EventRepository.EventRow current = events.find(event.source().resourceRef(),
             event.source().sourceEventId());
-        if (current == null
-            || (current.state() != EventRepository.EventState.PENDING_RELATION
-                && current.state() != EventRepository.EventState.PACKETIZING)) {
+        if (current == null || !current.payloadDigest().equals(digest)) return false;
+        if (observed == null && current.state() == EventRepository.EventState.PACKETIZED
+            && event.type().terminalTaskStatus() != null) {
+            // The subscription may have packetized the same event before the live path received it.
+            var packet = PacketJson.decEvent(current.packetJson());
+            String taskRef = packet.context().taskRef();
+            if (taskRef == null || updateTask(event.type(), event.payload(), taskRef)
+                || hasSameTerminalRevision(taskRef, event)) {
+                scheduleDeliveries(packet, target, tenant, workspace, taskRef, null);
+            }
+            return false;
+        }
+        if (current.state() != EventRepository.EventState.PENDING_RELATION
+            && current.state() != EventRepository.EventState.PACKETIZING) {
             return false;
         }
         String targetRef = target.targetRef();
@@ -313,19 +330,12 @@ public final class EventIntakeService implements ApplicationIntakePort {
         if (payload == null) {
             return false;
         }
-        if (event.type().isTaskEvent() && taskRef != null
+        if (observed == null && event.type().isTaskEvent() && taskRef != null
             && !updateTask(event.type(), event.payload(), taskRef)) {
-            boolean alreadySameTerminal = observed != null && backendTaskId != null
-                && event.type().terminalTaskStatus() != null
-                && java.util.Optional.ofNullable(requests.taskByBackend(targetRef, backendTaskId))
-                    .map(t -> t.status() == event.type().terminalTaskStatus()).orElse(false);
-            if (!alreadySameTerminal) {
-                // 晚到旧状态：记录事件但不投递（INV-27）；保留已生成的规范包，不清空包身份。
-                events.markState(event.source().resourceRef(), event.source().sourceEventId(),
-                    EventRepository.EventState.SKIPPED_STALE, current.packetId(), current.packetJson(),
-                    "stale revision");
-                return false;
-            }
+            // The subscription projection must not consume the live event's task transition.
+            events.markState(event.source().resourceRef(), event.source().sourceEventId(),
+                EventRepository.EventState.SKIPPED_STALE, current.packetId(), current.packetJson(), "stale revision");
+            return false;
         }
 
         // 单 worker 领取规范化：并发（后台泵 + 周期 tick）不得为同一事件生成两个规范包与两份投递（INV-31）。
@@ -342,6 +352,12 @@ public final class EventIntakeService implements ApplicationIntakePort {
             EventRepository.EventState.PACKETIZED, packetId, Json.write(PacketJson.enc(packet)), null);
         scheduleDeliveries(packet, target, tenant, workspace, taskRef, observed);
         return true;
+    }
+
+    private boolean hasSameTerminalRevision(String taskRef, VerifiedBackendEvent event) {
+        RequestRepository.TaskRow task = requests.task(taskRef);
+        return task != null && task.status() == event.type().terminalTaskStatus()
+            && task.revision() == taskRevision(event.payload());
     }
 
     /** Recovery returns the same persisted EventPackets as active delivery, never another UI DTO. */
@@ -392,7 +408,11 @@ public final class EventIntakeService implements ApplicationIntakePort {
         if (status == null) {
             return true;
         }
-        long revision = switch (payload) {
+        return requests.updateTaskStatus(taskRef, status, taskRevision(payload));
+    }
+
+    private static long taskRevision(AgentEventPayload payload) {
+        return switch (payload) {
             case AgentEventPayload.TaskStarted value -> value.revision();
             case AgentEventPayload.TaskProgress value -> value.revision();
             case AgentEventPayload.TaskWaiting value -> value.revision();
@@ -401,7 +421,6 @@ public final class EventIntakeService implements ApplicationIntakePort {
             case AgentEventPayload.TaskCancelled value -> value.revision();
             default -> 0L;
         };
-        return requests.updateTaskStatus(taskRef, status, revision);
     }
 
     private EventPayload buildPayload(VerifiedBackendEvent event, String tenant, String workspace,
