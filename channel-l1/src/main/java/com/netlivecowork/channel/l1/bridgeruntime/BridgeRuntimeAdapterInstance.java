@@ -582,6 +582,10 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         arr.add(Json.obj().put("command", "/workspace").put("description", "按序号选择工作区，例如 /workspace 1"));
         arr.add(Json.obj().put("command", "/new").put("description", "在当前工作区新建一个 CoWork 会话"));
         arr.add(Json.obj().put("command", "/status").put("description", "查看当前会话绑定状态"));
+        arr.add(Json.obj().put("command", "/resume").put("description", "恢复当前中断的会话"));
+        arr.add(Json.obj().put("command", "/approve").put("description", "同意待处理的审批请求（多条时用 /approve #1）"));
+        arr.add(Json.obj().put("command", "/reject").put("description", "拒绝待处理的审批请求（多条时用 /reject #1）"));
+        arr.add(Json.obj().put("command", "/answer").put("description", "回答待处理的提问，例如 /answer 1 或 /answer 内容"));
         return out;
     }
 
