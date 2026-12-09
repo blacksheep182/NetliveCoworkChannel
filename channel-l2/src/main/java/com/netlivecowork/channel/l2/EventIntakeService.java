@@ -305,6 +305,12 @@ public final class EventIntakeService implements ApplicationIntakePort {
         String targetRef = target.targetRef();
         RequestRepository.InboxRow operation = event.operationRef() == null
             ? null : requests.inboxByOperation(event.operationRef());
+        if (observed == null && event.operationRef() != null && operation == null
+            && db.queryOne("SELECT 1 FROM l2_session_creations WHERE request_key=? AND response IS NULL",
+                row -> row.getInt(1), event.operationRef()) != null) {
+            // A newly discovered target can already have events while creation is still wiring its reply route.
+            return false;
+        }
         String flowId = operation != null ? operation.flowId() : null;
         String causationId = operation != null ? operation.packetId() : null;
         String taskRef = null;

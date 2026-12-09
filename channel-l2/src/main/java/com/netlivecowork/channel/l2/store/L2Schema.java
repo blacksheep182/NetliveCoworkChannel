@@ -155,7 +155,7 @@ public final class L2Schema {
           request_id TEXT NOT NULL, digest TEXT NOT NULL, scope_ref TEXT NOT NULL, workspace TEXT NOT NULL,
           prompt TEXT NOT NULL, revision BIGINT NOT NULL, subject_kind TEXT NOT NULL, subject_key TEXT NOT NULL,
           identity_revision BIGINT NOT NULL, destination TEXT NOT NULL, destination_revision BIGINT NOT NULL,
-          response TEXT, effective_owner TEXT, group_grant_ref TEXT, entry_generation BIGINT)
+          response TEXT, effective_owner TEXT, group_grant_ref TEXT, entry_generation BIGINT, next_lookup_at BIGINT)
         """,
         """
         CREATE TABLE IF NOT EXISTS l2_kv_store(
@@ -259,6 +259,7 @@ public final class L2Schema {
         ensureColumn(db, "l2_session_creations", "effective_owner", "TEXT");
         ensureColumn(db, "l2_session_creations", "group_grant_ref", "TEXT");
         ensureColumn(db, "l2_session_creations", "entry_generation", "INTEGER");
+        ensureColumn(db, "l2_session_creations", "next_lookup_at", "BIGINT");
     }
 
     private static void createInbox(Db db) {

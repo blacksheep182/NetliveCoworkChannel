@@ -5,16 +5,21 @@ import com.netlivecowork.channel.contract.adapter.EntryConfig;
 import com.netlivecowork.channel.contract.json.*;
 import com.netlivecowork.channel.infra.*;
 import com.netlivecowork.channel.l2.store.DirectoryRepository;
+import com.netlivecowork.channel.l2.store.EntryRepository;
 import com.netlivecowork.channel.l2.store.RequestRepository;
 import java.util.*;
 import java.util.concurrent.*;
 
 /** Durable pre-resource admission. A timeout only authorizes an original-key read. */
 final class SessionCreationService {
+    private record PendingLookup(String key, String entryRef, long epoch) {}
+
     private final Db db; private final java.time.Clock clock;private final DirectoryRepository directory; private final BackendDispatcher dispatcher;
     private final GrantService grants;private final RequestRepository requests;
-    SessionCreationService(Db db,java.time.Clock clock,DirectoryRepository directory,BackendDispatcher dispatcher,GrantService grants,RequestRepository requests) {
+    private final L2Settings settings;
+    SessionCreationService(Db db,java.time.Clock clock,DirectoryRepository directory,BackendDispatcher dispatcher,GrantService grants,RequestRepository requests,L2Settings settings) {
         this.db=db;this.clock=clock;this.directory=directory;this.dispatcher=dispatcher;this.grants=grants;this.requests=requests;
+        this.settings=settings;
     }
     String key(EntryConfig entry,String caller,String request) {
         return Digests.sha256(SubmitService.requestKey(entry,caller,request));
@@ -56,18 +61,41 @@ final class SessionCreationService {
             return db.update("""
                 INSERT INTO l2_session_creations(request_key,entry_ref,epoch,caller,request_id,digest,
                   scope_ref,workspace,prompt,revision,subject_kind,subject_key,identity_revision,destination,
-                  destination_revision,response,effective_owner,group_grant_ref,entry_generation)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,NULL,?)
+                  destination_revision,response,effective_owner,group_grant_ref,entry_generation,next_lookup_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,NULL,?,?)
                 ON CONFLICT DO NOTHING
                 """,key,entry.entryRef(),entry.accountBindingEpoch(),admission.callerRef(),request.requestId(),digest,
                 scope,create.sessionWorkspaceRef(),create.userPrompt(),create.expectedBindingRevision(),admission.identitySubjectKind(),admission.identitySubjectKey(),admission.identityBindingRevision(),replyTarget,destination.destinationRevision(),
-                admission.callerRef(),entryGeneration)==1;
+                admission.callerRef(),entryGeneration,settings.dispatchDeadline(clock.instant()).toEpochMilli())==1;
         });
         return run(entry,row(key),!send);
     }
     ChannelResponse lookup(EntryConfig entry,String caller,String request) {
         var row=row(key(entry,caller,request));return row==null?null:run(entry,row,true);
     }
+
+    int reconcileNext(EntryRepository entries) {
+        long now = clock.millis();
+        var pending = db.queryOne("""
+            SELECT c.request_key,c.entry_ref,c.epoch FROM l2_session_creations c
+            JOIN l2_entries e ON e.entry_ref=c.entry_ref AND e.account_binding_epoch=c.epoch
+            WHERE c.response IS NULL AND e.enabled=1 AND COALESCE(c.next_lookup_at,0)<=?
+            ORDER BY COALESCE(c.next_lookup_at,0),c.request_key LIMIT 1
+            """, r -> new PendingLookup(r.getString(1), r.getString(2), r.getLong(3)), now);
+        if (pending == null || db.update("""
+            UPDATE l2_session_creations SET next_lookup_at=?
+            WHERE request_key=? AND response IS NULL AND COALESCE(next_lookup_at,0)<=?
+            """, now + 5_000, pending.key(), now) != 1) return 0;
+        var entry = entries.find(pending.entryRef());
+        if (entry == null || !entry.enabled() || entry.accountBindingEpoch() != pending.epoch()) return 0;
+        try {
+            return run(entry, row(pending.key()), true) instanceof ChannelResponse.Unknown ? 0 : 1;
+        } catch (ChannelContractException ignored) {
+            // An expired or changed authority cannot confirm the original request.
+            return 0;
+        }
+    }
+
     private ChannelResponse run(EntryConfig entry,Row row,boolean lookupOnly) {
         identity(entry,row);
         String effectiveOwner=row.effectiveOwner()==null?row.caller():row.effectiveOwner();
@@ -121,6 +149,10 @@ final class SessionCreationService {
                 var rejected=new ChannelResponse.Rejected(row.request(),failure.toError());
                 db.update("UPDATE l2_session_creations SET response=? WHERE request_key=? AND response IS NULL",Json.write(PacketJson.enc(rejected)),row.key());
                 return rejected;
+            }
+            if (!lookupOnly) {
+                db.update("UPDATE l2_session_creations SET next_lookup_at=? WHERE request_key=? AND response IS NULL",
+                    clock.millis(), row.key());
             }
             return new ChannelResponse.Unknown(row.request(),row.key(),actual instanceof ChannelContractException failure?failure.toError():
                 ChannelErrorCode.OUTCOME_UNKNOWN.error("Query the original session creation request; do not send a new request"));

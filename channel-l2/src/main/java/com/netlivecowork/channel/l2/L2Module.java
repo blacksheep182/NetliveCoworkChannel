@@ -490,6 +490,7 @@ public final class L2Module implements AutoCloseable {
         actions += requests.requeueStaleDispatches(clock.instant().minus(Duration.ofMinutes(5)));
         actions += dispatcher.dispatchPending(settings.dispatchBatch());
         actions += dispatcher.reconcileUnknown(10);
+        actions += submit.reconcileCreation(entries);
         actions += outbox.deliverPending(settings.outboxBatch());
         actions += outbox.reconcileUnknown(10);
         actions += ownershipRefresh.pump();

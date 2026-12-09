@@ -32,6 +32,7 @@ import com.netlivecowork.channel.infra.Digests;
 import com.netlivecowork.channel.infra.Ids;
 import com.netlivecowork.channel.l2.store.DeliveryRepository;
 import com.netlivecowork.channel.l2.store.DirectoryRepository;
+import com.netlivecowork.channel.l2.store.EntryRepository;
 import com.netlivecowork.channel.l2.store.RequestRepository;
 import java.time.Clock;
 import java.util.HashSet;
@@ -74,7 +75,7 @@ public final class SubmitService {
         this.grants = grants;
         this.catalog = catalog;
         this.navigation = new NavigationService(db,directory,grants,dispatcher);
-        this.creation = new SessionCreationService(db,clock,directory,dispatcher,grants,requests);
+        this.creation = new SessionCreationService(db,clock,directory,dispatcher,grants,requests,settings);
     }
 
     /** 受理上下文：已校验归属的接入与 admission（admission 不代表业务授权通过，INV-08）。 */
@@ -160,6 +161,10 @@ public final class SubmitService {
     public ChannelResponse lookup(EntryConfig entry, String callerRef, long epoch, String requestId) {
         return grants.withEntryPermissions(entry.entryRef(), false,
             () -> lookupScoped(entry, callerRef, epoch, requestId));
+    }
+
+    int reconcileCreation(EntryRepository entries) {
+        return creation.reconcileNext(entries);
     }
 
     private ChannelResponse lookupScoped(EntryConfig entry, String callerRef, long epoch, String requestId) {

@@ -2,6 +2,8 @@ package com.netlivecowork.channel.l2;
 import static org.junit.jupiter.api.Assertions.*;
 import com.netlivecowork.channel.contract.*;
 import com.netlivecowork.channel.contract.json.*;
+import com.netlivecowork.channel.l2.store.DirectoryRepository;
+import com.netlivecowork.channel.l2.store.EventRepository;
 import java.util.*;
 import java.util.concurrent.*;
 import org.junit.jupiter.api.*;
@@ -52,6 +54,46 @@ class SessionCreationTest {
         var restored=(OperationResult.SessionCreate)assertInstanceOf(ChannelResponse.Completed.class,recovered).result();
         assertEquals("sws-other",restored.selection().sessionWorkspaceRef());assertNull(restored.selection().targetRef());
         assertEquals(List.of(false,true),t.backend.creationLookups);
+    }
+    @Test void tickRecoversOriginalCreationAndDeliversEarlyReplyToItsIngress() {
+        workspace();
+        var original = t.backend.creator;
+        t.backend.creator = lookup -> CompletableFuture.failedFuture(
+            new ChannelContractException(ChannelErrorCode.OUTCOME_UNKNOWN, "Receipt unavailable"));
+        var command = new ChannelOperation.InputSubmit(null, ChannelOperation.Interpretation.COMMAND_AWARE,
+            List.of(new ContentPart.Text("p", "/new First message")), null);
+        var unknown = assertInstanceOf(ChannelResponse.Unknown.class, call("lost-create", command));
+
+        // The catalog can discover the target before the creation receipt is reconciled.
+        t.module.directory().upsertTarget(new DirectoryRepository.TargetRow("created-target",
+            TestModule.TENANT, TestModule.WORKSPACE, null, "Created", List.of("text"),
+            TargetSummary.Availability.ONLINE, null, 1));
+        var reply = new VerifiedBackendEvent("be-first", new EventSource("created-resource", "first"),
+            unknown.operationRef(), "created-target", null, EventType.MESSAGE_READY, t.clock.instant(), null,
+            new AgentEventPayload.MessageReady(List.of(new NormalizedContentPart.Text(
+                "p", "First reply", ContentPart.Text.Format.PLAIN)), "reply-1", null));
+        var intake = t.module.intake();
+        assertTrue(intake.receiveEvent(reply).toCompletableFuture().join().accepted());
+        assertEquals(EventRepository.EventState.PENDING_RELATION, intake.events().find("created-resource", "first").state());
+
+        t.module.tick();
+        t.module.tick();
+        assertEquals(List.of(false, true), t.backend.creationLookups);
+        t.backend.creator = original;
+        t.clock.advanceMillis(5_000);
+        t.module.tick();
+        t.module.tick();
+        assertEquals(List.of(false, true, true), t.backend.creationLookups);
+        var deliveries = t.module.deliveries().list(null, 10);
+        assertEquals(1, deliveries.size());
+        assertEquals(resolution.routing().replyTargetRef(), deliveries.getFirst().destinationRef());
+        assertEquals(1, t.adapter.deliveries.size());
+        var delivered = assertInstanceOf(EventPayload.MessageReady.class,
+            t.adapter.deliveries.getFirst().packet().payload());
+        assertEquals("First reply", assertInstanceOf(ContentPart.Text.class, delivered.message().content().getFirst()).text());
+        assertEquals(EventRepository.EventState.PACKETIZED, intake.events().find("created-resource", "first").state());
+        assertInstanceOf(ChannelResponse.Completed.class,
+            t.module.ingress(TestModule.ENTRY).lookup(resolution.admissionRef(), "lost-create").toCompletableFuture().join());
     }
     @Test void consoleCommandUsesSelectedAuthorizedWorkspaceAndRejectsReusedRequestContent() {
         workspace();var op=new ChannelOperation.InputSubmit(null,ChannelOperation.Interpretation.COMMAND_AWARE,List.of(new ContentPart.Text("p","/new First message")),null);
