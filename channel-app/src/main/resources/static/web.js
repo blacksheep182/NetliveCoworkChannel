@@ -663,6 +663,7 @@
       state.online=false;state.failures++;
       const fallback=state.connecting?'连接失败，请检查网络和接入口后重试。':'连接中断，消息和草稿已保留。正在恢复…';
       connection(error.status===401?error.message:fallback,true);controls();
+      if(error.status===401){clearSavedAuth();if(!mobileShell)$('connection-dialog').showModal();}
       if(state.connecting||error.status===401||state.failures>=5)return;
     }
     if(generation===state.generation)state.timer=setTimeout(()=>poll(generation),Math.min(30000,2000*2**state.failures));
@@ -716,9 +717,25 @@
   }
   $('close-settings').addEventListener('click',()=>$('connection-dialog').close());
   $('toggle').addEventListener('click',()=>{const visible=$('token').type==='password';$('token').type=visible?'text':'password';$('toggle').textContent=visible?'隐藏':'显示';$('toggle').setAttribute('aria-label',visible?'隐藏页面令牌':'显示页面令牌');$('toggle').setAttribute('aria-pressed',String(visible));});
-  $('settings').addEventListener('submit',async event=>{
-    event.preventDefault();if(state.connecting||state.busy||state.pending)return;
-    const entry=$('entry').value.trim(),token=$('token').value;
+  const entryKind = new URLSearchParams(location.search).get('entryKind') === 'console' ? 'console' : 'chat';
+  const authStorageKey = 'channel-web-auth:' + entryKind;
+  function loadSavedAuth() {
+    try {
+      const raw = localStorage.getItem(authStorageKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return (parsed && typeof parsed.entry === 'string' && parsed.entry && typeof parsed.token === 'string' && parsed.token) ? parsed : null;
+    } catch (_) { return null; }
+  }
+  function saveAuth(entry, token) {
+    try { localStorage.setItem(authStorageKey, JSON.stringify({ entry, token })); } catch (_) {}
+  }
+  function clearSavedAuth() {
+    try { localStorage.removeItem(authStorageKey); } catch (_) {}
+  }
+  async function connectWith(entry, token) {
+    if(state.connecting||state.busy||state.pending)return;
+    $('entry').value=entry;$('token').value=token;
     if(!entry||!token){const field=!entry?$('entry'):$('token');field.setAttribute('aria-invalid','true');field.focus();connection('请填写接入口和页面令牌。',true);return;}
     $('entry').removeAttribute('aria-invalid');$('token').removeAttribute('aria-invalid');
     if(state.selected)conversation(state.selected).draft=$('text').value;
@@ -730,10 +747,16 @@
     try{
       await poll(generation);
       if(generation===state.generation&&state.online){
-        $('connection-dialog').close();await action(()=>catalog());
+        saveAuth(entry,token);
+        if($('connection-dialog')?.open)$('connection-dialog').close();
+        await action(()=>catalog());
         if(mobileShell)$(state.selected?'current':'catalog-title').focus({preventScroll:true});
       }
     }finally{if(generation===state.generation){state.connecting=false;controls();}}
+  }
+  $('settings').addEventListener('submit',async event=>{
+    event.preventDefault();
+    await connectWith($('entry').value.trim(),$('token').value);
   });
   document.addEventListener('visibilitychange',()=>{void flushNoticeReads();});
   new ResizeObserver(entries=>document.documentElement.style.setProperty('--composer-height',entries[0].contentRect.height+'px')).observe(document.querySelector('.composer-wrap'));
@@ -775,21 +798,25 @@
   const connectMatch = /^#channel-connect=([A-Za-z0-9_-]{43})$/.exec(location.hash || '');
   if (connectMatch) {
     const ticket = connectMatch[1];
-    const kind = new URLSearchParams(location.search).get('entryKind') === 'console' ? 'console' : 'chat';
     history.replaceState(null, '', location.pathname + location.search);
     connection('正在验证 CoWork 入口票据…');
-    fetch(`/web/managed-entries/${encodeURIComponent(kind)}/redeem`, {
+    fetch(`/web/managed-entries/${encodeURIComponent(entryKind)}/redeem`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket }),
     }).then(async r => {
       const data = await r.json();
       if (!r.ok || !data.entryRef || !data.token) throw new Error(data.error?.message || '入口票据无效或已过期，请从 CoWork 重新打开。');
-      $('entry').value = data.entryRef; $('token').value = data.token;
-      $('settings').requestSubmit();
+      saveAuth(data.entryRef, data.token);
+      await connectWith(data.entryRef, data.token);
     }).catch(err => {
       connection(err.message || '入口票据无效或已过期，请从 CoWork 重新打开。', true);
       if (!mobileShell) $('connection-dialog').showModal();
     });
-  } else if (!mobileShell) {
-    $('connection-dialog').showModal();
+  } else {
+    const saved = loadSavedAuth();
+    if (saved) {
+      void connectWith(saved.entry, saved.token);
+    } else if (!mobileShell) {
+      $('connection-dialog').showModal();
+    }
   }
 })();
