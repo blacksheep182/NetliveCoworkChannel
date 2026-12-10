@@ -263,42 +263,124 @@ public final class CommandInterpreter {
     }
 
     /**
-     * 单题文本兼容映射：选择题按 optionId / 序号 / 标签匹配；自由文本直接作为答案。
-     * 多题必须使用结构化提交，不做猜测性拆题（INV-59、INV-60）。
+     * 单题文本兼容映射：选择题按 optionId / 序号 / 标签匹配（多选题支持英文/中文逗号分隔）；
+     * 多题必须按显式题号整组提交（如 {@code 1:答案1; 2:答案2}），不做猜测性拆题（INV-47、INV-59、INV-60）。
      */
     private InteractionResponse.Answer textAnswer(InteractionPrompt prompt, String text) {
         if (!(prompt instanceof InteractionPrompt.Questions questions)) {
             throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
                 "this interaction is an approval; use /approve or /reject");
         }
-        if (questions.questions().size() != 1) {
-            throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,
-                "multi-question interactions require structured answers");
+        List<QuestionItem> items = questions.questions();
+        if (items.size() == 1) {
+            return new InteractionResponse.Answer(List.of(parseQuestionAnswer(items.get(0), text, 1)));
         }
-        QuestionItem item = questions.questions().get(0);
-        List<QuestionAnswer> answers = new ArrayList<>();
-        if (item.input() instanceof QuestionItem.Input.ChoiceInput choice) {
-            List<String> optionIds = new ArrayList<>();
-            for (int i = 0; i < choice.options().size(); i++) {
-                QuestionItem.ChoiceOption option = choice.options().get(i);
-                if (option.optionId().equals(text) || option.label().equals(text)
-                    || String.valueOf(i + 1).equals(text)) {
-                    optionIds.add(option.optionId());
-                }
+        java.util.Map<String, String> byQuestionId = new java.util.LinkedHashMap<>();
+        for (String segment : text.split("[;；]")) {
+            String trimmed = segment.trim();
+            if (trimmed.isEmpty()) continue;
+            int sep = indexOfColon(trimmed);
+            if (sep <= 0 || sep >= trimmed.length() - 1) {
+                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                    "多题回答请按「1:答案1; 2:答案2」格式逐题填写（禁止省略题号）");
             }
-            if (optionIds.isEmpty()) {
-                if (!choice.allowOther()) {
+            String key = trimmed.substring(0, sep).trim();
+            String value = trimmed.substring(sep + 1).trim();
+            QuestionItem matched = resolveQuestionKey(items, key);
+            if (matched == null) {
+                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                    "无效题号或题目标识：" + key + "（请使用 1~" + items.size() + "）");
+            }
+            if (byQuestionId.putIfAbsent(matched.questionId(), value) != null) {
+                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                    "题目重复作答：" + key);
+            }
+        }
+        List<QuestionAnswer> answers = new ArrayList<>();
+        for (int i = 0; i < items.size(); i++) {
+            QuestionItem item = items.get(i);
+            String value = byQuestionId.get(item.questionId());
+            if (value == null || value.isBlank()) {
+                if (item.required()) {
+                    throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                        "请补全第 " + (i + 1) + " 题答案（格式：1:答案1; 2:答案2）");
+                }
+                continue;
+            }
+            answers.add(parseQuestionAnswer(item, value, i + 1));
+        }
+        return new InteractionResponse.Answer(answers);
+    }
+
+    private static int indexOfColon(String value) {
+        int ascii = value.indexOf(':');
+        int full = value.indexOf('：');
+        if (ascii < 0) return full;
+        if (full < 0) return ascii;
+        return Math.min(ascii, full);
+    }
+
+    private static QuestionItem resolveQuestionKey(List<QuestionItem> items, String key) {
+        if (key.matches("[0-9]+")) {
+            int idx = Integer.parseInt(key);
+            return (idx >= 1 && idx <= items.size()) ? items.get(idx - 1) : null;
+        }
+        for (QuestionItem item : items) {
+            if (item.questionId().equals(key)) return item;
+        }
+        return null;
+    }
+
+    private static QuestionAnswer parseQuestionAnswer(QuestionItem item, String raw, int index) {
+        String text = raw == null ? "" : raw.trim();
+        if (text.isEmpty()) {
+            throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                "第 " + index + " 题答案不能为空");
+        }
+        if (item.input() instanceof QuestionItem.Input.ChoiceInput choice) {
+            String exact = matchChoiceOption(choice, text);
+            if (exact != null) {
+                return new QuestionAnswer.ChoiceAnswer(item.questionId(), List.of(exact), null);
+            }
+            if (choice.multiple()) {
+                java.util.LinkedHashSet<String> optionIds = new java.util.LinkedHashSet<>();
+                List<String> otherTexts = new ArrayList<>();
+                for (String part : text.split("[,，]")) {
+                    String token = part.trim();
+                    if (token.isEmpty()) continue;
+                    String matched = matchChoiceOption(choice, token);
+                    if (matched != null) optionIds.add(matched);
+                    else otherTexts.add(token);
+                }
+                if (!otherTexts.isEmpty() && !choice.allowOther()) {
                     throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
                         "answer does not match any option id, index or label");
                 }
-                answers.add(new QuestionAnswer.ChoiceAnswer(item.questionId(), List.of(), text));
-            } else {
-                answers.add(new QuestionAnswer.ChoiceAnswer(item.questionId(), optionIds, null));
+                String other = otherTexts.isEmpty() ? null : String.join(", ", otherTexts);
+                if (optionIds.isEmpty() && other == null) {
+                    throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                        "answer does not match any option id, index or label");
+                }
+                return new QuestionAnswer.ChoiceAnswer(item.questionId(), List.copyOf(optionIds), other);
             }
-        } else {
-            answers.add(new QuestionAnswer.TextAnswer(item.questionId(),
-                List.of(new ContentPart.Text("a1", text))));
+            if (!choice.allowOther()) {
+                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                    "answer does not match any option id, index or label");
+            }
+            return new QuestionAnswer.ChoiceAnswer(item.questionId(), List.of(), text);
         }
-        return new InteractionResponse.Answer(answers);
+        return new QuestionAnswer.TextAnswer(item.questionId(),
+            List.of(new ContentPart.Text("a" + index, text)));
+    }
+
+    private static String matchChoiceOption(QuestionItem.Input.ChoiceInput choice, String token) {
+        for (int i = 0; i < choice.options().size(); i++) {
+            QuestionItem.ChoiceOption option = choice.options().get(i);
+            if (option.optionId().equals(token) || option.label().equals(token)
+                || String.valueOf(i + 1).equals(token)) {
+                return option.optionId();
+            }
+        }
+        return null;
     }
 }

@@ -259,8 +259,9 @@ public final class PacketJson {
             Json.optText(node, "targetRef"), Json.reqLong(node, "revision"));
     }
     private static SessionWorkspace decWorkspace(JsonNode node) {
-        Json.onlyFields(node, "sessionWorkspaceRef", "label", "canCreate");
-        return new SessionWorkspace(Json.text(node, "sessionWorkspaceRef"), Json.text(node, "label"), node.path("canCreate").asBoolean(false));
+        Json.onlyFields(node, "sessionWorkspaceRef", "label", "canCreate", "location");
+        return new SessionWorkspace(Json.text(node, "sessionWorkspaceRef"), Json.text(node, "label"),
+            node.path("canCreate").asBoolean(false), Json.optText(node, "location"));
     }
 
     public static ObjectNode enc(SessionSummary summary) {
@@ -312,8 +313,9 @@ public final class PacketJson {
     private static EventPayload.TaskCompletion completion(JsonNode node) {
         if (!node.has("completion")) return null;
         JsonNode value = Json.obj(node, "completion");
-        Json.onlyFields(value, "query", "result");
-        return new EventPayload.TaskCompletion(Json.optText(value, "query"), Json.optText(value, "result"));
+        Json.onlyFields(value, "query", "result", "taskScope");
+        return new EventPayload.TaskCompletion(Json.optText(value, "query"), Json.optText(value, "result"),
+            Json.optText(value, "taskScope"));
     }
 
     // ---- delivery --------------------------------------------------------------------

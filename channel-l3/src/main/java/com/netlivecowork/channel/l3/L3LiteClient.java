@@ -6,6 +6,7 @@ import com.netlivecowork.channel.contract.AgentEvent;
 import com.netlivecowork.channel.contract.ChannelContractException;
 import com.netlivecowork.channel.contract.ChannelErrorCode;
 import com.netlivecowork.channel.contract.SessionCreation;
+import com.netlivecowork.channel.contract.TrustedCall;
 import com.netlivecowork.channel.contract.json.Json;
 import com.netlivecowork.channel.contract.json.PacketJson;
 import com.netlivecowork.channel.infra.Db;
@@ -14,6 +15,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -46,8 +48,17 @@ public final class L3LiteClient {
         String title,
         String status,
         long revision,
-        String workspaceLabel
-    ) {}
+        String workspaceLabel,
+        String sessionWorkspaceId
+    ) {
+        public SessionSummaryDetail(
+            String backendId, String tenantId, String workspaceId, String sessionId, long resourceEpoch,
+            String ownerIssuer, String ownerSubject, String title, String status, long revision, String workspaceLabel
+        ) {
+            this(backendId, tenantId, workspaceId, sessionId, resourceEpoch, ownerIssuer, ownerSubject,
+                title, status, revision, workspaceLabel, null);
+        }
+    }
 
     public record AllowedResources(
         String backendId,
@@ -71,7 +82,11 @@ public final class L3LiteClient {
         boolean sessionResume,
         boolean eventsPaginated,
         boolean receiptsLookup
-    ) {}
+    ) {
+        public boolean isCloudMultiUser() {
+            return "cloud-multi-user".equals(deploymentMode);
+        }
+    }
 
     public record SessionDetail(
         String backendId,
@@ -184,14 +199,15 @@ public final class L3LiteClient {
     }
 
     public Capabilities parseCapabilities(JsonNode body) {
+        String mode = Json.text(body, "deployment_mode");
         if (!"personal-text-lite-v2".equals(Json.text(body, "profile"))
-                || !"local-single-user".equals(Json.text(body, "deployment_mode"))) {
-            throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Backend does not support single-user local L3-lite");
+                || (!"local-single-user".equals(mode) && !"cloud-multi-user".equals(mode))) {
+            throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Backend does not support L3-lite");
         }
         JsonNode ops = Json.obj(body, "operations");
         return new Capabilities(
             Json.text(body, "backend_id"),
-            Json.text(body, "deployment_mode"),
+            mode,
             ops.path("session_read").asBoolean(false),
             ops.path("session_create").asBoolean(false),
             ops.path("message_submit").asBoolean(false),
@@ -202,15 +218,63 @@ public final class L3LiteClient {
         );
     }
 
+    boolean isCloudLite(BackendService service) {
+        if (service == null) return false;
+        var reg = identities.registration(service.serviceRef());
+        return reg != null && "w3-cloud-lite".equals(reg.adapterId());
+    }
+
+    Map<String, String> liteHeaders(BackendService service, TrustedCall call, String action, String method,
+                                    String pathWithoutQuery, long resourceEpoch, String sessionId, JsonNode body) {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("X-Channel-Features", LITE_FEATURE);
+        if (resourceEpoch > 0) {
+            headers.put("X-Expected-Resource-Epoch", Long.toString(resourceEpoch));
+        }
+        if (body != null) {
+            headers.put("Content-Type", "application/json");
+        }
+        if (isCloudLite(service)) {
+            var reg = identities.registration(service.serviceRef());
+            if (reg == null || call == null || call.principalRef() == null || call.principalRef().isBlank()) {
+                throw new ChannelContractException(ChannelErrorCode.AUTH_REQUIRED, "Cloud user delegation is required");
+            }
+            long bindEpoch = resourceEpoch > 0 ? resourceEpoch : 1L;
+            var binding = new BackendCallBinding(
+                reg.backendId(), reg.clientId(), reg.tenantId(), reg.workspaceId(),
+                sessionId, bindEpoch, action, method, pathWithoutQuery,
+                ProtocolJson.digest(body == null ? Json.obj() : body), null
+            );
+            var delegation = identities.obtain(call, binding);
+            if (delegation == null || delegation.protectedProof() == null || delegation.protectedProof().isBlank()) {
+                throw new ChannelContractException(ChannelErrorCode.AUTH_REQUIRED, "Cloud user delegation is unavailable");
+            }
+            headers.put("X-Channel-Delegation", delegation.protectedProof());
+        }
+        return headers;
+    }
+
+    private TrustedCall ownerCallForTarget(BackendService service, TargetRegistration target, TrustedCall explicit) {
+        if (explicit != null) return explicit;
+        if (target == null || target.ownerPrincipalRef() == null || target.ownerPrincipalRef().isBlank()) return null;
+        return new TrustedCall(service.tenantRef(), service.workspaceRef(), "l3-lite", target.ownerPrincipalRef(),
+            null, 0, Instant.now().plusSeconds(45));
+    }
+
     /** Lists Host-allowed sessions and workspaces exposed by L3-lite GET /sessions. */
     public AllowedResources listAllowed(BackendService service) throws IOException, InterruptedException {
-        return listAllowed(service, false);
+        return listAllowed(service, false, null);
     }
 
     public AllowedResources listAllowed(BackendService service, boolean includeDetails) throws IOException, InterruptedException {
-        String path = BackendProtocol.PREFIX + "/sessions" + (includeDetails ? "?include_details=true" : "");
+        return listAllowed(service, includeDetails, null);
+    }
+
+    public AllowedResources listAllowed(BackendService service, boolean includeDetails, TrustedCall call) throws IOException, InterruptedException {
+        String basePath = BackendProtocol.PREFIX + "/sessions";
+        String path = basePath + (includeDetails ? "?include_details=true" : "");
         var reply = transport.exchange(service, "GET", path, null,
-            Map.of("X-Channel-Features", LITE_FEATURE));
+            liteHeaders(service, call, "session.catalog", "GET", basePath, 0L, null, null));
         if (reply.status() == 401 || reply.status() == 403) {
             throw new ChannelContractException(ChannelErrorCode.AUTH_REQUIRED, "Host rejected L3-lite session list");
         }
@@ -262,7 +326,8 @@ public final class L3LiteClient {
                     d.path("title").asText(Json.text(d, "session_id")),
                     d.path("status").asText("idle"),
                     Math.max(1L, d.path("revision").asLong(1L)),
-                    d.path("workspace_label").asText("未指定工作空间")
+                    d.path("workspace_label").asText("未指定工作空间"),
+                    Json.optText(d, "session_workspace_id")
                 ));
             }
             details = List.copyOf(details);
@@ -273,15 +338,19 @@ public final class L3LiteClient {
     /** Replaces /facts ownership/identity/epoch check with L3-lite session detail contract. */
     public SessionDetail sessionDetail(BackendService service, TargetRegistration target)
             throws IOException, InterruptedException {
+        return sessionDetail(service, target, null);
+    }
+
+    public SessionDetail sessionDetail(BackendService service, TargetRegistration target, TrustedCall call)
+            throws IOException, InterruptedException {
         var reg = identities.registration(service.serviceRef());
         if (reg == null) {
             throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Backend identity registration is unavailable");
         }
         String path = BackendProtocol.PREFIX + "/sessions/" + encode(target.sessionId());
-        var reply = transport.exchange(service, "GET", path, null, Map.of(
-            "X-Channel-Features", LITE_FEATURE,
-            "X-Expected-Resource-Epoch", Long.toString(target.resourceEpoch())
-        ));
+        var reply = transport.exchange(service, "GET", path, null,
+            liteHeaders(service, ownerCallForTarget(service, target, call), "session.read", "GET", path,
+                target.resourceEpoch(), target.sessionId(), null));
         if (reply.status() == 403) {
             throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Host allowlist denied session read");
         }
@@ -347,22 +416,33 @@ public final class L3LiteClient {
 
     JsonNode interactionSnapshot(BackendService service, TargetRegistration target)
             throws IOException, InterruptedException {
-        return requireOk(transport.exchange(service, "GET",
-            BackendProtocol.sessionPath(target.sessionId()) + "/interactions", null,
-            interactionHeaders(target.resourceEpoch())), "L3-lite interaction snapshot failed");
+        return interactionSnapshot(service, target, null);
+    }
+
+    JsonNode interactionSnapshot(BackendService service, TargetRegistration target, TrustedCall call)
+            throws IOException, InterruptedException {
+        String path = BackendProtocol.sessionPath(target.sessionId()) + "/interactions";
+        return requireOk(transport.exchange(service, "GET", path, null,
+            liteHeaders(service, ownerCallForTarget(service, target, call), "interaction.read", "GET", path,
+                target.resourceEpoch(), target.sessionId(), null)), "L3-lite interaction snapshot failed");
     }
 
     JsonNode messageHistory(BackendService service, TargetRegistration target, int limit, String before)
             throws IOException, InterruptedException {
-        StringBuilder path = new StringBuilder(BackendProtocol.sessionPath(target.sessionId()))
-            .append("/history?messages_only=true&limit=").append(limit);
+        return messageHistory(service, target, limit, before, null);
+    }
+
+    JsonNode messageHistory(BackendService service, TargetRegistration target, int limit, String before, TrustedCall call)
+            throws IOException, InterruptedException {
+        String basePath = BackendProtocol.sessionPath(target.sessionId()) + "/history";
+        StringBuilder path = new StringBuilder(basePath)
+            .append("?messages_only=true&limit=").append(limit);
         if (before != null && !before.isBlank()) {
             path.append("&before=").append(encode(before));
         }
-        var reply = transport.exchange(service, "GET", path.toString(), null, Map.of(
-            "X-Channel-Features", LITE_FEATURE,
-            "X-Expected-Resource-Epoch", Long.toString(target.resourceEpoch())
-        ));
+        var reply = transport.exchange(service, "GET", path.toString(), null,
+            liteHeaders(service, ownerCallForTarget(service, target, call), "history.read", "GET", basePath,
+                target.resourceEpoch(), target.sessionId(), null));
         if (!reply.success()) {
             throw new ChannelContractException(PythonBackendClient.statusCode(reply.status()),
                 "History query was rejected by the backend (HTTP " + reply.status() + ")");
@@ -374,17 +454,21 @@ public final class L3LiteClient {
     public ReceiptLookup lookupReceipt(BackendService service, String requestKey, String action,
                                        String principal, String sessionId, long resourceEpoch)
             throws IOException, InterruptedException {
-        StringBuilder path = new StringBuilder(BackendProtocol.PREFIX)
-            .append("/receipts/").append(encode(requestKey))
+        return lookupReceipt(service, requestKey, action, principal, sessionId, resourceEpoch, null);
+    }
+
+    public ReceiptLookup lookupReceipt(BackendService service, String requestKey, String action,
+                                       String principal, String sessionId, long resourceEpoch, TrustedCall call)
+            throws IOException, InterruptedException {
+        String basePath = BackendProtocol.PREFIX + "/receipts/" + encode(requestKey);
+        StringBuilder path = new StringBuilder(basePath)
             .append("?action=").append(encode(action))
             .append("&principal=").append(encode(principal));
         if (sessionId != null && !sessionId.isBlank()) {
             path.append("&session_id=").append(encode(sessionId));
         }
-        var reply = transport.exchange(service, "GET", path.toString(), null, Map.of(
-            "X-Channel-Features", LITE_FEATURE,
-            "X-Expected-Resource-Epoch", Long.toString(resourceEpoch)
-        ));
+        var reply = transport.exchange(service, "GET", path.toString(), null,
+            liteHeaders(service, call, "receipt.lookup", "GET", basePath, resourceEpoch, sessionId, null));
         if (reply.status() == 409) {
             throw new ChannelContractException(ChannelErrorCode.REQUEST_CONFLICT, "Receipt context conflict");
         }
@@ -400,12 +484,18 @@ public final class L3LiteClient {
     com.netlivecowork.channel.contract.CompletionEventPage readCompletionEvents(
             BackendService service, TargetRegistration target, String cursor)
             throws IOException, InterruptedException {
-        String path = BackendProtocol.PREFIX + "/sessions/" + encode(target.sessionId())
-            + "/events?completion_only=true&limit=100&after=" + (cursor == null ? "head" : encode(cursor));
-        var reply = transport.exchange(service, "GET", path, null, Map.of(
-            "X-Channel-Features", LITE_FEATURE,
-            "X-Expected-Resource-Epoch", Long.toString(target.resourceEpoch())
-        ));
+        return readCompletionEvents(service, target, cursor, null);
+    }
+
+    com.netlivecowork.channel.contract.CompletionEventPage readCompletionEvents(
+            BackendService service, TargetRegistration target, String cursor, TrustedCall call)
+            throws IOException, InterruptedException {
+        String basePath = BackendProtocol.PREFIX + "/sessions/" + encode(target.sessionId()) + "/events";
+        String path = basePath + "?completion_only=true&include_task_scope=true&limit=100&after="
+            + (cursor == null ? "head" : encode(cursor));
+        var reply = transport.exchange(service, "GET", path, null,
+            liteHeaders(service, ownerCallForTarget(service, target, call), "events.read", "GET", basePath,
+                target.resourceEpoch(), target.sessionId(), null));
         if (reply.status() == 410 && cursor != null)
             return new com.netlivecowork.channel.contract.CompletionEventPage(cursor, List.of(), true);
         if (reply.status() == 403 || reply.status() == 404 || reply.status() == 409)
@@ -432,10 +522,11 @@ public final class L3LiteClient {
             var event = BackendEventCodec.decodeSnapshot(Json.write(wire));
             if (event.eventType().terminalTaskStatus() == null)
                 throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Unexpected completion event type");
-            verified.add(ingest.acceptSnapshot(target, event, Json.write(wire)));
+            verified.add(ingest.verifyPulledEvent(target, event));
             previous = position;
         }
-        return new com.netlivecowork.channel.contract.CompletionEventPage(nextCursor, verified, false);
+        return new com.netlivecowork.channel.contract.CompletionEventPage(nextCursor, verified, false,
+            body.path("has_more").asBoolean(false));
     }
 
     /** Bounded paginated event pull compatible with single-frame WSS connector forwarding. */
@@ -443,12 +534,11 @@ public final class L3LiteClient {
                                           int limit, boolean hasActiveSubscription)
             throws IOException, InterruptedException {
         var cursorState = cursors.load(service.serviceRef(), target.sessionId(), target.resourceEpoch());
-        String path = BackendProtocol.PREFIX + "/sessions/" + encode(target.sessionId())
-            + "/events?after=" + encode(cursorState.committedCursor()) + "&limit=" + Math.max(1, Math.min(limit, 200));
-        var reply = transport.exchange(service, "GET", path, null, Map.of(
-            "X-Channel-Features", LITE_FEATURE,
-            "X-Expected-Resource-Epoch", Long.toString(target.resourceEpoch())
-        ));
+        String basePath = BackendProtocol.PREFIX + "/sessions/" + encode(target.sessionId()) + "/events";
+        String path = basePath + "?after=" + encode(cursorState.committedCursor()) + "&limit=" + Math.max(1, Math.min(limit, 200));
+        var reply = transport.exchange(service, "GET", path, null,
+            liteHeaders(service, ownerCallForTarget(service, target, null), "events.read", "GET", basePath,
+                target.resourceEpoch(), target.sessionId(), null));
         if (reply.status() == 410) {
             // CURSOR_EXPIRED: record gap and enter calibration WITHOUT jumping cursor to head!
             cursors.markGap(service.serviceRef(), target.sessionId(), target.resourceEpoch(),

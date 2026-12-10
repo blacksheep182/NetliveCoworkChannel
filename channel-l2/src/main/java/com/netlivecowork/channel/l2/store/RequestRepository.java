@@ -3,6 +3,8 @@ package com.netlivecowork.channel.l2.store;
 import com.netlivecowork.channel.contract.ChannelContractException;
 import com.netlivecowork.channel.contract.ChannelErrorCode;
 import com.netlivecowork.channel.contract.TaskStatus;
+import com.netlivecowork.channel.contract.VerifiedIngress;
+import com.netlivecowork.channel.contract.adapter.EntryConfig;
 import com.netlivecowork.channel.infra.Db;
 import java.time.Clock;
 import java.time.Instant;
@@ -62,14 +64,22 @@ public final class RequestRepository {
     }
 
     public void saveInbox(InboxRow row) {
-        db.update("""
+        insertInbox(row, false);
+    }
+
+    public boolean trySaveInbox(InboxRow row) {
+        return insertInbox(row, true) == 1;
+    }
+
+    private int insertInbox(InboxRow row, boolean allowReplay) {
+        return db.update("""
             INSERT INTO l2_inbox_operations(dedupe_key, tenant_ref, workspace_ref, entry_ref,
               account_binding_epoch, caller_ref, request_id, request_digest, packet_id, operation_ref,
               flow_id, command_type, command_json, status, response_json, dispatch_attempts,
               next_dispatch_at, created_at, identity_subject_kind, identity_subject_key,
               identity_binding_revision, updated_at)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """,
+            """ + (allowReplay ? " ON CONFLICT(dedupe_key) DO NOTHING" : ""),
             db.storageKey(row.dedupeKey()), row.tenantRef(), row.workspaceRef(), row.entryRef(), row.accountBindingEpoch(),
             row.callerRef(), row.requestId(), row.requestDigest(), row.packetId(), row.operationRef(),
             row.flowId(), row.commandType(), row.commandJson(), row.status().name(), row.responseJson(),
@@ -89,20 +99,79 @@ public final class RequestRepository {
 
     /** 派发退避：确定未发送时保留待派发记录，按退避重试直至期限（l3-routing-and-recovery.md §5）。 */
     public void scheduleDispatch(String operationRef, int attempts, Instant nextAttemptAt) {
-        db.update("""
-            UPDATE l2_inbox_operations SET status='PENDING_DISPATCH', dispatch_attempts=?, next_dispatch_at=?,
-              updated_at=? WHERE operation_ref=?
-            """, attempts, nextAttemptAt == null ? null : nextAttemptAt.toString(),
-            clock.instant().toString(), operationRef);
+        db.tx(c -> {
+            int updated = db.update("""
+                UPDATE l2_inbox_operations SET status='PENDING_DISPATCH', dispatch_attempts=?, next_dispatch_at=?,
+                  updated_at=? WHERE operation_ref=? AND status='DISPATCHING'
+                """, attempts, nextAttemptAt == null ? null : nextAttemptAt.toString(),
+                clock.instant().toString(), operationRef);
+            if (updated == 1) setWelinkWriteStarted(operationRef, false);
+            return null;
+        });
+    }
+
+    public boolean markWelinkWriteStarted(String operationRef) {
+        return db.tx(c -> {
+            if (db.update("""
+                UPDATE l2_inbox_operations SET updated_at=? WHERE operation_ref=? AND status='DISPATCHING'
+                  AND EXISTS (
+                    SELECT 1 FROM l2_welink_group_operations g WHERE g.operation_ref=l2_inbox_operations.operation_ref
+                      AND (g.queue_position IS NULL OR g.wait_until>?)
+                  )
+                  AND NOT EXISTS (SELECT 1 FROM l2_welink_group_runs run
+                    WHERE run.operation_ref=l2_inbox_operations.operation_ref AND run.closed=1)
+                """, clock.instant().toString(), operationRef, clock.millis()) != 1) return false;
+            setWelinkWriteStarted(operationRef, true);
+            return true;
+        });
+    }
+
+    private void setWelinkWriteStarted(String operationRef, boolean started) {
+        db.update("UPDATE l2_welink_group_operations SET dispatch_started=? WHERE operation_ref=?",
+            started ? 1 : 0, operationRef);
     }
 
     public List<InboxRow> pendingDispatch(int limit) {
         return db.query("""
             SELECT * FROM l2_inbox_operations
             WHERE status='PENDING_DISPATCH' AND (next_dispatch_at IS NULL OR next_dispatch_at<=?)
-            ORDER BY created_at LIMIT ?
-            """, this::mapInbox, clock.instant().toString(), limit);
+            """ + GROUP_FIFO + " ORDER BY created_at LIMIT ?", this::mapInbox, clock.instant().toString(), clock.millis(), limit);
     }
+
+    public void registerWelinkRun(EntryConfig entry, String admission, String sender, VerifiedIngress.WeLinkRun run) {
+        db.update("""
+            INSERT INTO l2_welink_group_runs(admission_ref,entry_ref,account_epoch,run_id,tool_session_id,message_id,sender_account)
+            VALUES(?,?,?,?,?,?,?)
+            """, admission, entry.entryRef(), entry.accountBindingEpoch(), run.runId(), run.toolSessionId(), run.messageId(), sender);
+    }
+
+    public void linkWelinkRun(String admission, String operation) {
+        db.update("UPDATE l2_welink_group_runs SET operation_ref=? WHERE admission_ref=? AND operation_ref IS NULL", operation, admission);
+    }
+
+    public void closeWelinkRun(EntryConfig entry, String runId, String toolSessionId) {
+        db.update("""
+            UPDATE l2_welink_group_runs SET closed=1 WHERE entry_ref=? AND account_epoch=? AND run_id=? AND tool_session_id=?
+            """, entry.entryRef(), entry.accountBindingEpoch(), runId, toolSessionId);
+    }
+
+    public boolean originalWelinkRunClosed(String operation) {
+        return Boolean.TRUE.equals(db.queryOne("SELECT closed FROM l2_welink_group_runs WHERE operation_ref=?",
+            rs -> rs.getBoolean(1), operation));
+    }
+
+    private static final String GROUP_FIFO = """
+        AND NOT EXISTS (
+          SELECT 1 FROM l2_welink_group_operations mine
+          JOIN l2_welink_group_operations earlier ON earlier.target_ref=mine.target_ref AND earlier.queue_position<mine.queue_position
+          JOIN l2_inbox_operations prior ON prior.operation_ref=earlier.operation_ref
+          WHERE mine.operation_ref=l2_inbox_operations.operation_ref AND mine.wait_until>?
+            AND NOT EXISTS(SELECT 1 FROM l2_welink_group_runs run WHERE run.operation_ref=mine.operation_ref AND run.closed=1)
+            AND (prior.status IN ('PENDING_DISPATCH','DISPATCHING','UNKNOWN','QUARANTINED') OR
+              (prior.status='DISPATCHED' AND NOT EXISTS(SELECT 1 FROM l2_tasks task
+                WHERE task.operation_ref=earlier.operation_ref AND task.status IN ('COMPLETED','FAILED','CANCELLED'))))
+        )
+        """;
 
     /** Unknown writes are reconciled against their original backend key, never resubmitted. */
     public List<InboxRow> unknownOperations(int limit) {
@@ -122,15 +191,25 @@ public final class RequestRepository {
         return db.update("""
             UPDATE l2_inbox_operations SET status='DISPATCHING', updated_at=?
             WHERE operation_ref=? AND status='PENDING_DISPATCH'
-            """, clock.instant().toString(), operationRef) == 1;
+            """ + GROUP_FIFO, clock.instant().toString(), operationRef, clock.millis()) == 1;
     }
 
     /** 重启后回收长时间停留在 DISPATCHING 的记录：本机记录不能证明未发送（INV-67）。 */
     public int requeueStaleDispatches(Instant olderThan) {
-        return db.update("""
-            UPDATE l2_inbox_operations SET status='PENDING_DISPATCH', updated_at=?
-            WHERE status='DISPATCHING' AND updated_at<?
-            """, clock.instant().toString(), olderThan.toString());
+        return db.tx(c -> {
+            String now = clock.instant().toString();
+            String cutoff = olderThan.toString();
+            int unknown = db.update("""
+                UPDATE l2_inbox_operations SET status='UNKNOWN', response_json=NULL, next_dispatch_at=NULL, updated_at=?
+                WHERE status='DISPATCHING' AND updated_at<? AND EXISTS (
+                  SELECT 1 FROM l2_welink_group_operations g
+                  WHERE g.operation_ref=l2_inbox_operations.operation_ref AND g.dispatch_started=1)
+                """, now, cutoff);
+            return unknown + db.update("""
+                UPDATE l2_inbox_operations SET status='PENDING_DISPATCH', updated_at=?
+                WHERE status='DISPATCHING' AND updated_at<?
+                """, now, cutoff);
+        });
     }
 
     private InboxRow mapInbox(java.sql.ResultSet rs) throws java.sql.SQLException {
@@ -455,9 +534,11 @@ public final class RequestRepository {
         return updated;
     }
 
-    public void resetInteractionToPending(String interactionRef) {
-        db.update("UPDATE l2_interactions SET status='PENDING', updated_at=? WHERE interaction_ref=?",
-            clock.instant().toString(), interactionRef);
+    public void resetInteractionToPending(ResponseRow response) {
+        db.update("""
+            UPDATE l2_interactions SET status='PENDING', updated_at=?
+            WHERE interaction_ref=? AND status='SUBMITTING' AND revision=?
+            """, clock.instant().toString(), response.interactionRef(), response.promptRevision());
     }
 
     private InteractionRow mapInteraction(java.sql.ResultSet rs) throws java.sql.SQLException {

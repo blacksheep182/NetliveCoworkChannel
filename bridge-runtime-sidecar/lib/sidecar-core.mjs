@@ -176,7 +176,6 @@ export function createSidecarCore({ input, output, sdk = null, loadSdk = null, o
     const facts = Array.isArray(d.facts) ? d.facts : [];
     if (facts.length > 0) stream.push(...facts);
     if (d.end) {
-      stream.end(d.end.outcome ?? 'completed', d.end.error, d.end.usage);
       state.registry.end(stream.runId, d.end.outcome ?? 'completed', d.end.error, d.end.usage);
     }
     return { ackedSeq: d.seq };

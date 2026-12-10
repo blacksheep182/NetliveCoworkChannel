@@ -141,7 +141,7 @@ public final class BridgeRuntimeSidecarClient implements AutoCloseable {
     }
 
     private void startReaderThread(Process p) {
-        Thread readerThread = Thread.ofVirtual().name("bridge-sidecar-stdout").start(() -> {
+        Thread.ofVirtual().name("bridge-sidecar-stdout").start(() -> {
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
@@ -161,11 +161,10 @@ public final class BridgeRuntimeSidecarClient implements AutoCloseable {
                 }
             }
         });
-        readerThread.setDaemon(true);
     }
 
     private void startStderrThread(Process p) {
-        Thread stderrThread = Thread.ofVirtual().name("bridge-sidecar-stderr").start(() -> {
+        Thread.ofVirtual().name("bridge-sidecar-stderr").start(() -> {
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(p.getErrorStream(), StandardCharsets.UTF_8))) {
                 String line;
@@ -178,7 +177,6 @@ public final class BridgeRuntimeSidecarClient implements AutoCloseable {
                 // process ended
             }
         });
-        stderrThread.setDaemon(true);
     }
 
     private void handleLine(String line) {

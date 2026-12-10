@@ -228,6 +228,11 @@ final class TestModule {
 
     /** 记录指令并返回可配置结果的 L3 替身。 */
     static final class RecordingBackend implements BackendAccessPort {
+        volatile GroupReadiness groupAvailability = GroupReadiness.OFFLINE;
+        final List<TrustedCall> calls = new CopyOnWriteArrayList<>();
+        @Override public CompletionStage<GroupReadiness> groupReadiness(String targetRef, TrustedCall call) {
+            return CompletableFuture.completedFuture(groupAvailability);
+        }
         volatile java.util.List<com.netlivecowork.channel.contract.SessionWorkspace> creatable = java.util.List.of();
         final java.util.List<Boolean> creationLookups = new java.util.concurrent.CopyOnWriteArrayList<>();
         volatile java.util.function.Function<Boolean,CompletionStage<com.netlivecowork.channel.contract.SessionCreation.Created>> creator;
@@ -245,6 +250,8 @@ final class TestModule {
         final List<com.netlivecowork.channel.contract.TargetOwnership> ownerships =
             new CopyOnWriteArrayList<>();
         volatile Function<CommandPacket, CommandOutcome> outcome = this::acceptCommand;
+        volatile java.util.function.BiFunction<String, TrustedCall, OperationLookup> lookup;
+        volatile java.util.function.BiPredicate<CommandPacket, TrustedCall> closure = (command, call) -> false;
         volatile java.util.function.Function<TrustedCall,CompletionStage<com.netlivecowork.channel.contract.SessionAccess.Catalog>> catalogProvider = call -> CompletableFuture.failedFuture(new UnsupportedOperationException("catalog not configured"));
         @FunctionalInterface interface EntryPermissionHandler { JsonNode handle(String serviceRef, String permissionRef, String action, JsonNode body); }
         volatile EntryPermissionHandler entryPermissionHandler = null;
@@ -273,6 +280,7 @@ final class TestModule {
         public CompletionStage<CommandOutcome> submitCommand(CommandPacket command, TrustedCall call) {
             submitCalls.incrementAndGet();
             commands.add(command);
+            calls.add(call);
             return CompletableFuture.completedFuture(outcome.apply(command));
         }
 
@@ -304,10 +312,15 @@ final class TestModule {
 
         @Override
         public CompletionStage<OperationLookup> lookupOperation(String operationRef, TrustedCall call) {
+            if (lookup != null) return CompletableFuture.completedFuture(lookup.apply(operationRef, call));
             return CompletableFuture.completedFuture(new OperationLookup(operationRef,
                 com.netlivecowork.channel.contract.DispatchStatus.OUTCOME_UNKNOWN, null,
                 com.netlivecowork.channel.contract.ChannelError.of(ChannelErrorCode.OUTCOME_UNKNOWN,
                     "not looked up in tests")));
+        }
+
+        @Override public CompletionStage<Boolean> closeUnsent(CommandPacket command, TrustedCall call) {
+            return CompletableFuture.completedFuture(closure.test(command, call));
         }
 
         @Override

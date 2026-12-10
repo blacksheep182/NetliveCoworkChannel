@@ -57,12 +57,13 @@ public final class HostFacilities {
     private final UserSessionAccessService sessionAccess;
     private final SessionHistoryService history;
     private final DurableInboxService inbox;
+    private final WelinkGroupAccess welinkGroups;
 
     public HostFacilities(Clock clock, AdmissionService admission, EventSink events, EntryRepository entries,
                           DirectoryRepository directory, DeliveryRepository deliveries,
                           BackendAccessPort backend, SecretBox secretBox,
                           InboundDispositionFactory dispositions, UserSessionAccessService sessionAccess,
-                          SessionHistoryService history, DurableInboxService inbox) {
+                          SessionHistoryService history, DurableInboxService inbox, WelinkGroupAccess welinkGroups) {
         this.clock = clock;
         this.admission = admission;
         this.events = events;
@@ -75,6 +76,7 @@ public final class HostFacilities {
         this.sessionAccess = sessionAccess;
         this.history = history;
         this.inbox = inbox;
+        this.welinkGroups = welinkGroups;
     }
 
     public AdapterHost hostFor(EntryConfig entry, String adapterVersion) {
@@ -141,6 +143,38 @@ public final class HostFacilities {
             }
 
             @Override
+            public CompletionStage<Void> reportWeLinkGroupAudience(com.netlivecowork.channel.contract.WeLinkGroupAudience audience) {
+                return guard(() -> {
+                    welinkGroups.observeAudience(currentWelinkEntry(entry, hostGeneration), audience);
+                    return null;
+                });
+            }
+
+            @Override
+            public CompletionStage<Void> connectWeLinkGroup(String groupId, String senderAccount, String code) {
+                return guard(() -> {
+                    welinkGroups.connect(currentWelinkEntry(entry, hostGeneration), groupId, senderAccount, code);
+                    return null;
+                });
+            }
+
+            @Override
+            public CompletionStage<Void> confirmWeLinkGroupMember(String groupId, String senderAccount, String code) {
+                return guard(() -> {
+                    welinkGroups.confirmMember(currentWelinkEntry(entry, hostGeneration), groupId, senderAccount, code);
+                    return null;
+                });
+            }
+
+            @Override
+            public CompletionStage<Void> closeWeLinkRun(String runId, String toolSessionId) {
+                return guard(() -> {
+                    admission.closeWelinkRun(currentWelinkEntry(entry, hostGeneration), runId, toolSessionId);
+                    return null;
+                });
+            }
+
+            @Override
             public CompletionStage<ChannelResponse> lookup(String admissionRef, String requestId) {
                 return guard(() -> {
                     requireHostCurrent(entry, hostGeneration);
@@ -178,6 +212,15 @@ public final class HostFacilities {
                 });
             }
         };
+    }
+
+    private EntryConfig currentWelinkEntry(EntryConfig entry, long generation) {
+        requireHostCurrent(entry, generation);
+        var current = entries.find(entry.entryRef());
+        if (current == null || current.accountBindingEpoch() != entry.accountBindingEpoch()) {
+            throw new ChannelContractException(ChannelErrorCode.AUTH_REQUIRED, "The WeLink adapter account changed");
+        }
+        return current;
     }
 
     private ConnectionEventSink eventSink(EntryConfig entry) {

@@ -324,12 +324,21 @@
       $('current').focus({preventScroll:true});
     }else if(changed)$('text').focus();
   }
+  function terminalTaskLabel(message) {
+    const scope=message.receipt?.taskScope;
+    const label=scope==='main'?'主任务':scope==='child'?'子任务':'任务';
+    if(message.type==='task.completed')return label+'已完成';
+    if(message.type==='task.failed')return label+'失败';
+    if(message.type==='task.cancelled')return label+'已取消';
+    return null;
+  }
   function receive(message) {
     if(!message.targetRef){notice('收到一条未标注会话的旧格式消息，请在 CoWork 中查看。');return;}
     if(!session(message.targetRef)){state.deliveries.push(message);return;}
     if(message.packet?.type?.startsWith('interaction.')){interactionEvent(message.packet);return;}
-    if((message.type==='task.completed'||message.type==='task.failed'||message.type==='task.cancelled')&&message.deliveryId) {
-      const caption=message.type==='task.failed'?'任务失败':message.type==='task.cancelled'?'任务已取消':'任务完成';
+    const terminal=terminalTaskLabel(message);
+    if(terminal&&message.deliveryId) {
+      const caption=terminal;
       if(!state.completions.has(message.deliveryId))state.completions.set(message.deliveryId,{message,card:item(message.targetRef,caption,message.text)});
       refreshCompletions();renderSessions();return;
     }
@@ -365,8 +374,8 @@
     if(notices.length>3&&!state.showAllNotices){const more=document.createElement('button');more.type='button';more.textContent='查看全部提醒';more.addEventListener('click',()=>{state.showAllNotices=true;renderNotifications();});region.append(more);}
     for(const message of state.showAllNotices?notices:notices.slice(-3)) {
       const box=document.createElement('article'),label=document.createElement('p'),open=document.createElement('button'),close=document.createElement('button');
-      const r=message.receipt,src=message.presentation?.source,kind=message.presentation?.notification?.kind;
-      const statusText=kind==='task_failed'?'任务失败':kind==='task_cancelled'?'任务已取消':'任务已完成';
+      const r=message.receipt,src=message.presentation?.source;
+      const statusText=terminalTaskLabel(message);
       box.className='task-notice';
       const header=[statusText,r?.workspaceLabel||src?.workspaceLabel,r?.sessionLabel||src?.sessionLabel||message.sourceLabel,r?.query||src?.taskSummary].filter(Boolean).join(' · ');
       label.textContent=r?.result?`${header}\n${r.result}`:header;
@@ -632,7 +641,7 @@
         if(mobileShell&&state.consumerRef&&message.deliveryId&&!message.readAt&&session(message.targetRef))
           conversation(message.targetRef).readPending.add(message.deliveryId);
         const nKind=message.presentation?.notification?.kind;
-        if((nKind==='task_completed'||nKind==='task_failed'||nKind==='task_cancelled')&&!message.readAt&&
+        if(message.deliveryId&&terminalTaskLabel(message)&&nKind===message.type.replace('.','_')&&!message.readAt&&
           (message.targetRef!==state.selected||!conversationVisible())){
           state.notifications.set(message.deliveryId,message);
           if(message.deliveryId)state.noticeReadPending.add(message.deliveryId);

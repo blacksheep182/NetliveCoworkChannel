@@ -11,11 +11,13 @@ import java.util.*;
 
 /** Pre-resource operations. Never guess a backend from a directory or current selection. */
 final class SessionCreationBackend {
+    private final LiteEventPump eventPump;
     private final Db db; private final Clock clock; private final BackendTransport client;
     private final BackendIdentityResolver identities; private final BackendRegistry registry;
     private final BackendProtocol protocol;private final String sink;
     SessionCreationBackend(Db db,Clock clock,BackendTransport client,BackendIdentityResolver identities,
-                           BackendRegistry registry,BackendProtocol protocol,String sink) {
+                           BackendRegistry registry,BackendProtocol protocol,String sink, LiteEventPump eventPump) {
+        this.eventPump = eventPump;
         this.db=db;this.clock=clock;this.client=client;this.identities=identities;this.registry=registry;this.protocol=protocol;this.sink=sink;
     }
     private record Workspace(BackendService service,String id,SessionWorkspace summary,long resourceEpoch,JsonNode capabilities) {}
@@ -36,11 +38,26 @@ final class SessionCreationBackend {
     }
     private List<Workspace> catalog(TrustedCall call, String serviceRef) throws IOException,InterruptedException {
         var result=new ArrayList<Workspace>();
+        int attempted = 0;
+        int succeeded = 0;
+        Exception lastError = null;
         for(var service:registry.services(call.tenantRef(),call.workspaceRef())) {
             if (serviceRef != null && !serviceRef.equals(service.serviceRef())) continue;
-            var items=catalogOn(call,service,null);
-            workspaceRefs.put(service.serviceRef(),items.stream().map(w->w.summary().sessionWorkspaceRef()).collect(java.util.stream.Collectors.toUnmodifiableSet()));
-            result.addAll(items);
+            if (!service.enabled() || identities.catalogIdentity(call, service.serviceRef()) == null) continue;
+            attempted++;
+            try {
+                var items=catalogOn(call,service,null);
+                workspaceRefs.put(service.serviceRef(),items.stream().map(w->w.summary().sessionWorkspaceRef()).collect(java.util.stream.Collectors.toUnmodifiableSet()));
+                result.addAll(items);
+                succeeded++;
+            } catch (IOException | ChannelContractException error) {
+                if (serviceRef != null) throw error;
+                lastError = error;
+            }
+        }
+        if (attempted > 0 && succeeded == 0 && lastError != null) {
+            if (lastError instanceof IOException io) throw io;
+            if (lastError instanceof ChannelContractException cce) throw cce;
         }
         return List.copyOf(result);
     }
@@ -52,7 +69,7 @@ final class SessionCreationBackend {
             var lite=protocol.lite();
             var caps=lite.parseCapabilities(rawCaps);
             if(!protocol.registration(service).backendId().equals(caps.backendId()) || !caps.sessionCreate()) return List.of();
-            var allowed=lite.listAllowed(service);
+            var allowed=lite.listAllowed(service, false, call);
             if(!protocol.registration(service).backendId().equals(allowed.backendId()))
                 throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid creation workspace catalog");
             var seen=new HashSet<String>();
@@ -72,7 +89,7 @@ final class SessionCreationBackend {
         var seen=new HashSet<String>();
         for(var item:body.path("items")) {
             Json.onlyFields(item,"workspace_id","label");String id=Json.text(item,"workspace_id");
-            if(!id.matches("ws-[a-f0-9]{32}") || !seen.add(id))throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid workspace identity");
+            if((!id.matches("ws-[a-f0-9]{32}") && !id.matches("ws_[a-f0-9]{24}")) || !seen.add(id))throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid workspace identity");
             result.add(new Workspace(service,id,protocol.workspace(service,id,Json.text(item,"label"),true),0L,rawCaps));
         }
         return result;
@@ -108,7 +125,9 @@ final class SessionCreationBackend {
     }
     SessionCreation.Created create(TrustedCall call,String request,String workspace,String prompt,boolean lookupOnly) throws IOException,InterruptedException {
         String key="create-"+Digests.sha256(String.join("\u0000",call.tenantRef(),call.workspaceRef(),call.principalRef(),request));
-        String digest=Digests.sha256(Json.write(Json.obj().put("workspace",workspace).put("prompt",prompt)));
+        var shape = Json.obj().put("workspace", workspace).put("prompt", prompt);
+        if (call.group() != null) shape.put("group", call.group().groupRef()).put("revision", call.group().revision());
+        String digest=Digests.sha256(Json.write(shape));
         var original=db.queryOne("SELECT service_ref,workspace_id,workspace_ref,digest,protocol_mode,sink_ref,resource_epoch FROM backend_session_creations WHERE request_key=?", r->{
             String mode=r.getString("protocol_mode");
             // Older completed V1 records have a sink. Lite records pinned the epoch before sending.
@@ -145,6 +164,8 @@ final class SessionCreationBackend {
             if(original!=null && !original.id().equals(chosen.id()))
                 throw new ChannelContractException(ChannelErrorCode.BINDING_CONFLICT,"Original creation backend changed");
             liteMode = chosen.resourceEpoch()>0;
+            if (call.group() != null && (!liteMode || !chosen.capabilities().path("operations").path("welink_group_v1").asBoolean()))
+                throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,"Desktop Host group creation is unavailable");
             var identity=creationIdentity(chosen.service(),call);
             subject=identity.subject();
             delegation=Map.of("X-Channel-Delegation",identity.protectedProof());
@@ -184,12 +205,26 @@ final class SessionCreationBackend {
         if (liteMode) {
             JsonNode result;
             long epoch;
+            String groupSession = call.group() == null ? null : "ses-" + Digests.sha256(key).substring(0, 32);
             if (send) {
                 var liteBody = Json.obj().put("request_key", key).put("workspace_id", chosen.id()).put("prompt", prompt);
-                var liteHeaders = new java.util.HashMap<>(delegation);
-                liteHeaders.put("X-Channel-Features", L3LiteClient.LITE_FEATURE);
-                liteHeaders.put("X-Expected-Resource-Epoch", String.valueOf(pinnedEpoch));
-                liteHeaders.put("Content-Type", "application/json");
+                Map<String, String> liteHeaders;
+                if (groupSession != null) {
+                    liteBody.put("session_id", groupSession);
+                    liteHeaders = new java.util.HashMap<>(protocol.authorizeGroup(chosen.service(), call, groupSession, pinnedEpoch,
+                        "POST", BackendProtocol.PREFIX + "/sessions", liteBody, key).headers());
+                    liteHeaders.put("X-Channel-Features", L3LiteClient.LITE_FEATURE);
+                    liteHeaders.put("X-Expected-Resource-Epoch", String.valueOf(pinnedEpoch));
+                    liteHeaders.put("Content-Type", "application/json");
+                } else if (protocol.lite().isCloudLite(chosen.service())) {
+                    liteHeaders = protocol.lite().liteHeaders(chosen.service(), call, "session.create", "POST",
+                        BackendProtocol.PREFIX + "/sessions", pinnedEpoch, null, liteBody);
+                } else {
+                    liteHeaders = new java.util.HashMap<>(delegation);
+                    liteHeaders.put("X-Channel-Features", L3LiteClient.LITE_FEATURE);
+                    liteHeaders.put("X-Expected-Resource-Epoch", String.valueOf(pinnedEpoch));
+                    liteHeaders.put("Content-Type", "application/json");
+                }
                 var reply = client.exchange(chosen.service(), "POST", BackendProtocol.PREFIX + "/sessions",
                     Json.write(liteBody), liteHeaders);
                 if (!reply.success()) throw liteCreationFailure(reply);
@@ -200,8 +235,15 @@ final class SessionCreationBackend {
                 Long savedEpoch = db.queryOne("SELECT resource_epoch FROM backend_session_creations WHERE request_key=?",
                     r -> { long v = r.getLong(1); return r.wasNull() ? null : v; }, key);
                 long lookupEpoch = savedEpoch!=null ? savedEpoch : chosen.resourceEpoch();
-                var lookup = protocol.lite().lookupReceipt(chosen.service(), key, "session.create", subject, null, lookupEpoch);
-                result = lookup.raw();
+                if (groupSession == null) {
+                    result = protocol.lite().lookupReceipt(chosen.service(), key, "session.create", subject, null, lookupEpoch, call).raw();
+                } else {
+                    String path = BackendProtocol.PREFIX + "/receipts/" + key;
+                    var auth = protocol.authorizeGroup(chosen.service(), call, groupSession, lookupEpoch, "GET", path, Json.obj(), key);
+                    result = BackendProtocol.successful(client.exchange(chosen.service(), "GET",
+                        path + "?action=session.create&principal=" + PythonBackendClient.encode(subject) + "&session_id=" + groupSession,
+                        null, auth.headers()));
+                }
                 epoch = lookupEpoch;
                 if (!"session.create".equals(result.path("action").textValue())
                     || !subject.equals(result.path("principal").textValue())) throw invalidCreationEvidence();
@@ -219,11 +261,12 @@ final class SessionCreationBackend {
             String session = result.path("session_id").textValue();
             if (!"accepted".equals(status) || session == null || session.isBlank()
                 || !session.equals(receipt.path("session_id").textValue())) throw invalidCreationEvidence();
-            String title = prompt.length() > 60 ? prompt.substring(0, 60) : prompt;
+            if (groupSession != null && !groupSession.equals(session)) throw invalidCreationEvidence();
+            String title = groupSession != null ? "WeLink 群会话" : prompt.length() > 60 ? prompt.substring(0, 60) : prompt;
             var registration = registry.discoveredTarget(call, chosen.service(), session, epoch, title);
             if (!registration.enabled()) throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Created resource registration is disabled");
             String target = registration.targetRef();
-            var ownership = protocol.facts(chosen.service(),registration,chosen.capabilities(),true);
+            var ownership = protocol.facts(chosen.service(),registration,chosen.capabilities(),true,call);
             if (!call.principalRef().equals(ownership.ownerPrincipalRef()))
                 throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Created session owner does not match the actual caller");
             db.tx(c -> {
@@ -232,6 +275,7 @@ final class SessionCreationBackend {
                 registry.upsertTarget(registration);
                 return null;
             });
+            eventPump.targetRegistered(chosen.service(), registration);
             return new SessionCreation.Created(new SessionSummary(target, title, null, true, null, chosen.summary()), ownership);
         }
         var body=Json.obj().put("request_key",key).put("workspace_id",chosen.id()).put("user_prompt",prompt);

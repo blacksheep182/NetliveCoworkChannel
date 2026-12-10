@@ -1,0 +1,46 @@
+:root {
+  color-scheme: light dark;
+  font: 16px/1.55 system-ui, sans-serif;
+}
+
+body {
+  margin: 0;
+  background: Canvas;
+  color: CanvasText;
+}
+
+main {
+  max-width: 32rem;
+  margin: min(16vh, 7rem) auto 2rem;
+  padding: 0 1.25rem;
+}
+
+h1 {
+  font-size: clamp(1.4rem, 5vw, 2rem);
+  line-height: 1.25;
+}
+
+button {
+  padding: 0.55rem 0.85rem;
+  border: 1px solid currentColor;
+  border-radius: 0.3rem;
+  background: ButtonFace;
+  color: ButtonText;
+  font: inherit;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+code {
+  display: block;
+  margin: 1rem 0;
+  padding: 0.6rem;
+  border: 1px solid GrayText;
+  border-radius: 0.3rem;
+  user-select: all;
+  overflow-wrap: anywhere;
+}

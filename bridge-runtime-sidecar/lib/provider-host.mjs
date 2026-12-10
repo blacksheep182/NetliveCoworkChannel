@@ -83,15 +83,15 @@ export function createProvider({ ipc, registry, isSerializeBySession = () => fal
           if (Array.isArray(res.facts) && res.facts.length > 0) {
             stream.push(...res.facts);
           }
-          stream.end(
+          registry.end(
+            input.runId,
             res.immediateEnd.outcome ?? 'completed',
             res.immediateEnd.error,
             res.immediateEnd.usage
           );
-          registry.end(input.runId, res.immediateEnd.outcome ?? 'completed', res.immediateEnd.error, res.immediateEnd.usage);
         }
       } catch (err) {
-        registry.end(input.runId, 'failed', {
+        registry.cancel(input.runId, input.toolSessionId, 'failed', {
           code: err?.code ?? 'internal_error',
           message: err?.message ?? String(err),
         });
@@ -101,30 +101,32 @@ export function createProvider({ ipc, registry, isSerializeBySession = () => fal
     },
 
     async replyQuestion(input) {
-      await ipc.request('provider.replyQuestion', {
+      const result = await ipc.request('provider.replyQuestion', {
         traceId: input?.traceId ?? '',
         questionId: input?.questionId ?? '',
         ...(input?.context !== undefined ? { context: input.context } : {}),
         answers: Array.isArray(input?.answers) ? input.answers : [],
       });
-      return { applied: true };
+      return { applied: result?.applied === true };
     },
 
     async replyPermission(input) {
-      await ipc.request('provider.replyPermission', {
+      const result = await ipc.request('provider.replyPermission', {
         traceId: input?.traceId ?? '',
         permissionId: input?.permissionId ?? '',
         ...(input?.context !== undefined ? { context: input.context } : {}),
         reply: input?.reply ?? 'reject',
       });
-      return { applied: true };
+      return { applied: result?.applied === true };
     },
 
     async closeSession(input) {
-      await ipc.request('provider.closeSession', {
-        traceId: input?.traceId ?? '',
-        toolSessionId: input?.toolSessionId ?? '',
-      });
+      const toolSessionId = input?.toolSessionId ?? '';
+      try {
+        await ipc.request('provider.closeSession', { traceId: input?.traceId ?? '', toolSessionId });
+      } finally {
+        registry.closeSession(toolSessionId);
+      }
       return { applied: true };
     },
 
@@ -140,7 +142,7 @@ export function createProvider({ ipc, registry, isSerializeBySession = () => fal
         // Per §5.9: must iterate input.runIds and terminate each active run so facts end
         // and result() resolves to { outcome: 'aborted' }.
         for (const runId of runIds) {
-          registry.end(runId, 'aborted');
+          registry.cancel(runId, input?.toolSessionId ?? '');
         }
       }
       return { applied: true };

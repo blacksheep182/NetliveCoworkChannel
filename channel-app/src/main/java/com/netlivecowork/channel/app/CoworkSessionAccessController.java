@@ -14,7 +14,11 @@ import org.springframework.web.bind.annotation.*;
 @RequestMapping("/api/v1/cowork/session-access/{serviceRef}")
 final class CoworkSessionAccessController {
     private final ChannelRuntime runtime;
-    CoworkSessionAccessController(ChannelRuntime runtime){this.runtime=runtime;}
+    private final WelinkBrowserLogin browserLogin;
+    CoworkSessionAccessController(ChannelRuntime runtime, WelinkBrowserLogin browserLogin) {
+        this.runtime = runtime;
+        this.browserLogin = browserLogin;
+    }
     @PostMapping("/managed-entry")
     ResponseEntity<ObjectNode> registerHostEntry(@PathVariable String serviceRef,
             @RequestHeader(value="Authorization",required=false) String authorization,
@@ -29,17 +33,25 @@ final class CoworkSessionAccessController {
         });
     }
 
+    private SessionAccess.Manager manager(String serviceRef, String authorization, String proof, String userJwt) {
+        return (userJwt == null || userJwt.isBlank())
+            ? runtime.coworkManager(serviceRef, authorization, proof)
+            : runtime.coworkManager(serviceRef, authorization, proof, userJwt);
+    }
+
     @GetMapping("/managed-entry/workspaces")
     ResponseEntity<ObjectNode> hostEntryWorkspaces(@PathVariable String serviceRef,
             @RequestHeader(value="Authorization",required=false) String authorization,
-            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof) {
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof,
+            @RequestHeader(value="X-Cowork-User-Jwt",required=false) String userJwt) {
         return respond(() -> {
             var response = Json.obj();
             var items = response.putArray("items");
-            var manager=runtime.coworkManager(serviceRef, authorization, proof);
+            var manager=manager(serviceRef, authorization, proof, userJwt);
             var selected=runtime.l2().personalCreationWorkspaces(manager);
-            for (var workspace : runtime.l2().hostEntryWorkspaces(manager, serviceRef))
+            for (var workspace : runtime.l2().hostEntryWorkspaces(manager, null))
                 items.add(Json.obj().put("workspaceRef", workspace.sessionWorkspaceRef()).put("label", workspace.label())
+                    .put("location", workspace.location())
                     .put("channelAllowed",selected.contains(workspace.sessionWorkspaceRef()))
                     .put("channelGeneration",runtime.l2().personalAccessGeneration(manager,workspace.sessionWorkspaceRef(),true)));
             return response;
@@ -67,41 +79,72 @@ final class CoworkSessionAccessController {
     @GetMapping("/managed-entry/sessions")
     ResponseEntity<ObjectNode> hostEntrySessions(@PathVariable String serviceRef,
             @RequestHeader(value="Authorization",required=false) String authorization,
-            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof) {
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof,
+            @RequestHeader(value="X-Cowork-User-Jwt",required=false) String userJwt) {
         return respond(() -> {
             var response = Json.obj();
             var items = response.putArray("items");
-            var manager=runtime.coworkManager(serviceRef, authorization, proof);
-            for (var item : runtime.l2().hostEntrySessions(manager).items()) {
+            var manager=manager(serviceRef, authorization, proof, userJwt);
+            var view = runtime.l2().hostEntrySessions(manager);
+            for (var item : view.items()) {
                 var target = runtime.l3().registry().target(item.targetRef());
-                if (target != null && serviceRef.equals(target.serviceRef()) && !runtime.l2().groupSession(item.targetRef()))
-                    items.add(Json.obj().put("targetRef", item.targetRef()).put("label", item.label())
-                        .put("workspaceLabel", item.workspaceLabel()).put("state", item.status()).put("channelAllowed",item.selected())
-                        .put("channelGeneration",runtime.l2().personalAccessGeneration(manager,item.targetRef(),false)));
+                if (target != null && !runtime.l2().groupSession(item.targetRef())) {
+                    var node = Json.obj().put("targetRef", item.targetRef()).put("label", item.label())
+                        .put("workspaceLabel", item.workspaceLabel()).put("state", item.status())
+                        .put("location", item.location())
+                        .put("channelAllowed",item.selected())
+                        .put("channelGeneration",runtime.l2().personalAccessGeneration(manager,item.targetRef(),false));
+                    if (item.workspaceRef() != null) node.put("workspaceRef", item.workspaceRef());
+                    items.add(node);
+                }
             }
+            addDegradedSources(response, view.degradedSources());
             return response;
         });
     }
+    ResponseEntity<ObjectNode> get(String serviceRef, String authorization, String proof) {
+        return get(serviceRef, authorization, proof, null);
+    }
+
     @GetMapping
-    ResponseEntity<ObjectNode> get(@PathVariable String serviceRef,@RequestHeader(value="Authorization",required=false)String authorization,@RequestHeader(value="X-Cowork-Delegation",required=false)String proof) {
+    ResponseEntity<ObjectNode> get(@PathVariable String serviceRef,
+            @RequestHeader(value="Authorization",required=false)String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false)String proof,
+            @RequestHeader(value="X-Cowork-User-Jwt",required=false)String userJwt) {
         return respond(()->{
-            var manager=runtime.coworkManager(serviceRef,authorization,proof);
+            var manager=manager(serviceRef,authorization,proof,userJwt);
             var view=runtime.l2().getSessionAccess(manager);
             var result=Json.obj().put("status","completed").put("revision",view.revision()).put("principalRef",view.principalRef());
             var items=result.putArray("items");
-            for(var item:view.items())items.add(Json.obj().put("targetRef",item.targetRef()).put("label",item.label()).put("workspaceLabel",item.workspaceLabel()).put("state",item.status()).put("selected",item.selected()));
+            for(var item:view.items()) {
+                var node = Json.obj().put("targetRef",item.targetRef()).put("label",item.label())
+                    .put("workspaceLabel",item.workspaceLabel()).put("state",item.status())
+                    .put("selected",item.selected()).put("location",item.location());
+                if (item.workspaceRef() != null) node.put("workspaceRef", item.workspaceRef());
+                items.add(node);
+            }
+            addDegradedSources(result, view.degradedSources());
             return result;
         });
     }
+
+    ResponseEntity<ObjectNode> save(String serviceRef, String authorization, String proof, JsonNode body) {
+        return save(serviceRef, authorization, proof, null, body);
+    }
+
     @PostMapping
-    ResponseEntity<ObjectNode> save(@PathVariable String serviceRef,@RequestHeader(value="Authorization",required=false)String authorization,@RequestHeader(value="X-Cowork-Delegation",required=false)String proof,@RequestBody JsonNode body) {
+    ResponseEntity<ObjectNode> save(@PathVariable String serviceRef,
+            @RequestHeader(value="Authorization",required=false)String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false)String proof,
+            @RequestHeader(value="X-Cowork-User-Jwt",required=false)String userJwt,
+            @RequestBody JsonNode body) {
         return respond(()->{
             Json.onlyFields(body,"requestId","expectedRevision","targetRefs","workspaceRefs");
             if(!body.path("expectedRevision").isIntegralNumber() || !body.path("expectedRevision").canConvertToLong() || !body.path("targetRefs").isArray())throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,"Current revision and exact selection are required");
             var refs=new ArrayList<String>();for(var ref:body.path("targetRefs")) {
                 if(!ref.isTextual())throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,"Logical session references must be strings");refs.add(ref.asText());
             }
-            var manager=runtime.coworkManager(serviceRef,authorization,proof);
+            var manager=manager(serviceRef,authorization,proof,userJwt);
             if(body.has("workspaceRefs")) {
                 if(!body.path("workspaceRefs").isArray())throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,"Workspace selections must be an array");
                 var workspaceRefs=new ArrayList<String>();
@@ -110,7 +153,7 @@ final class CoworkSessionAccessController {
                     workspaceRefs.add(ref.asText());
                 }
                 return saved(runtime.l2().saveSessionAccess(manager,new SessionAccess.Save(Json.text(body,"requestId"),
-                    body.path("expectedRevision").asLong(),refs,workspaceRefs),serviceRef));
+                    body.path("expectedRevision").asLong(),refs,workspaceRefs),null));
             }
             return saved(runtime.l2().saveSessionAccess(manager,new SessionAccess.Save(Json.text(body,"requestId"),body.path("expectedRevision").asLong(),refs)));
         });
@@ -155,13 +198,14 @@ final class CoworkSessionAccessController {
     @PostMapping("/subscriptions")
     ResponseEntity<ObjectNode> createCompletionSubscription(@PathVariable String serviceRef,
             @RequestHeader(value="Authorization",required=false) String authorization,
-            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof, @RequestBody JsonNode body) {
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof,
+            @RequestHeader(value="X-Cowork-User-Jwt",required=false) String userJwt, @RequestBody JsonNode body) {
         return respond(() -> {
-            var manager = runtime.coworkManager(serviceRef, authorization, proof);
+            var manager = manager(serviceRef, authorization, proof, userJwt);
             Json.onlyFields(body, "requestId", "targetRef", "entryKind");
             String targetRef = Json.text(body, "targetRef");
             var target = runtime.l3().registry().target(targetRef);
-            if (target == null || !target.enabled() || !serviceRef.equals(target.serviceRef()) || runtime.l2().groupSession(targetRef))
+            if (target == null || !target.enabled() || runtime.l2().groupSession(targetRef))
                 throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "The session is outside this Cowork host");
             return runtime.l2().createCompletionSubscription(manager, serviceRef, Json.text(body, "entryKind"),
                 targetRef, target.resourceEpoch(), subscriptionRequest(body));
@@ -206,9 +250,10 @@ final class CoworkSessionAccessController {
     @GetMapping("/managed-entries/{kind}/access")
     ResponseEntity<ObjectNode> getManagedEntryAccess(@PathVariable String serviceRef, @PathVariable String kind,
             @RequestHeader(value="Authorization",required=false) String authorization,
-            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof) {
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof,
+            @RequestHeader(value="X-Cowork-User-Jwt",required=false) String userJwt) {
         return respond(() -> {
-            var manager = runtime.coworkManager(serviceRef, authorization, proof);
+            var manager = manager(serviceRef, authorization, proof, userJwt);
             var sel = runtime.l2().managedEntrySelection(manager, serviceRef, kind);
             Set<String> savedSessions = new HashSet<>();
             sel.path("sessionIds").forEach(n -> savedSessions.add(n.asText()));
@@ -218,30 +263,36 @@ final class CoworkSessionAccessController {
 
             var out = Json.obj().put("revision", sel.path("revision").asLong(0));
             var items = out.putArray("items");
-            for (var item : runtime.l2().hostEntrySessions(manager).items()) {
+            var sessionView = runtime.l2().hostEntrySessions(manager);
+            for (var item : sessionView.items()) {
                 var target = runtime.l3().registry().target(item.targetRef());
-                if (target == null || !serviceRef.equals(target.serviceRef()) || runtime.l2().groupSession(item.targetRef())) continue;
+                if (target == null || runtime.l2().groupSession(item.targetRef())) continue;
                 boolean channelAllowed = item.selected();
                 long channelGen = runtime.l2().personalAccessGeneration(manager, item.targetRef(), false);
                 boolean selected = savedSessions.contains(item.targetRef());
                 boolean effective = selected && channelAllowed && gens.path(item.targetRef()).asLong(0) == channelGen;
                 if (channelAllowed || selected) {
-                    items.add(Json.obj().put("targetRef", item.targetRef()).put("label", item.label())
+                    var node = Json.obj().put("targetRef", item.targetRef()).put("label", item.label())
                         .put("workspaceLabel", item.workspaceLabel()).put("state", item.status())
+                        .put("location", item.location())
                         .put("channelAllowed", channelAllowed).put("channelGeneration", channelGen)
-                        .put("selected", effective).put("suspended", selected && !effective));
+                        .put("selected", effective).put("suspended", selected && !effective);
+                    if (item.workspaceRef() != null) node.put("workspaceRef", item.workspaceRef());
+                    items.add(node);
                 }
             }
             var workspaces = out.putArray("workspaces");
             Set<String> suspendedWorkspaces = new HashSet<>();
             sel.path("suspendedWorkspaceRefs").forEach(n -> suspendedWorkspaces.add(n.asText()));
-            for (var ws : runtime.l2().hostEntryWorkspaces(manager, serviceRef)) {
+            for (var ws : runtime.l2().hostEntryWorkspaces(manager, null)) {
                 if (!ws.canCreate()) continue;
                 String ref = ws.sessionWorkspaceRef();
                 boolean suspended = suspendedWorkspaces.contains(ref);
                 workspaces.add(Json.obj().put("workspaceRef", ref).put("label", ws.label())
+                    .put("location", ws.location())
                     .put("selected", savedWorkspaces.contains(ref) && !suspended).put("suspended", suspended));
             }
+            addDegradedSources(out, sessionView.degradedSources());
             return out;
         });
     }
@@ -249,7 +300,8 @@ final class CoworkSessionAccessController {
     @PostMapping("/managed-entries/{kind}/access")
     ResponseEntity<ObjectNode> saveManagedEntryAccess(@PathVariable String serviceRef, @PathVariable String kind,
             @RequestHeader(value="Authorization",required=false) String authorization,
-            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof, @RequestBody JsonNode body) {
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof,
+            @RequestHeader(value="X-Cowork-User-Jwt",required=false) String userJwt, @RequestBody JsonNode body) {
         return respond(() -> {
             Json.onlyFields(body, "requestId", "expectedRevision", "sessionIds", "workspaceRefs");
             String requestId = Json.text(body, "requestId");
@@ -270,16 +322,16 @@ final class CoworkSessionAccessController {
             if (new HashSet<>(reqSessions).size() != reqSessions.size() || new HashSet<>(reqWorkspaces).size() != reqWorkspaces.size()) {
                 throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Selections must be unique");
             }
-            var manager = runtime.coworkManager(serviceRef, authorization, proof);
+            var manager = manager(serviceRef, authorization, proof, userJwt);
             Map<String, Long> allowedSessions = new HashMap<>();
             for (var item : runtime.l2().hostEntrySessions(manager).items()) {
                 var target = runtime.l3().registry().target(item.targetRef());
-                if (target != null && serviceRef.equals(target.serviceRef()) && !runtime.l2().groupSession(item.targetRef()) && item.selected()) {
+                if (target != null && !runtime.l2().groupSession(item.targetRef()) && item.selected()) {
                     allowedSessions.put(item.targetRef(), runtime.l2().personalAccessGeneration(manager, item.targetRef(), false));
                 }
             }
             Set<String> allowedWorkspaces = new HashSet<>();
-            for (var ws : runtime.l2().hostEntryWorkspaces(manager, serviceRef)) {
+            for (var ws : runtime.l2().hostEntryWorkspaces(manager, null)) {
                 if (ws.canCreate()) allowedWorkspaces.add(ws.sessionWorkspaceRef());
             }
             if (!allowedSessions.keySet().containsAll(reqSessions) || !allowedWorkspaces.containsAll(reqWorkspaces)) {
@@ -289,6 +341,14 @@ final class CoworkSessionAccessController {
             reqSessions.forEach(s -> gens.put(s, allowedSessions.get(s)));
             return runtime.l2().saveManagedEntrySelection(manager, serviceRef, kind, requestId, expectedRev, reqSessions, reqWorkspaces, gens);
         });
+    }
+
+    private static void addDegradedSources(ObjectNode target, List<SessionAccess.DegradedSource> degraded) {
+        if (degraded == null || degraded.isEmpty()) return;
+        var arr = target.putArray("degradedSources");
+        for (var src : degraded) {
+            arr.add(Json.obj().put("location", src.location()).put("serviceRef", src.serviceRef()).put("reason", src.reason()));
+        }
     }
 
     @GetMapping("/managed-entries/{kind}/access/requests/{requestId}")
@@ -319,6 +379,89 @@ final class CoworkSessionAccessController {
         return respond(() -> {
             var manager = runtime.coworkManager(serviceRef, authorization, proof);
             return runtime.l2().welinkEntryAuth(manager, serviceRef);
+        });
+    }
+
+    @GetMapping("/group-access")
+    ResponseEntity<ObjectNode> welinkGroupAccess(@PathVariable String serviceRef,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof) {
+        return respond(() -> runtime.l2().welinkGroupAccess(runtime.coworkManager(serviceRef, authorization, proof), serviceRef));
+    }
+
+    @PostMapping("/group-access/entries/{entryRef}/challenge")
+    ResponseEntity<ObjectNode> welinkGroupChallenge(@PathVariable String serviceRef, @PathVariable String entryRef,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof) {
+        var response = respond(() -> runtime.l2().welinkGroupChallenge(runtime.coworkManager(serviceRef, authorization, proof), serviceRef, entryRef));
+        return ResponseEntity.status(response.getStatusCode()).header("Cache-Control", "no-store").body(response.getBody());
+    }
+
+    @GetMapping("/group-access/entries/{entryRef}/workspaces")
+    ResponseEntity<ObjectNode> welinkGroupWorkspaces(@PathVariable String serviceRef, @PathVariable String entryRef,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof) {
+        return respond(() -> runtime.l2().welinkGroupWorkspaces(runtime.coworkManager(serviceRef, authorization, proof), serviceRef, entryRef));
+    }
+
+    @PostMapping("/group-access/grants")
+    ResponseEntity<ObjectNode> confirmWelinkGroupDisclosure(@PathVariable String serviceRef,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof, @RequestBody JsonNode body) {
+        return respond(() -> {
+            Json.onlyFields(body, "groupRef", "workspaceRef", "expectedRevision", "audienceRevision");
+            return runtime.l2().confirmWelinkGroupDisclosure(runtime.coworkManager(serviceRef, authorization, proof), serviceRef,
+                Json.text(body, "groupRef"), Json.text(body, "workspaceRef"), Json.reqLong(body, "expectedRevision"),
+                Json.reqLong(body, "audienceRevision"));
+        });
+    }
+
+    @DeleteMapping("/group-access/grants/{groupRef}")
+    ResponseEntity<ObjectNode> revokeWelinkGroupDisclosure(@PathVariable String serviceRef, @PathVariable String groupRef,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof, @RequestBody JsonNode body) {
+        return respond(() -> {
+            Json.onlyFields(body, "expectedRevision");
+            return runtime.l2().revokeWelinkGroupDisclosure(runtime.coworkManager(serviceRef, authorization, proof), serviceRef,
+                groupRef, Json.reqLong(body, "expectedRevision"));
+        });
+    }
+
+    @PostMapping("/group-access/groups/{groupRef}/invitations")
+    ResponseEntity<ObjectNode> inviteWelinkMember(@PathVariable String serviceRef, @PathVariable String groupRef,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof, @RequestBody JsonNode body) {
+        var response = respond(() -> {
+            Json.onlyFields(body,"subject","account","canSubmit","canApprove");
+            if (!body.path("canSubmit").isBoolean() || !body.path("canApprove").isBoolean()) {
+                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Member actions must be explicit");
+            }
+            var manager = runtime.coworkManager(serviceRef, authorization, proof);
+            String subject = Json.text(body, "subject");
+            var invitation = runtime.l2().inviteWelinkMember(manager, serviceRef, groupRef, Json.text(body, "account"), subject,
+                runtime.groupInvitationPrincipal(serviceRef, subject), body.path("canSubmit").booleanValue(), body.path("canApprove").booleanValue());
+            String url = browserLogin.invitationUrl(Json.text(invitation, "invitation"));
+            if (url != null) invitation.put("invitationUrl", url);
+            return invitation;
+        });
+        return ResponseEntity.status(response.getStatusCode()).header("Cache-Control", "no-store").body(response.getBody());
+    }
+
+    @DeleteMapping("/group-access/groups/{groupRef}/members/{account}")
+    ResponseEntity<ObjectNode> revokeWelinkMember(@PathVariable String serviceRef, @PathVariable String groupRef,
+            @PathVariable String account, @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof) {
+        return respond(() -> runtime.l2().revokeWelinkMember(runtime.coworkManager(serviceRef, authorization, proof), serviceRef, groupRef, account));
+    }
+
+    @PostMapping("/group-access/groups/{groupRef}/session")
+    ResponseEntity<ObjectNode> changeWelinkGroupSession(@PathVariable String serviceRef, @PathVariable String groupRef,
+            @RequestHeader(value = "Authorization", required = false) String authorization,
+            @RequestHeader(value = "X-Cowork-Delegation", required = false) String proof, @RequestBody JsonNode body) {
+        return respond(() -> {
+            Json.onlyFields(body, "requestId", "expectedRevision");
+            return runtime.l2().changeWelinkGroupSession(runtime.coworkManager(serviceRef, authorization, proof), serviceRef,
+                groupRef, Json.text(body, "requestId"), Json.reqLong(body, "expectedRevision"));
         });
     }
 

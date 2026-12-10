@@ -52,10 +52,10 @@ final class DispatchStore {
             if (target != null && (!target.get(0).equals(call.tenantRef()) || !target.get(1).equals(call.workspaceRef()))) return false;
             Instant now = clock.instant();
             if (row != null) {
-                db.update("UPDATE dispatches SET phase='CLOSED', tenant_ref=?, workspace_ref=?, closed_at=?, updated_at=? WHERE operation_ref=? AND phase IN ('REGISTERED','NOT_SENT')",
-                    call.tenantRef(), call.workspaceRef(), now, now, op);
+                return db.update("UPDATE dispatches SET phase='CLOSED', tenant_ref=?, workspace_ref=?, closed_at=?, updated_at=? WHERE operation_ref=? AND phase IN ('REGISTERED','NOT_SENT')",
+                    call.tenantRef(), call.workspaceRef(), now, now, op) == 1;
             } else {
-                db.update("""
+                int inserted = db.update("""
                     INSERT INTO dispatches(operation_ref, packet_id, command_type, target_ref, service_ref,
                       session_id, resource_epoch, request_key, payload_digest, phase, attempts, created_at, updated_at,
                       tenant_ref, workspace_ref, closed_at)
@@ -63,8 +63,8 @@ final class DispatchStore {
                     ON CONFLICT DO NOTHING
                     """, op, command.packetId(), command.type().name(), command.context().targetRef(),
                     payloadDigest(command), now, now, call.tenantRef(), call.workspaceRef(), now);
+                return inserted == 1 || closed(command, call);
             }
-            return true;
         });
     }
     void recordPreflightRejection(String operationRef, ReceiptPacket receipt, String error) {
@@ -118,6 +118,13 @@ final class DispatchStore {
 
     void recordAccepted(String operationRef, ReceiptPacket receipt) {
         finish(operationRef, Dispatch.Phase.AGENT_ACCEPTED.name(), receipt, null);
+    }
+
+    boolean releaseUnstarted(Dispatch row, String owner) {
+        return db.update("""
+            UPDATE dispatches SET phase='REGISTERED',owner=NULL,lease_until=NULL,updated_at=?
+            WHERE operation_ref=? AND phase='SENT_UNKNOWN' AND owner=? AND attempts=?
+            """, clock.instant(), row.operationRef(), owner, row.attempts()) == 1;
     }
 
     void recordRejected(String operationRef, ReceiptPacket receipt, String error) {

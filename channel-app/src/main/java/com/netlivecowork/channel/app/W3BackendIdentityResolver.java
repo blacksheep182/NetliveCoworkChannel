@@ -28,6 +28,21 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
     private final Clock clock;
     private final java.util.concurrent.ConcurrentHashMap<String,String> verifiedDesktopProofs=new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.ConcurrentHashMap<String,ChannelProperties.Service> dynamicServices=new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String,String> principalToSurrogate=new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String,String> surrogateToPrincipal=new java.util.concurrent.ConcurrentHashMap<>();
+
+    void rememberCloudSubject(String principalRef, String surrogateId) {
+        if (!text(principalRef) || !text(surrogateId)) return;
+        String p = principalRef.trim();
+        String s = surrogateId.trim();
+        String existingOwner = surrogateToPrincipal.get(s);
+        if (existingOwner != null && !existingOwner.equals(p)) {
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
+                "Cloud surrogate identity is already bound to another account");
+        }
+        principalToSurrogate.put(p, s);
+        surrogateToPrincipal.put(s, p);
+    }
 
     void registerDynamicService(ChannelProperties.Service service) {
         if (service != null && text(service.serviceRef())) {
@@ -54,6 +69,8 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
         var envelope=Json.read(new String(Base64.getUrlDecoder().decode(opaque),StandardCharsets.UTF_8));
         Json.onlyFields(envelope,"uid","session_proof");
         if(!Objects.equals(Json.text(envelope,"uid"),manager.subject())) throw new SecurityException();
+        var service = findEnabledService(serviceRef);
+        if (service == null || !"w3-desktop-session".equals(service.adapterId())) return;
         verifiedDesktopProofs.put(serviceRef+"\u0000"+manager.principalRef(),Json.text(envelope,"session_proof"));
     }
     private String proof(String serviceRef,ChannelProperties.Principal principal) {
@@ -96,7 +113,7 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
         var service = findEnabledService(serviceRef);
         if (service == null || !text(service.backendId()) || !text(service.clientId())
             || !text(service.backendTenantId()) || !text(service.backendWorkspaceId())
-            || !"w3-desktop-session".equals(service.adapterId())) return null;
+            || !supportedService(service)) return null;
         return new Registration(service.backendId(), service.clientId(), service.backendTenantId(),
             service.backendWorkspaceId(), service.adapterId());
     }
@@ -116,6 +133,13 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
                 && "w3".equals(issuer) && text(subject)) {
             return "user-" + subject.trim();
         }
+        if ("w3-cloud-lite".equals(service.adapterId()) && "w3".equals(issuer) && text(subject)) {
+            String bound = surrogateToPrincipal.get(subject.trim());
+            if (bound != null) return bound;
+            if (service.principals().isEmpty()) {
+                return "user-" + subject.trim();
+            }
+        }
         return null;
     }
 
@@ -123,9 +147,15 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
         var configured = service.principals().stream()
             .filter(item -> item.principalRef().equals(principalRef)).findFirst().orElse(null);
         if (configured != null) return configured;
-        if (service.principals().isEmpty() && principalRef != null && principalRef.startsWith("user-")
+        if ("w3-desktop-session".equals(service.adapterId()) && service.principals().isEmpty() && principalRef != null && principalRef.startsWith("user-")
                 && verifiedDesktopProofs.containsKey(service.serviceRef() + "\u0000" + principalRef)) {
             return new ChannelProperties.Principal(principalRef, "w3", principalRef.substring(5), "desktop-runtime");
+        }
+        if ("w3-cloud-lite".equals(service.adapterId()) && text(principalRef)) {
+            String surrogate = principalToSurrogate.get(principalRef);
+            if (text(surrogate)) {
+                return new ChannelProperties.Principal(principalRef, "w3", surrogate, "env:NLC_CHANNEL_DELEGATION_SECRET");
+            }
         }
         return null;
     }
@@ -139,7 +169,7 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
             && Objects.equals(item.clientId(), binding.clientId())
             && Objects.equals(item.backendTenantId(), binding.tenantId())
             && Objects.equals(item.backendWorkspaceId(), binding.workspaceId())
-            && "w3-desktop-session".equals(item.adapterId())
+            && supportedService(item)
             && resolvePrincipal(item, call.principalRef()) != null).findFirst().orElse(null);
         if (service == null) return null;
         var principal = resolvePrincipal(service, call.principalRef());
@@ -178,13 +208,30 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
         if (service == null || registration(serviceRef) == null) return null;
         var principal = resolvePrincipal(service, call.principalRef());
         if(principal==null || !text(principal.sessionProofRef())) return null;
-        String proof=proof(serviceRef,principal);
-        if(!text(proof)) return null;
-        var envelope=Json.obj().put("uid",principal.subject()).put("session_proof",proof);
-        String opaque=Base64.getUrlEncoder().withoutPadding().encodeToString(ProtocolJson.canonical(envelope).getBytes(StandardCharsets.UTF_8));
         Instant expiry=clock.instant().plusSeconds(30);
         if(call.deadline()!=null && call.deadline().isBefore(expiry)) expiry=call.deadline();
+        String proof=proof(serviceRef,principal);
+        if ("w3-cloud-lite".equals(service.adapterId())) {
+            if (!text(proof)) return null;
+            return new Delegation("cloud-lite", principal.subjectIssuer(), principal.subject(), expiry);
+        }
+        if (!text(proof)) {
+            // Auto-enrolled single-user desktop L3-lite services continue working across Channel restarts
+            // without requiring an in-memory W3 desktop proof.
+            if ("w3-desktop-session".equals(service.adapterId()) && "desktop-runtime".equals(principal.sessionProofRef())) {
+                return new Delegation("desktop-lite", principal.subjectIssuer(), principal.subject(), expiry);
+            }
+            return null;
+        }
+        var envelope=Json.obj().put("uid",principal.subject()).put("session_proof",proof);
+        String opaque=Base64.getUrlEncoder().withoutPadding().encodeToString(ProtocolJson.canonical(envelope).getBytes(StandardCharsets.UTF_8));
         return new Delegation(opaque,principal.subjectIssuer(),principal.subject(),expiry);
+    }
+
+    private static boolean supportedService(ChannelProperties.Service service) {
+        return "w3-desktop-session".equals(service.adapterId())
+            || ("CLOUD".equalsIgnoreCase(service.accessType())
+                && ("w3-cloud-delegation".equals(service.adapterId()) || "w3-cloud-lite".equals(service.adapterId())));
     }
 
     private static boolean text(String value) { return value != null && !value.isBlank(); }

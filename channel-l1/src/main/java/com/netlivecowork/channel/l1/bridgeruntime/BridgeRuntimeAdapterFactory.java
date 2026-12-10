@@ -39,6 +39,8 @@ public final class BridgeRuntimeAdapterFactory implements AdapterFactory {
     public static final String SETTING_SIDECAR_SCRIPT = "sidecarScript";
     public static final String SETTING_REQUEST_RUN_POLICY = "requestRunPolicy";
     public static final String SETTING_GROUP_CHAT_ENABLED = "groupChatEnabled";
+    public static final String SETTING_GROUP_TEXT_SEGMENT_BYTES = "groupTextSegmentBytes";
+    static final int DEFAULT_GROUP_TEXT_SEGMENT_BYTES = 4096;
     public static final String SETTING_OWNER_SUBJECT = "ownerSubject";
     public static final String SETTING_ACTIVE_PUSH_BASE_URL = "activePushBaseUrl";
 
@@ -78,6 +80,12 @@ public final class BridgeRuntimeAdapterFactory implements AdapterFactory {
                 issues.add(new ValidationResult.ValidationIssue(
                     "settings." + SETTING_REQUEST_RUN_POLICY, "INVALID",
                     "requestRunPolicy must be 'reject' or 'forwardToProvider'"));
+            }
+            JsonNode segmentBytes = settings.get(SETTING_GROUP_TEXT_SEGMENT_BYTES);
+            if (segmentBytes != null && (!segmentBytes.isIntegralNumber() || !segmentBytes.canConvertToInt()
+                    || segmentBytes.intValue() < 4)) {
+                issues.add(new ValidationResult.ValidationIssue("settings." + SETTING_GROUP_TEXT_SEGMENT_BYTES,
+                    "INVALID", "groupTextSegmentBytes must be an integer of at least 4"));
             }
         }
         return issues.isEmpty() ? ValidationResult.ok() : ValidationResult.failed(issues);
@@ -127,7 +135,9 @@ public final class BridgeRuntimeAdapterFactory implements AdapterFactory {
         properties.putObject(SETTING_SIDECAR_SCRIPT).put("type", "string");
         var runPolicy = properties.putObject(SETTING_REQUEST_RUN_POLICY).put("type", "string").put("default", "reject");
         runPolicy.putArray("enum").add("reject").add("forwardToProvider");
-        properties.putObject(SETTING_GROUP_CHAT_ENABLED).put("type", "boolean").put("default", true);
+        properties.putObject(SETTING_GROUP_CHAT_ENABLED).put("type", "boolean").put("default", false);
+        properties.putObject(SETTING_GROUP_TEXT_SEGMENT_BYTES).put("type", "integer").put("minimum", 4)
+            .put("default", DEFAULT_GROUP_TEXT_SEGMENT_BYTES);
         properties.putObject(SETTING_OWNER_SUBJECT).put("type", "string").put("deprecated", true)
             .put("description", "兼容旧配置；入站身份由已绑定的 WeLink 发送人账号确定。");
         properties.putObject(SETTING_ACTIVE_PUSH_BASE_URL).put("type", "string");

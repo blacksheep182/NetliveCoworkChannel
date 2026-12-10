@@ -52,6 +52,20 @@ public final class DirectoryRepository {
         return db.tx(connection -> upsertBinding(entryRef, epoch, subjectKind, subjectKey, callerRef));
     }
 
+    public void bindIdentityIfUnclaimed(String entryRef, long epoch, String subjectKind, String subjectKey, String callerRef) {
+        db.tx(c -> {
+            db.update("""
+                INSERT INTO l2_identity_bindings(entry_ref,account_binding_epoch,external_subject_kind,
+                   external_subject_key,caller_ref,binding_revision,created_at) VALUES(?,?,?,?,?,1,?)
+                ON CONFLICT(entry_ref,account_binding_epoch,external_subject_kind,external_subject_key) DO NOTHING
+                """, entryRef, epoch, subjectKind, subjectKey, callerRef, clock.instant().toString());
+            if (!callerRef.equals(callerFor(entryRef, epoch, subjectKind, subjectKey))) {
+                throw new ChannelContractException(ChannelErrorCode.IDENTITY_UNBOUND, "WeLink account belongs to another principal");
+            }
+            return null;
+        });
+    }
+
     private long upsertBinding(String entryRef, long epoch, String subjectKind, String subjectKey,
                                String callerRef) {
         db.update("""
@@ -446,7 +460,14 @@ public final class DirectoryRepository {
     }
 
     public void purgeExpiredAdmissions(Instant now) {
-        db.update("DELETE FROM l2_admissions WHERE expires_at<?", now.toString());
+        db.tx(c -> {
+            db.update("""
+                DELETE FROM l2_welink_group_runs WHERE operation_ref IS NULL
+                  AND admission_ref IN (SELECT admission_ref FROM l2_admissions WHERE expires_at<?)
+                """, now.toString());
+            db.update("DELETE FROM l2_admissions WHERE expires_at<?", now.toString());
+            return null;
+        });
     }
 
     // ---- files -----------------------------------------------------------------------

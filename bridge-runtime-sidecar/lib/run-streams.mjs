@@ -17,19 +17,19 @@ export class RunOutputQueue {
     });
     const tail = previous.then(() => current);
     this.tails.set(toolSessionId, tail);
-    const self = this;
-
-    return (async function* () {
-      await previous;
-      try {
-        yield* facts;
-      } finally {
-        release();
-        if (self.tails.get(toolSessionId) === tail) {
-          self.tails.delete(toolSessionId);
-        }
+    void tail.then(() => {
+      if (this.tails.get(toolSessionId) === tail) {
+        this.tails.delete(toolSessionId);
       }
-    })();
+    });
+
+    return {
+      facts: (async function* () {
+        await previous;
+        yield* facts;
+      })(),
+      release,
+    };
   }
 }
 
@@ -41,6 +41,8 @@ class ManagedRunStream {
     this.waiters = [];
     this.ended = false;
     this.terminalResult = { outcome: 'completed' };
+    this.factsIterator = null;
+    this.releaseOutput = null;
 
     this._factsFinishedResolve = null;
     this.factsFinished = new Promise((resolve) => {
@@ -77,6 +79,23 @@ class ManagedRunStream {
       const resolve = this.waiters.shift();
       resolve({ value: undefined, done: true });
     }
+    if (this.buffer.length === 0) this.closeFacts();
+  }
+
+  cancel(outcome, error) {
+    this.buffer.length = 0;
+    if (this.ended) this.closeFacts();
+    else this.end(outcome, error);
+  }
+
+  closeFacts() {
+    // An iterator returned to the SDK may have been cancelled before its first next().
+    void this.factsIterator.return().then(() => this.finishFacts(), () => this.finishFacts());
+  }
+
+  finishFacts() {
+    this.releaseOutput?.();
+    this._factsFinishedResolve();
   }
 
   createFactsIterable(outputQueue = null) {
@@ -103,14 +122,17 @@ class ManagedRunStream {
       },
     };
 
-    const source = outputQueue ? outputQueue.enqueue(this.toolSessionId, rawFacts) : rawFacts;
-    return (async function* () {
+    const queued = outputQueue?.enqueue(this.toolSessionId, rawFacts);
+    this.releaseOutput = queued?.release;
+    const source = queued?.facts ?? rawFacts;
+    this.factsIterator = (async function* () {
       try {
         yield* source;
       } finally {
-        self._factsFinishedResolve();
+        self.finishFacts();
       }
     })();
+    return this.factsIterator;
   }
 
   async result() {
@@ -127,37 +149,47 @@ export class RunStreamRegistry {
   }
 
   create(runId, toolSessionId, { serializeBySession = false } = {}) {
+    if (this.runs.has(runId)) {
+      throw Object.assign(new Error('run is already active: ' + runId), { code: 'invalid_input' });
+    }
     const stream = new ManagedRunStream(runId, toolSessionId);
     this.runs.set(runId, stream);
     const facts = stream.createFactsIterable(serializeBySession ? this.outputQueue : null);
-    const result = async () => {
-      try {
-        return await stream.result();
-      } finally {
-        if (this.runs.get(runId) === stream) {
-          this.runs.delete(runId);
-        }
+    const terminal = stream.result();
+    void terminal.then(() => {
+      if (this.runs.get(runId) === stream) {
+        this.runs.delete(runId);
       }
-    };
-    return { stream, providerRun: { runId, facts, result } };
+    });
+    return { stream, providerRun: { runId, facts, result: () => terminal } };
   }
 
   get(runId) {
-    return this.runs.get(runId) ?? null;
+    const stream = this.runs.get(runId);
+    return stream && !stream.ended ? stream : null;
   }
 
   end(runId, outcome = 'completed', error = undefined, usage = undefined) {
-    const stream = this.runs.get(runId);
+    const stream = this.get(runId);
     if (!stream) return false;
     stream.end(outcome, error, usage);
-    this.runs.delete(runId);
     return true;
   }
 
+  cancel(runId, toolSessionId, outcome = 'aborted', error = undefined) {
+    const stream = this.runs.get(runId);
+    if (stream?.toolSessionId === toolSessionId) stream.cancel(outcome, error);
+  }
+
+  closeSession(toolSessionId) {
+    for (const stream of this.runs.values()) {
+      if (stream.toolSessionId === toolSessionId) stream.cancel('aborted');
+    }
+  }
+
   abortAll(reason = 'Runtime disposed') {
-    for (const [runId, stream] of this.runs.entries()) {
-      stream.end('aborted', { code: 'provider_unavailable', message: reason, retryable: true });
-      this.runs.delete(runId);
+    for (const stream of this.runs.values()) {
+      stream.cancel('aborted', { code: 'provider_unavailable', message: reason, retryable: true });
     }
   }
 }

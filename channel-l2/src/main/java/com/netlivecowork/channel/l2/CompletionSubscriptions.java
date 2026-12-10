@@ -64,9 +64,9 @@ final class CompletionSubscriptions implements AutoCloseable {
 
     ObjectNode list(String service, String owner, String after) {
         var rows = db.query(SELECT + """
-            WHERE s.service_ref=? AND s.caller_ref=? AND s.subscription_ref>?
+            WHERE s.caller_ref=? AND s.subscription_ref>?
             ORDER BY s.subscription_ref LIMIT 101
-            """, CompletionSubscriptions::map, service, owner, after == null ? "" : after);
+            """, CompletionSubscriptions::map, owner, after == null ? "" : after);
         var result = Json.obj();
         var items = result.putArray("items");
         rows.stream().limit(100).map(CompletionSubscriptions::view).forEach(items::add);
@@ -140,8 +140,26 @@ final class CompletionSubscriptions implements AutoCloseable {
     synchronized void poll() {
         Instant now = clock.instant();
         if (now.isBefore(nextPoll) || (flight != null && !flight.isDone())) return;
-        nextPoll = now.plusSeconds(2);
+        nextPoll = now.plusSeconds(60);
         flight = worker.submit(this::pollBatch);
+    }
+
+    void notifySessionCompleted(String targetRef) {
+        if (targetRef == null || targetRef.isBlank()) return;
+        worker.submit(() -> {
+            var rows = db.query(SELECT + """
+                WHERE s.state='ACTIVE' AND s.target_ref=? ORDER BY s.subscription_ref
+                """, CompletionSubscriptions::map, targetRef);
+            for (var row : rows) {
+                if (Thread.currentThread().isInterrupted()) return;
+                try {
+                    poll(row);
+                } catch (RuntimeException error) {
+                    LOG.log(System.Logger.Level.WARNING, "Completion reminder hint poll failed: sub="
+                        + row.ref() + " target=" + row.basis().targetRef(), error);
+                }
+            }
+        });
     }
 
     private void pollBatch() {
@@ -170,21 +188,26 @@ final class CompletionSubscriptions implements AutoCloseable {
             r -> new TrustedCall(r.getString(1), r.getString(2), basis.entryRef(), basis.callerRef(), null,
                 0, clock.instant().plusSeconds(20)), basis.destinationRef());
         if (destination == null) return;
-        CompletionEventPage page;
-        try {
-            page = read(destination, basis.serviceRef(), basis.targetRef(), row.cursor().resourceEpoch(), row.cursor().position());
-        } catch (ChannelContractException error) {
-            if (error.code() == ChannelErrorCode.PERMISSION_DENIED || error.code() == ChannelErrorCode.IDENTITY_UNBOUND) {
-                applyPage(row, null, true);
-                return;
+        for (int i = 0; i < 8; i++) {
+            CompletionEventPage page;
+            try {
+                page = read(destination, basis.serviceRef(), basis.targetRef(), row.cursor().resourceEpoch(), row.cursor().position());
+            } catch (ChannelContractException error) {
+                if (error.code() == ChannelErrorCode.PERMISSION_DENIED || error.code() == ChannelErrorCode.IDENTITY_UNBOUND) {
+                    applyPage(row, null, true);
+                    return;
+                }
+                throw error;
             }
-            throw error;
+            if (!page.gap() && page.nextCursor().equals(row.cursor().position())) return;
+            var next = applyPage(row, page, false);
+            if (next == null || !page.hasMore()) return;
+            row = new Subscription(basis, row.kind(), row.state(), next);
         }
-        if (page.gap() || !page.nextCursor().equals(row.cursor().position())) applyPage(row, page, false);
     }
 
-    private void applyPage(Subscription row, CompletionEventPage page, boolean revoked) {
-        db.tx(c -> {
+    private Cursor applyPage(Subscription row, CompletionEventPage page, boolean revoked) {
+        return db.tx(c -> {
             lock(row.ref());
             var basis = row.basis();
             var current = find(basis.serviceRef(), basis.callerRef(), row.ref());
@@ -199,8 +222,9 @@ final class CompletionSubscriptions implements AutoCloseable {
                         throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Completion event could not be recorded");
                     }
                 }
-                authority.saveCursor(row.ref(), new Cursor(row.cursor().resourceEpoch(),
-                    row.cursor().channelGeneration(), page.nextCursor()));
+                var next = new Cursor(row.cursor().resourceEpoch(), row.cursor().channelGeneration(), page.nextCursor());
+                authority.saveCursor(row.ref(), next);
+                return next;
             }
             return null;
         });
@@ -208,7 +232,8 @@ final class CompletionSubscriptions implements AutoCloseable {
 
     private CompletionEventPage read(TrustedCall call, String service, String target, long epoch, String cursor) {
         try {
-            return backend.readCompletionEvents(call, service, target, epoch, cursor).toCompletableFuture().get();
+            // Pass null serviceRef so L3 resolves each target's actual serviceRef (desktop or cloud).
+            return backend.readCompletionEvents(call, null, target, epoch, cursor).toCompletableFuture().get();
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
             throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "The completion history read was interrupted");
@@ -233,8 +258,11 @@ final class CompletionSubscriptions implements AutoCloseable {
     }
 
     private Subscription find(String service, String owner, String ref) {
-        return db.queryOne(SELECT + "WHERE s.service_ref=? AND s.caller_ref=? AND s.subscription_ref=?",
+        Subscription exact = db.queryOne(SELECT + "WHERE s.service_ref=? AND s.caller_ref=? AND s.subscription_ref=?",
             CompletionSubscriptions::map, service, owner, ref);
+        if (exact != null) return exact;
+        return db.queryOne(SELECT + "WHERE s.caller_ref=? AND s.subscription_ref=?",
+            CompletionSubscriptions::map, owner, ref);
     }
 
     private static Subscription map(ResultSet row) throws SQLException {

@@ -10,7 +10,7 @@ import org.junit.jupiter.api.Test;
 class CoworkSessionAccessControllerTest {
     ChannelRuntime runtime;CoworkSessionAccessController controller;
     SessionAccess.Manager manager=new SessionAccess.Manager("actual-owner","verified",Instant.now().plusSeconds(30),"w3","actual-user");
-    @BeforeEach void setup(){runtime=mock(ChannelRuntime.class,RETURNS_DEEP_STUBS);controller=new CoworkSessionAccessController(runtime);when(runtime.coworkManager("service","Bearer server-only","actual-w3-proof")).thenReturn(manager);}
+    @BeforeEach void setup(){runtime=mock(ChannelRuntime.class,RETURNS_DEEP_STUBS);controller=new CoworkSessionAccessController(runtime,mock(WelinkBrowserLogin.class));when(runtime.coworkManager("service","Bearer server-only","actual-w3-proof")).thenReturn(manager);}
     @Test void realAuthenticatedManagerIsTheOnlyPrincipalPassedToL2() {
         when(runtime.l2().getSessionAccess(manager)).thenReturn(new SessionAccess.View(3,"actual-owner",List.of()));
         var response=controller.get("service","Bearer server-only","actual-w3-proof");assertEquals(200,response.getStatusCode().value());

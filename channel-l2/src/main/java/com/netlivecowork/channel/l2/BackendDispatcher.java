@@ -96,7 +96,7 @@ public final class BackendDispatcher {
             if (entry == null) continue;
             try {
                 CommandPacket packet = com.netlivecowork.channel.l2.store.StoredCommandCodec.decode(row.commandJson());
-                var result = backend.lookupOperation(row.operationRef(),trustedCall(entry,packet.actor().principalRef()))
+                var result = backend.lookupOperation(row.operationRef(), operationCall(entry, packet))
                     .toCompletableFuture().get(settings.deliveryTimeoutMs(),TimeUnit.MILLISECONDS);
                 if (!row.operationRef().equals(result.operationRef()) || result.receipt() == null
                     || !row.operationRef().equals(result.receipt().context().operationRef())) continue;
@@ -121,10 +121,7 @@ public final class BackendDispatcher {
     private void dispatchRow(RequestRepository.InboxRow row) {
         EntryConfig entry = entries.find(row.entryRef());
         if (entry == null) {
-            requests.updateInbox(RequestRepository.OperationStatus.REJECTED,
-                Json.write(PacketJson.enc(new ChannelResponse.Rejected(row.requestId(),
-                    ChannelError.of(ChannelErrorCode.UNAVAILABLE, "entry is no longer configured")))),
-                row.operationRef());
+            rejectQueued(row, ChannelErrorCode.UNAVAILABLE.error("entry is no longer configured"));
             return;
         }
         CommandPacket packet;
@@ -134,11 +131,7 @@ public final class BackendDispatcher {
         String subjectKey = row.identitySubjectKey();
         if (row.accountBindingEpoch() != entry.accountBindingEpoch()) {
             // 账号换绑（代次递增）后，旧代次的排队工作一律不得借用新绑定派发（SM07 §9.3）。
-            requests.updateInbox(RequestRepository.OperationStatus.REJECTED,
-                Json.write(PacketJson.enc(new ChannelResponse.Rejected(row.requestId(),
-                    ChannelError.of(ChannelErrorCode.IDENTITY_UNBOUND,
-                        "account binding epoch changed; queued work is not dispatched")))),
-                row.operationRef());
+            rejectQueued(row, ChannelErrorCode.IDENTITY_UNBOUND.error("account binding epoch changed; queued work is not dispatched"));
             return;
         }
         if (subjectKind == null || subjectKey == null) {
@@ -154,11 +147,7 @@ public final class BackendDispatcher {
         boolean bindingCurrent = binding != null && binding.callerRef().equals(row.callerRef())
             && binding.revision() == row.identityBindingRevision();
         if (!bindingCurrent) {
-            requests.updateInbox(RequestRepository.OperationStatus.REJECTED,
-                Json.write(PacketJson.enc(new ChannelResponse.Rejected(row.requestId(),
-                    ChannelError.of(ChannelErrorCode.IDENTITY_UNBOUND,
-                        "identity binding changed; queued work is not dispatched")))),
-                row.operationRef());
+            rejectQueued(row, ChannelErrorCode.IDENTITY_UNBOUND.error("identity binding changed; queued work is not dispatched"));
             return;
         }
         try {
@@ -171,12 +160,36 @@ public final class BackendDispatcher {
             return;
         }
         if (!grants.begin(row.operationRef(), () -> true)) {
-            requests.updateInbox(RequestRepository.OperationStatus.REJECTED,
-                Json.write(PacketJson.enc(new ChannelResponse.Rejected(row.requestId(),
-                    ChannelError.of(ChannelErrorCode.PERMISSION_DENIED, "original authorization is no longer valid")))), row.operationRef());
+            rejectQueued(row, ChannelErrorCode.PERMISSION_DENIED.error("original authorization is no longer valid"));
             return;
         }
-        TrustedCall call = trustedCall(entry, packet.actor().principalRef());
+        var group = groupOperation(row.operationRef());
+        TrustedCall call = operationCall(entry, packet);
+        if (group != null && group.position() != null) {
+            if (group.waitUntil() <= clock.millis() || requests.originalWelinkRunClosed(row.operationRef())) {
+                expireGroupInput(row, packet, call);
+                return;
+            }
+            if (groupReadiness(entry, row.callerRef(), group.target()) != BackendAccessPort.GroupReadiness.READY) {
+                requests.scheduleDispatch(row.operationRef(), row.dispatchAttempts(), clock.instant().plusSeconds(1));
+                return;
+            }
+        }
+        if (group != null && group.position() == null && !interactionStillPending(packet)) {
+            rejectQueued(row, ChannelErrorCode.INTERACTION_STALE.error("The original group interaction is stale"));
+            return;
+        }
+        if (group != null && !grants.begin(row.operationRef(), () -> requests.markWelinkWriteStarted(row.operationRef()))) {
+            var current = requests.inboxByOperation(row.operationRef());
+            if (current != null && current.status() == RequestRepository.OperationStatus.DISPATCHING) {
+                if (group.position() != null && (group.waitUntil() <= clock.millis() || requests.originalWelinkRunClosed(row.operationRef()))) {
+                    expireGroupInput(row, packet, call);
+                } else {
+                    rejectQueued(row, ChannelErrorCode.PERMISSION_DENIED.error("Original group authorization is no longer valid"));
+                }
+            }
+            return;
+        }
         if (packet.type().isReadOnly()) {
             dispatchRead(row, entry, packet);
             return;
@@ -190,6 +203,79 @@ public final class BackendDispatcher {
                 ChannelError.of(ChannelErrorCode.OUTCOME_UNKNOWN, "backend dispatch did not confirm"));
         }
         applyOutcome(row, entry, packet, outcome);
+    }
+
+    private boolean interactionStillPending(CommandPacket packet) {
+        var response = ((com.netlivecowork.channel.contract.CommandPayload.InteractionRespond) packet.payload()).payload();
+        var interaction = requests.interaction(response.interactionRef());
+        return interaction != null && interaction.revision() == response.expectedRevision()
+            && "SUBMITTING".equals(interaction.status())
+            && (interaction.expiresAt() == null || interaction.expiresAt().isAfter(clock.instant()));
+    }
+
+    private void rejectQueued(RequestRepository.InboxRow row, ChannelError error) {
+        String operation = row.operationRef();
+        if (requests.updateInbox(RequestRepository.OperationStatus.REJECTED,
+            Json.write(PacketJson.enc(new ChannelResponse.Rejected(row.requestId(), error))), operation)) {
+            releaseInteraction(operation, "REJECTED",
+                error == null || error.errorCode() != ChannelErrorCode.INTERACTION_STALE);
+        }
+    }
+
+    private void releaseInteraction(String operation, String status, boolean resetPending) {
+        var response = requests.responseByOperation(operation);
+        if (response != null) {
+            requests.updateResponseStatus(response.responseRef(), status);
+            if (resetPending) {
+                requests.resetInteractionToPending(response);
+            }
+        }
+    }
+
+    private WelinkGroupAccess welinkGroups;
+
+    void bindWelinkGroups(WelinkGroupAccess groups) {
+        this.welinkGroups = groups;
+    }
+
+    private WelinkGroupAccess.GroupOperation groupOperation(String operationRef) {
+        return welinkGroups == null ? null : welinkGroups.operation(operationRef);
+    }
+
+    BackendAccessPort.GroupReadiness groupReadiness(EntryConfig entry, String principal, String target) {
+        try {
+            return backend.groupReadiness(target, trustedCall(entry, principal)).toCompletableFuture()
+                .get(settings.deliveryTimeoutMs(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            return BackendAccessPort.GroupReadiness.BUSY;
+        } catch (Exception error) {
+            return BackendAccessPort.GroupReadiness.BUSY;
+        }
+    }
+
+    private TrustedCall operationCall(EntryConfig entry, CommandPacket packet) {
+        var call = trustedCall(entry, packet.actor().principalRef());
+        var group = groupOperation(packet.context().operationRef());
+        return group == null ? call : new TrustedCall(call.tenantRef(), call.workspaceRef(), call.entryRef(),
+            call.principalRef(), call.delegationRef(), call.configRevision(), call.deadline(), group.execution());
+    }
+
+    private void expireGroupInput(RequestRepository.InboxRow row, CommandPacket packet, TrustedCall call) {
+        boolean closed = false;
+        try {
+            closed = backend.closeUnsent(packet, call).toCompletableFuture().get(settings.deliveryTimeoutMs(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ignored) {
+            // Ambiguous prior transmission remains an ordering barrier until original receipt reconciliation.
+        }
+        if (closed) {
+            rejectQueued(row, ChannelErrorCode.UNAVAILABLE.error(requests.originalWelinkRunClosed(row.operationRef())
+                ? "The original WeLink run was closed" : "The queued WeLink request expired"));
+        } else {
+            requests.updateInbox(RequestRepository.OperationStatus.UNKNOWN, null, row.operationRef());
+        }
     }
 
     // ---- 查询 ------------------------------------------------------------------------
@@ -380,17 +466,7 @@ public final class BackendDispatcher {
         boolean rejected = outcome.receipt() != null
             && outcome.receipt().payload() instanceof ReceiptPayload.Rejected;
         if (rejected) {
-            ChannelError error = ((ReceiptPayload.Rejected) outcome.receipt().payload()).error();
-            ChannelResponse response = new ChannelResponse.Rejected(row.requestId(), error);
-            requests.updateInbox(RequestRepository.OperationStatus.REJECTED,
-                Json.write(PacketJson.enc(response)), operationRef);
-            if (isInteraction(packet)) {
-                markResponse(operationRef, "REJECTED");
-                RequestRepository.ResponseRow stored = requests.responseByOperation(operationRef);
-                if (stored != null) {
-                    requests.resetInteractionToPending(stored.interactionRef());
-                }
-            }
+            rejectQueued(row, ((ReceiptPayload.Rejected) outcome.receipt().payload()).error());
             return;
         }
         // 确定未发送：保留待派发记录，在有效期内按退避重试（l3-routing-and-recovery.md §5）。
@@ -401,7 +477,7 @@ public final class BackendDispatcher {
         if (expired || attempts >= settings.dispatchMaxAttempts()) {
             boolean closed=false;
             EntryConfig entry=entries.find(row.entryRef());
-            try{if(entry!=null)closed=backend.closeUnsent(packet,trustedCall(entry,packet.actor().principalRef())).toCompletableFuture().get(settings.deliveryTimeoutMs(),TimeUnit.MILLISECONDS);}
+            try{if(entry!=null)closed=backend.closeUnsent(packet,operationCall(entry,packet)).toCompletableFuture().get(settings.deliveryTimeoutMs(),TimeUnit.MILLISECONDS);}
             catch(InterruptedException e){Thread.currentThread().interrupt();}
             catch(java.util.concurrent.ExecutionException|java.util.concurrent.TimeoutException|RuntimeException ignored){}
             if(!closed){
@@ -413,15 +489,15 @@ public final class BackendDispatcher {
             ChannelError error = ChannelError.of(ChannelErrorCode.UNAVAILABLE,
                 expired ? "target stayed offline; the message was not submitted"
                     : "target is unreachable; the message was not submitted");
+            if (groupOperation(operationRef) != null) {
+                rejectQueued(row, error);
+                return;
+            }
             ChannelResponse response = new ChannelResponse.Unknown(row.requestId(), operationRef, error);
             requests.updateInbox(RequestRepository.OperationStatus.UNKNOWN,
                 Json.write(PacketJson.enc(response)), operationRef);
             if (isInteraction(packet)) {
-                markResponse(operationRef, "NOT_SENT");
-                RequestRepository.ResponseRow stored = requests.responseByOperation(operationRef);
-                if (stored != null) {
-                    requests.resetInteractionToPending(stored.interactionRef());
-                }
+                releaseInteraction(operationRef, "NOT_SENT", true);
             }
             return;
         }
@@ -472,5 +548,10 @@ public final class BackendDispatcher {
 
     public void shutdown() {
         async.shutdownNow();
+        try {
+            async.awaitTermination(settings.deliveryTimeoutMs(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
     }
 }

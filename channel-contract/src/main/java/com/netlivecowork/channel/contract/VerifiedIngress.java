@@ -8,7 +8,21 @@ import com.fasterxml.jackson.databind.JsonNode;
  */
 public record VerifiedIngress(String requestId, String externalAccountKey, Subject externalSubject,
                               ExternalScope externalScope, ExternalReplyTarget externalReplyTarget,
-                              String sourceEventKey, String delegationProofRef) {
+                              String sourceEventKey, String delegationProofRef, WeLinkRun weLinkRun) {
+
+    public VerifiedIngress(String requestId, String externalAccountKey, Subject externalSubject,
+                           ExternalScope externalScope, ExternalReplyTarget externalReplyTarget,
+                           String sourceEventKey, String delegationProofRef) {
+        this(requestId, externalAccountKey, externalSubject, externalScope, externalReplyTarget, sourceEventKey, delegationProofRef, null);
+    }
+
+    public record WeLinkRun(String runId, String toolSessionId, String messageId) {
+        public WeLinkRun {
+            Producer.requireText(runId, "runId");
+            Producer.requireText(toolSessionId, "toolSessionId");
+            Producer.requireText(messageId, "messageId");
+        }
+    }
 
     public VerifiedIngress {
         Producer.requireText(requestId, "requestId");

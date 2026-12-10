@@ -227,4 +227,37 @@ class InteractionCommandTest {
         assertTrue(assertInstanceOf(ChannelResponse.Rejected.class, command(unselected, "no-selection", "/reject"))
             .error().message().contains("/list 和 /use"));
     }
+
+    @Test void answerSupportsSingleQuestionMultiSelectAndExplicitMultiQuestionFormat() {
+        var multiChoice = new QuestionItem.Input.ChoiceInput(true, true, List.of(
+            QuestionItem.ChoiceOption.of("o-1", "Postgres"),
+            QuestionItem.ChoiceOption.of("o-2", "Redis"),
+            QuestionItem.ChoiceOption.of("o-3", "SQLite")));
+        pending("multi-select", new InteractionPrompt.Questions(List.of(), List.of(
+            new QuestionItem("q-1", List.of(new ContentPart.Text("p", "选择组件")), true, multiChoice)), null));
+        var multiAns = assertInstanceOf(InteractionResponse.Answer.class,
+            accepted("/answer 1，Redis, 自定义存储").response());
+        var choiceAns = assertInstanceOf(QuestionAnswer.ChoiceAnswer.class, multiAns.answers().get(0));
+        assertEquals(List.of("o-1", "o-2"), choiceAns.optionIds());
+        assertEquals("自定义存储", choiceAns.otherText());
+
+        var multiGroup = pending("multi-group", new InteractionPrompt.Questions(List.of(), List.of(
+            new QuestionItem("q-1", List.of(new ContentPart.Text("p1", "选择组件")), true, multiChoice),
+            new QuestionItem("q-2", List.of(new ContentPart.Text("p2", "补充说明")), true,
+                new QuestionItem.Input.TextInput())), null));
+        // Unstructured answer on multi-question is rejected without guessing (INV-60)
+        var unformatted = assertInstanceOf(ChannelResponse.Rejected.class,
+            command("/answer " + multiGroup.interactionRef() + " Postgres"));
+        assertEquals(ChannelErrorCode.INVALID_ARGUMENT, unformatted.error().errorCode());
+        assertTrue(unformatted.error().message().contains("1:答案1; 2:答案2"));
+
+        // Explicit numbered group answer succeeds
+        var grouped = assertInstanceOf(InteractionResponse.Answer.class,
+            accepted("/answer " + multiGroup.interactionRef() + " 1:1,2；2：用于生产报表").response());
+        assertEquals(2, grouped.answers().size());
+        var q1 = assertInstanceOf(QuestionAnswer.ChoiceAnswer.class, grouped.answers().get(0));
+        assertEquals(List.of("o-1", "o-2"), q1.optionIds());
+        var q2 = assertInstanceOf(QuestionAnswer.TextAnswer.class, grouped.answers().get(1));
+        assertEquals("用于生产报表", ((ContentPart.Text) q2.content().get(0)).text());
+    }
 }

@@ -69,6 +69,51 @@ final class L3EventController {
         return errorResponse(result);
     }
 
+    /** Stateless same-machine wakeup hint from cloud L3-lite Host (triggers immediate cursor pull). */
+    @PostMapping(path = "/api/v1/l3/hints", consumes = MediaType.APPLICATION_JSON_VALUE)
+    ResponseEntity<ObjectNode> hint(@RequestHeader(name = "Authorization", required = false) String authorization,
+                                    HttpServletRequest request) throws IOException {
+        if (request.getContentLengthLong() > 4096) {
+            return tooLarge();
+        }
+        String raw = readBounded(request.getInputStream(), 4096);
+        if (raw == null) {
+            return tooLarge();
+        }
+        com.fasterxml.jackson.databind.JsonNode body;
+        try {
+            body = Json.read(raw);
+        } catch (RuntimeException e) {
+            return ResponseEntity.badRequest().body(Json.obj().set("error", Json.obj()
+                .put("code", "INVALID_REQUEST").put("message", "Invalid hint payload").put("retryable", false)));
+        }
+        String serviceRef = body.path("serviceRef").asText("").trim();
+        String sessionId = body.path("sessionId").asText("").trim();
+        String kind = body.path("kind").asText("events").trim();
+        if (serviceRef.isEmpty() || sessionId.isEmpty()
+                || (!"events".equals(kind) && !"completion".equals(kind))) {
+            return ResponseEntity.badRequest().body(Json.obj().set("error", Json.obj()
+                .put("code", "INVALID_REQUEST").put("message", "serviceRef, sessionId, and valid kind are required")
+                .put("retryable", false)));
+        }
+        try {
+            runtime.requireServiceToken(serviceRef, authorization);
+        } catch (com.netlivecowork.channel.contract.ChannelContractException authError) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Json.obj().set("error", Json.obj()
+                .put("code", authError.code().name()).put("message", authError.getMessage())
+                .put("retryable", false)));
+        }
+        if ("completion".equals(kind)) {
+            var target = runtime.l3().registry().targetBySession(serviceRef, sessionId);
+            if (target != null && target.enabled()) {
+                runtime.l2().notifySessionCompleted(target.targetRef());
+            }
+        } else {
+            runtime.l3().onSessionEventHint(serviceRef, sessionId);
+        }
+        return ResponseEntity.accepted().body(Json.obj().put("status", "accepted"));
+    }
+
     private static ResponseEntity<ObjectNode> tooLarge() {
         return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(Json.obj().set("error", Json.obj()
             .put("code", "CONTENT_TOO_LARGE").put("message", "Event exceeds configured limit")

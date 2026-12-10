@@ -1,6 +1,11 @@
 package com.netlivecowork.channel.l2;
 
 import com.netlivecowork.channel.contract.VerifiedIngress;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.netlivecowork.channel.contract.ChannelContractException;
+import com.netlivecowork.channel.contract.ChannelErrorCode;
+import com.netlivecowork.channel.contract.SessionAccess;
+import com.netlivecowork.channel.contract.json.Json;
 import com.netlivecowork.channel.contract.adapter.EntryConfig;
 import com.netlivecowork.channel.contract.adapter.StopReason;
 import com.netlivecowork.channel.contract.port.AdapterCatalog;
@@ -46,6 +51,7 @@ public final class L2Module implements AutoCloseable {
     private final ManagedEntryService managedEntries;
     private final CompletionSubscriptions completionSubscriptions;
     private final AdmissionService admission;
+    private final WelinkGroupAccess welinkGroups;
 
     public L2Module(Db db, Clock clock, L2Settings settings, AdapterCatalog catalog, BackendAccessPort backend,
                     SecretBox secretBox) {
@@ -56,16 +62,19 @@ public final class L2Module implements AutoCloseable {
         L2Schema.apply(db);
         this.entries = new EntryRepository(db, clock);
         this.directory = new DirectoryRepository(db, clock);
+        this.welinkGroups = new WelinkGroupAccess(db, clock, directory);
         this.requests = new RequestRepository(db, clock);
         this.deliveries = new DeliveryRepository(db, clock);
         this.events = new EventRepository(db, clock);
         this.grants = new GrantService(db, clock, backend);
+        this.grants.bindWelinkGroups(welinkGroups);
         var hostSubscriptions = new HostSubscriptionDeliveries(db, directory, backend, grants);
         this.grants.bindHostSubscriptions(hostSubscriptions);
         this.dispatcher = new BackendDispatcher(settings, clock, entries, directory, requests, backend, grants);
+        this.dispatcher.bindWelinkGroups(welinkGroups);
         CommandInterpreter interpreter = new CommandInterpreter(directory, requests, grants);
         this.submit = new SubmitService(db, clock, settings, directory, requests, deliveries, interpreter,
-            dispatcher, grants, catalog);
+            dispatcher, grants, catalog, welinkGroups);
         this.admission = new AdmissionService(clock, settings, entries, directory, requests, submit);
 
         HostFacilities[] hostHolder = new HostFacilities[1];
@@ -106,9 +115,9 @@ public final class L2Module implements AutoCloseable {
             (entryRef, event) -> managerHolder[0].handleEvent(entryRef, event), entries, directory, deliveries,
             backend, secretBox, dispositionFactory, sessionAccess,
             new SessionHistoryService(db,clock,catalog,backend,grants,requests),
-            durableInbox);
+             durableInbox, welinkGroups);
         hostHolder[0] = hosts;
-        this.outbox = new OutboxService(settings, clock, entries, directory, deliveries, connections, grants);
+         this.outbox = new OutboxService(settings, clock, entries, directory, deliveries, connections, grants, welinkGroups);
         this.outbox.bindInbox(durableInbox);
         this.intake = new EventIntakeService(db, clock, settings, directory, requests, events, deliveries,
             backend);
@@ -182,7 +191,7 @@ public final class L2Module implements AutoCloseable {
         return sessionAccess.accessGeneration(managerCall(m),ref,workspace);
     }
     public boolean groupSession(String target) {
-        return false;
+        return welinkGroups.isGroupSession(target);
     }
     public com.netlivecowork.channel.contract.SessionAccess.Saved lookupSessionAccess(com.netlivecowork.channel.contract.SessionAccess.Manager m,String requestId) {return sessionAccess.lookup(managerCall(m),requestId,()->requireManager(m));}
 
@@ -233,7 +242,6 @@ public final class L2Module implements AutoCloseable {
             var entrySettings = welinkDefaultSettings.deepCopy();
             if (!entrySettings.has("env")) entrySettings.put("env", "prod");
             if (!entrySettings.has("channel")) entrySettings.put("channel", "NetLIVE Cowork");
-            if (!entrySettings.has("groupChatEnabled")) entrySettings.put("groupChatEnabled", true);
             existing = management.createEntry(new EntryConfig(settings.tenantRef(), settings.workspaceRef(), entryRef,
                 "WeLink", "bridgeruntime", 1, 1, 1, true,
                 entrySettings, java.util.Map.of(), null, reference.stored()), "welink:" + entryRef);
@@ -263,6 +271,116 @@ public final class L2Module implements AutoCloseable {
     public java.util.List<com.netlivecowork.channel.contract.SessionWorkspace> hostEntryWorkspaces(
             com.netlivecowork.channel.contract.SessionAccess.Manager manager, String service) {
         return backendAccess.creationWorkspaces(managerCall(manager), service).toCompletableFuture().join();
+    }
+
+    private EntryConfig groupManagementEntry(SessionAccess.Manager manager, String service, String expectedEntry) {
+        requireManager(manager);
+        var managed = managedEntries.findRecord(service, manager.principalRef(), "welink");
+        if (managed == null || (expectedEntry != null && !expectedEntry.equals(managed.entryRef()))) {
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "The WeLink entry is unavailable to this holder");
+        }
+        var current = entries.find(managed.entryRef());
+        if (current == null || !WelinkGroupAccess.ADAPTER.equals(current.adapterType())
+            || !EntryPermissionService.reference(managed.serviceRef(), managed.permissionRef()).stored().equals(current.channelPolicyRef())) {
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "The WeLink entry binding changed");
+        }
+        return current;
+    }
+
+    public ObjectNode welinkGroupChallenge(SessionAccess.Manager manager, String service, String entryRef) {
+        var entry = groupManagementEntry(manager, service, entryRef);
+        managedEntries.connectedEntry(service, manager.principalRef(), "welink");
+        return welinkGroups.challenge(entry, manager.principalRef(), manager.subject());
+    }
+
+    public ObjectNode welinkGroupAccess(SessionAccess.Manager manager, String service) {
+        requireManager(manager);
+        if (managedEntries.findRecord(service, manager.principalRef(), "welink") == null) {
+            var empty = Json.obj();
+            empty.putArray("groups");
+            return empty;
+        }
+        return welinkGroups.list(groupManagementEntry(manager, service, null), manager.principalRef());
+    }
+
+    public ObjectNode welinkGroupWorkspaces(SessionAccess.Manager manager, String service, String entryRef) {
+        groupManagementEntry(manager, service, entryRef);
+        var result = Json.obj();
+        var items = result.putArray("workspaces");
+        for (var workspace : hostEntryWorkspaces(manager, service)) {
+            if (workspace.canCreate()) items.addObject().put("workspaceRef", workspace.sessionWorkspaceRef()).put("label", workspace.label());
+        }
+        return result;
+    }
+
+    public ObjectNode confirmWelinkGroupDisclosure(SessionAccess.Manager manager, String service, String groupRef,
+                                                  String workspace, long revision, long audienceRevision) {
+        var entry = groupManagementEntry(manager, service, null);
+        if (hostEntryWorkspaces(manager, service).stream()
+            .noneMatch(w -> w.canCreate() && w.sessionWorkspaceRef().equals(workspace))) {
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "The workspace is unavailable to this holder");
+        }
+        requireManager(manager);
+        welinkGroups.confirmDisclosure(entry, groupRef, manager.principalRef(), workspace, revision, audienceRevision);
+        return welinkGroups.list(entry, manager.principalRef());
+    }
+
+    public ObjectNode revokeWelinkGroupDisclosure(SessionAccess.Manager manager, String service, String ref, long revision) {
+        var entry = groupManagementEntry(manager, service, null);
+        welinkGroups.revokeDisclosure(entry, ref, manager.principalRef(), revision);
+        return welinkGroups.list(entry, manager.principalRef());
+    }
+
+    public ObjectNode inviteWelinkMember(SessionAccess.Manager manager, String service, String groupRef,
+                                         String account, String subject, String principal, boolean submit, boolean approve) {
+        var entry = groupManagementEntry(manager, service, null);
+        return welinkGroups.invite(entry, groupRef, manager.principalRef(), account, subject, principal, submit, approve);
+    }
+
+    public ObjectNode redeemWelinkInvitation(String invitation, String verifiedSubject) {
+        return welinkGroups.redeem(invitation, verifiedSubject);
+    }
+
+    public void startWelinkBrowserLogin(String invitation, String state, String browserNonce) {
+        welinkGroups.startBrowserLogin(invitation, state, browserNonce);
+    }
+
+    public String consumeWelinkBrowserLogin(String state, String browserNonce) {
+        return welinkGroups.consumeBrowserLogin(state, browserNonce);
+    }
+
+    public ObjectNode redeemWelinkBrowserInvitation(String invitationDigest, String verifiedSubject) {
+        return welinkGroups.redeemDigest(invitationDigest, verifiedSubject);
+    }
+
+    public ObjectNode revokeWelinkMember(SessionAccess.Manager manager, String service, String groupRef, String account) {
+        var entry = groupManagementEntry(manager, service, null);
+        welinkGroups.revokeMember(entry, groupRef, manager.principalRef(), account);
+        return Json.obj().put("status", "revoked");
+    }
+
+    public ObjectNode changeWelinkGroupSession(SessionAccess.Manager manager, String service, String groupRef,
+                                               String requestId, long expectedSelection) {
+        if (requestId == null || !requestId.matches("[a-zA-Z0-9._~-]{1,128}") || expectedSelection < 0)
+            throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Invalid group session change");
+        var entry = groupManagementEntry(manager, service, null);
+        var plan = welinkGroups.beginSessionChange(entry, groupRef, manager.principalRef(), requestId, expectedSelection);
+        if (plan.result() != null) return WelinkGroupAccess.sessionResult(plan.result(), expectedSelection);
+        var call = new com.netlivecowork.channel.contract.TrustedCall(entry.tenantRef(), entry.workspaceRef(),
+            entry.entryRef(), manager.principalRef(), manager.authenticationRef(), entry.revision(), manager.validUntil(),
+            new com.netlivecowork.channel.contract.WeLinkGroupExecution(groupRef, plan.ownerSubject(), plan.ownerSubject(),
+                plan.groupRevision(), "session.create"));
+        var key = "wg-create-" + com.netlivecowork.channel.infra.Digests.sha256(groupRef + "\0" + requestId);
+        try {
+            var created = backendAccess.createSession(call, key, plan.workspace(), "", false).toCompletableFuture().join();
+            return welinkGroups.finishSessionChange(entry, groupRef, manager.principalRef(), requestId, plan, created);
+        } catch (java.util.concurrent.CompletionException failure) {
+            if (failure.getCause() instanceof com.netlivecowork.channel.contract.SessionCreation.NotStarted notStarted) {
+                welinkGroups.releaseUnstartedSessionChange(groupRef, requestId);
+                throw notStarted;
+            }
+            throw failure;
+        }
     }
 
     public DirectoryRepository.DestinationRow completionDestination(
@@ -334,9 +452,11 @@ public final class L2Module implements AutoCloseable {
     public com.fasterxml.jackson.databind.node.ObjectNode createCompletionSubscription(
             com.netlivecowork.channel.contract.SessionAccess.Manager manager, String service, String kind,
             String target, long epoch, String requestId) {
-        return completionSubscriptions.create(managerCall(manager), service, kind, target, epoch, requestId, () -> {
+        var existing = managedEntries.findRecord(service, manager.principalRef(), kind);
+        String effectiveService = existing != null ? existing.serviceRef() : service;
+        return completionSubscriptions.create(managerCall(manager), effectiveService, kind, target, epoch, requestId, () -> {
             var entry = managedEntries.connectedEntry(service, manager.principalRef(), kind);
-            var destination = completionDestination(manager, service, entry.entryRef(), entry.permissionRef(), target, kind);
+            var destination = completionDestination(manager, entry.serviceRef(), entry.entryRef(), entry.permissionRef(), target, kind);
             var grant = grants.currentHostEntry(entry.entryRef(), target, null, null);
             return new CompletionSubscriptions.AuthorizedDestination(destination, grant);
         });
@@ -382,9 +502,9 @@ public final class L2Module implements AutoCloseable {
     public com.fasterxml.jackson.databind.node.ObjectNode connectManagedEntry(
             com.netlivecowork.channel.contract.SessionAccess.Manager manager, String serviceRef, String kind) {
         requireManager(manager);
-        return managedEntries.connect(serviceRef, manager.principalRef(), kind,
-            (entryRef, permissionRef, entryKind, relayDigest) ->
-                registerHostEntry(manager, serviceRef, entryRef, permissionRef, entryKind, relayDigest));
+        return managedEntries.connectScoped(serviceRef, manager.principalRef(), kind,
+            (storedServiceRef, entryRef, permissionRef, entryKind, relayDigest) ->
+                registerHostEntry(manager, storedServiceRef, entryRef, permissionRef, entryKind, relayDigest));
     }
 
     public com.fasterxml.jackson.databind.node.ObjectNode welinkEntryAuth(
@@ -484,6 +604,10 @@ public final class L2Module implements AutoCloseable {
     }
 
     /** 周期任务：回收陈旧派发、派发、投递、重试关联、连接监督。返回本轮动作数。 */
+    public void notifySessionCompleted(String targetRef) {
+        completionSubscriptions.notifySessionCompleted(targetRef);
+    }
+
     public int tick() {
         durableInbox.sweep();
         int actions = 0;

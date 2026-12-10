@@ -82,13 +82,21 @@ public final class AdmissionService {
 
         boolean sharedAudience = input.externalReplyTarget() != null
             && input.externalReplyTarget().audience() != VerifiedIngress.Audience.PERSONAL;
+        if (WelinkGroupAccess.ADAPTER.equals(entry.adapterType())) {
+            boolean groupScope = input.externalScope() != null && WelinkGroupAccess.SCOPE.equals(input.externalScope().namespace());
+            if ((sharedAudience || groupScope) && (!groupScope || !sharedAudience
+                || input.externalReplyTarget().audience() != VerifiedIngress.Audience.SHARED
+                || !input.externalReplyTarget().key().equals("group:" + input.externalScope().key())
+                || input.externalReplyTarget().protocolData() == null
+                || !input.externalScope().key().equals(input.externalReplyTarget().protocolData().path("imGroupId").asText()))) {
+                throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "The WeLink group reply destination does not match the scope");
+            }
+        }
         // 个人范围/目的地把内部主体与绑定版本编进标识：换绑后旧标识不再可达（INV-54、55）。
         String personalScope = callerRef + "#" + bindingRevision;
         String scopeRef = null;
         if (input.externalScope() != null) {
-            scopeRef = "scope-" + shortHash(entry.tenantRef(), entry.workspaceRef(), entry.entryRef(),
-                String.valueOf(entry.accountBindingEpoch()), input.externalScope().namespace(),
-                input.externalScope().key(), sharedAudience ? "" : personalScope);
+            scopeRef = externalScopeRef(entry, input.externalScope().namespace(), input.externalScope().key(), sharedAudience ? "" : personalScope);
             directory.ensureScope(new DirectoryRepository.ScopeRow(entry.tenantRef(), entry.workspaceRef(),
                 scopeRef, entry.entryRef(), entry.accountBindingEpoch(),
                 sharedAudience ? null : callerRef,
@@ -106,9 +114,16 @@ public final class AdmissionService {
             scopeRef, destinationRef, input.externalAccountKey(),
             clock.instant().plus(settings.admissionTtl()), input.externalSubject().kind().name(),
             input.externalSubject().key(), bindingRevision, entry.accountBindingEpoch()));
+        if (input.weLinkRun() != null && sharedAudience && WelinkGroupAccess.ADAPTER.equals(entry.adapterType())) {
+            requests.registerWelinkRun(entry, admissionRef, input.externalSubject().key(), input.weLinkRun());
+        }
         return new IngressResolution(admissionRef,
             new IngressRequest.Identity(entry.entryRef(), callerRef),
             new IngressRequest.Routing(scopeRef, destinationRef));
+    }
+
+    void closeWelinkRun(EntryConfig entry, String runId, String toolSessionId) {
+        requests.closeWelinkRun(entry, runId, toolSessionId);
     }
 
     String ensureDestination(EntryConfig entry, String callerRef, long bindingRevision,
@@ -262,7 +277,12 @@ public final class AdmissionService {
         }
     }
 
-    private String shortHash(String... parts) {
+    static String externalScopeRef(EntryConfig entry, String namespace, String key, String personal) {
+        return "scope-" + shortHash(entry.tenantRef(), entry.workspaceRef(), entry.entryRef(),
+            String.valueOf(entry.accountBindingEpoch()), namespace, key, personal);
+    }
+
+    private static String shortHash(String... parts) {
         return Digests.sha256(String.join("\u0000", parts)).substring(0, 23);
     }
 }

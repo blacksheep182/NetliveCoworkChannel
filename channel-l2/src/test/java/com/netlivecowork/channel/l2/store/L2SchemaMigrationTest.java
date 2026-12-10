@@ -42,9 +42,9 @@ class L2SchemaMigrationTest {
         try (Db db = Db.memory()) {
             assertEquals(0, db.userVersion());
             L2Schema.apply(db);
-            assertEquals(3, db.userVersion());
+            assertEquals(4, db.userVersion());
             L2Schema.apply(db);
-            assertEquals(3, db.userVersion());
+            assertEquals(4, db.userVersion());
 
             List<String> plan = db.query(
                 "EXPLAIN QUERY PLAN SELECT delivery_id FROM l2_outbox WHERE status='PENDING' AND next_attempt_at <= '2026-01-01T00:00:00Z'",

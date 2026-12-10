@@ -40,12 +40,9 @@ public final class PlainTextRenderer {
         });
         addField(lines, "工作空间", receipt.workspaceLabel());
         addField(lines, "会话", receipt.sessionLabel());
+        addField(lines, "任务类型", receipt.taskScopeLabel());
         addField(lines, "用户提问", receipt.query());
-        lines.add("任务状态：" + switch (receipt.status()) {
-            case "failed" -> "失败";
-            case "cancelled" -> "已取消";
-            default -> "已完成";
-        });
+        lines.add("任务状态：" + receipt.statusLabel());
         if (receipt.result() != null && !receipt.result().isBlank()) {
             lines.add("执行结果：\n" + receipt.result());
         } else {

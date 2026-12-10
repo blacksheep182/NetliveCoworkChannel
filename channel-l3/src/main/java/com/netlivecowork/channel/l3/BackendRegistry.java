@@ -105,7 +105,10 @@ public final class BackendRegistry {
         if(epoch<1 || existing!=null && existing.resourceEpoch()!=epoch)
             throw new com.netlivecowork.channel.contract.ChannelContractException(com.netlivecowork.channel.contract.ChannelErrorCode.BINDING_CONFLICT,"Session incarnation changed; explicit resource registration is required");
         String target=existing==null?"target-"+com.netlivecowork.channel.infra.Digests.sha256(String.join("\u0000",call.tenantRef(),call.workspaceRef(),service.serviceRef(),session,Long.toString(epoch))).substring(0,32):existing.targetRef();
-        return new TargetRegistration(target,call.tenantRef(),call.workspaceRef(),null,service.serviceRef(),session,epoch,title,
+        String ownerRef = call.principalRef() != null && !call.principalRef().isBlank()
+            ? call.principalRef()
+            : (existing == null ? null : existing.ownerPrincipalRef());
+        return new TargetRegistration(target,call.tenantRef(),call.workspaceRef(),ownerRef,service.serviceRef(),session,epoch,title,
             existing==null?null:existing.agentRef(),existing==null?List.of("text"):existing.capabilities(),TargetSummary.Availability.ONLINE,
             existing==null?1:existing.bindingRevision(),true);
     }
@@ -117,7 +120,8 @@ public final class BackendRegistry {
                                 binding_revision, enabled, updated_at)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(target_ref) DO UPDATE SET tenant_ref=excluded.tenant_ref,
-              workspace_ref=excluded.workspace_ref, owner_principal_ref=excluded.owner_principal_ref,
+              workspace_ref=excluded.workspace_ref,
+              owner_principal_ref=COALESCE(excluded.owner_principal_ref, targets.owner_principal_ref),
               service_ref=excluded.service_ref, session_id=excluded.session_id,
               resource_epoch=excluded.resource_epoch, label=excluded.label, agent_ref=excluded.agent_ref,
               capabilities=excluded.capabilities, availability=excluded.availability,

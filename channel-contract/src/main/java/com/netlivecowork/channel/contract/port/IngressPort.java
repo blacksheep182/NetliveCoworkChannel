@@ -5,6 +5,7 @@ import com.netlivecowork.channel.contract.ChannelOperation;
 import com.netlivecowork.channel.contract.IngressRequest;
 import com.netlivecowork.channel.contract.IngressResolution;
 import com.netlivecowork.channel.contract.VerifiedIngress;
+import com.netlivecowork.channel.contract.WeLinkGroupAudience;
 import java.util.concurrent.CompletionStage;
 
 /**
@@ -17,6 +18,24 @@ public interface IngressPort {
     CompletionStage<ChannelResponse> submit(String admissionRef, IngressRequest request);
 
     CompletionStage<ChannelResponse> lookup(String admissionRef, String requestId);
+
+    /** Requires a verified platform roster. A chat message or an admin-supplied list is not a roster. */
+    default CompletionStage<Void> reportWeLinkGroupAudience(WeLinkGroupAudience audience) {
+        return java.util.concurrent.CompletableFuture.failedFuture(new UnsupportedOperationException("WeLink audience"));
+    }
+
+    /** Consumes the holder's one-time code received in a verified WeLink group message. */
+    default CompletionStage<Void> connectWeLinkGroup(String groupId, String senderAccount, String code) {
+        return java.util.concurrent.CompletableFuture.failedFuture(new UnsupportedOperationException("WeLink group connection"));
+    }
+
+    default CompletionStage<Void> confirmWeLinkGroupMember(String groupId, String senderAccount, String code) {
+        return java.util.concurrent.CompletableFuture.failedFuture(new UnsupportedOperationException("WeLink group member confirmation"));
+    }
+
+    default CompletionStage<Void> closeWeLinkRun(String runId, String toolSessionId) {
+        return java.util.concurrent.CompletableFuture.completedFuture(null);
+    }
 
     /** Adapter history capability is only a ceiling; L2 still checks identity and history.read. */
     default CompletionStage<com.netlivecowork.channel.contract.SessionHistory.Page> queryHistory(

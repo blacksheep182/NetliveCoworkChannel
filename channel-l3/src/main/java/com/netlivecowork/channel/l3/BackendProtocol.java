@@ -18,10 +18,15 @@ final class BackendProtocol {
     private final BackendIdentityResolver identities;
     private final Clock clock;
     private final Db db;
+    private final ServiceCredentialResolver credentials;
     private final java.util.concurrent.ConcurrentHashMap<String, CachedCaps> capsCache = new java.util.concurrent.ConcurrentHashMap<>();
     private L3LiteClient lite;
     BackendProtocol(BackendTransport client, BackendIdentityResolver identities, Clock clock, Db db) {
-        this.client = client; this.identities = identities; this.clock = clock; this.db = db;
+        this(client, identities, clock, db, ServiceCredentialResolver.NOOP);
+    }
+    BackendProtocol(BackendTransport client, BackendIdentityResolver identities, Clock clock, Db db,
+                    ServiceCredentialResolver credentials) {
+        this.client = client; this.identities = identities; this.clock = clock; this.db = db; this.credentials = credentials;
     }
     void bindLite(L3LiteClient lite) { this.lite = lite; }
     L3LiteClient lite() { return lite; }
@@ -127,11 +132,14 @@ final class BackendProtocol {
         return facts(service, target, rawCaps, isLite(service, rawCaps));
     }
     TargetOwnership facts(BackendService service, TargetRegistration target, JsonNode rawCaps, boolean liteMode) throws IOException, InterruptedException {
+        return facts(service, target, rawCaps, liteMode, null);
+    }
+    TargetOwnership facts(BackendService service, TargetRegistration target, JsonNode rawCaps, boolean liteMode, TrustedCall call) throws IOException, InterruptedException {
         var r = registration(service);
         if (liteMode) {
             var caps = lite.parseCapabilities(rawCaps);
             require(r.backendId().equals(caps.backendId()), "backend protocol identity mismatch");
-            var detail = lite.sessionDetail(service, target);
+            var detail = lite.sessionDetail(service, target, call);
             String principal = identities.principalRef(service.serviceRef(), detail.ownerIssuer(), detail.ownerSubject());
             require(principal != null && !principal.isBlank(), "backend owner cannot be mapped");
             return new TargetOwnership(target.targetRef(), principal,
@@ -159,13 +167,14 @@ final class BackendProtocol {
             r.backendId() + "/" + target.sessionId() + "/" + target.resourceEpoch() + "/" + revision,
             target.resourceEpoch(),revision,expiry);
     }
-    SessionCreationBackend creationBackend(BackendRegistry registry,String sink) {
-        return new SessionCreationBackend(db,clock,client,identities,registry,this,sink);
+    SessionCreationBackend creationBackend(BackendRegistry registry,String sink, LiteEventPump eventPump) {
+        return new SessionCreationBackend(db,clock,client,identities,registry,this,sink,eventPump);
     }
     SessionWorkspace workspace(BackendService service,String id,String label,boolean canCreate) {
         if(!id.matches("ws-[a-f0-9]{32}") && !id.matches("ws_[a-f0-9]{24}"))throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid workspace identity");
         String ref="sws-"+com.netlivecowork.channel.infra.Digests.sha256(service.serviceRef()+"\u0000"+registration(service).backendId()+"\u0000"+id);
-        return new SessionWorkspace(ref,label,canCreate);
+        String location = service.accessType() == AccessType.CLOUD ? "cloud" : "local";
+        return new SessionWorkspace(ref,label,canCreate,location);
     }
     OwnedSessionCatalog.Discovery discoverOwnedSessions(BackendRegistry registry, TrustedCall call)
             throws IOException, InterruptedException {
@@ -205,6 +214,50 @@ final class BackendProtocol {
         return new com.netlivecowork.channel.contract.SessionAccess.Manager(principal,com.netlivecowork.channel.infra.Ids.next("cowork-auth"),clock.instant().plusSeconds(30),issuer,subject);
     }
     record Authorized(Map<String,String> headers, String digest) {}
+
+    Authorized authorizeGroup(BackendService service, TrustedCall call, String sessionId, long epoch,
+                              String method, String path, JsonNode body, String requestKey) {
+        var group = call.group();
+        var r = registration(service);
+        require(group != null && "w3-desktop-session".equals(r.adapterId())
+            && call.principalRef().equals(identities.principalRef(service.serviceRef(), "w3", group.subject())),
+            "Invalid WeLink group delegation actor or Host");
+        String secret = service.credentialRef() == null ? null : credentials.resolve(service.credentialRef());
+        require(secret != null && !secret.isBlank(), "Group Host credential is unavailable");
+        long expires = clock.instant().plusSeconds(30).getEpochSecond();
+        if (call.deadline() != null) expires = Math.min(expires, call.deadline().getEpochSecond());
+        var claims = Json.obj().put("kind", "welink-group-v1").put("backend", r.backendId()).put("client", r.clientId())
+            .put("tenant", r.tenantId()).put("workspace", r.workspaceId()).put("session", sessionId).put("epoch", epoch)
+            .put("group", group.groupRef()).put("revision", group.revision()).put("owner", group.owner())
+            .put("actor", group.subject()).put("action", group.action()).put("method", method).put("path", path)
+            .put("key", requestKey).put("body", ProtocolJson.digest(body)).put("expires", expires);
+        try {
+            byte[] raw = Json.write(claims).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            var mac = javax.crypto.Mac.getInstance("HmacSHA256");
+            mac.init(new javax.crypto.spec.SecretKeySpec(secret.getBytes(java.nio.charset.StandardCharsets.UTF_8), "HmacSHA256"));
+            String token = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(raw) + "."
+                + java.util.HexFormat.of().formatHex(mac.doFinal(raw));
+            claims.remove("expires");
+            return new Authorized(Map.of("X-Expected-Resource-Epoch", Long.toString(epoch),
+                "X-Channel-Group-Delegation", token), "group:" + ProtocolJson.digest(claims));
+        } catch (java.security.GeneralSecurityException error) {
+            throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Group Host delegation is unavailable");
+        }
+    }
+
+    OperationLookup lookupGroup(BackendService service, TargetRegistration target, Dispatch row, TrustedCall call,
+                                DispatchStore dispatches) throws IOException, InterruptedException {
+        require(target != null && row.matches(new TargetResolver.Resolved(target, service)), "Original group resource changed");
+        boolean interaction = row.commandType() == CommandType.INTERACTION_RESPOND;
+        String action = interaction ? "interaction.respond" : "message.submit";
+        String path = PREFIX + "/receipts/" + PythonBackendClient.encode(row.requestKey());
+        String subject = call.group().subject();
+        var auth = authorizeGroup(service, call, row.sessionId(), row.resourceEpoch(), "GET", path, Json.obj(), row.requestKey());
+        JsonNode response = successful(client.exchange(service, "GET", path + "?action=" + action + "&principal="
+            + PythonBackendClient.encode(subject) + "&session_id=" + PythonBackendClient.encode(row.sessionId()), null, auth.headers()));
+        if (interaction) return liteInteractionResult(response, row, call, subject, dispatches);
+        return liteMessageResult(response, row, call, subject, dispatches);
+    }
     Authorized authorize(BackendService service, TargetRegistration target, TrustedCall call, String action,
                          String method, String path, JsonNode body, String requestKey) {
         var r = registration(service);
@@ -254,7 +307,7 @@ final class BackendProtocol {
 
     L3LiteClient.SessionDetail requireLiteOwner(BackendService service, TargetRegistration target, TrustedCall call)
             throws IOException, InterruptedException {
-        var detail = lite.sessionDetail(service, target);
+        var detail = lite.sessionDetail(service, target, call);
         if (!call.principalRef().equals(identities.principalRef(service.serviceRef(),
                 detail.ownerIssuer(), detail.ownerSubject()))) {
             throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "The CoWork session owner changed");
@@ -262,12 +315,26 @@ final class BackendProtocol {
         return detail;
     }
 
-    Authorized authorizeLiteInteraction(L3LiteClient.SessionDetail owner, String path, JsonNode body) {
+    Authorized authorizeLiteInteraction(BackendService service, TargetRegistration target,
+                                        L3LiteClient.SessionDetail owner, TrustedCall call, String path, JsonNode body) {
         var bound = Json.obj().put("backend_id", owner.backendId()).put("session_id", owner.sessionId())
             .put("resource_epoch", owner.resourceEpoch()).put("subject_issuer", owner.ownerIssuer())
             .put("subject", owner.ownerSubject()).put("path", path);
         bound.set("body", body);
-        return new Authorized(lite.interactionHeaders(owner.resourceEpoch()), "lite:" + ProtocolJson.digest(bound));
+        var headers = lite.liteHeaders(service, call, "interaction.respond", "POST", path,
+            owner.resourceEpoch(), target.sessionId(), body);
+        return new Authorized(headers, "lite:" + ProtocolJson.digest(bound));
+    }
+
+    Authorized authorizeLiteMessage(BackendService service, TargetRegistration target,
+                                    L3LiteClient.SessionDetail owner, TrustedCall call, String path, JsonNode body) {
+        var bound = Json.obj().put("backend_id", owner.backendId()).put("session_id", owner.sessionId())
+            .put("resource_epoch", owner.resourceEpoch()).put("subject_issuer", owner.ownerIssuer())
+            .put("subject", owner.ownerSubject()).put("path", path);
+        bound.set("body", body);
+        var headers = lite.liteHeaders(service, call, "message.submit", "POST", path,
+            owner.resourceEpoch(), target.sessionId(), body);
+        return new Authorized(headers, "lite:" + ProtocolJson.digest(bound));
     }
 
     OperationLookup lookupInteraction(BackendService service,TargetRegistration target,Dispatch row,TrustedCall call,DispatchStore dispatches)
@@ -280,7 +347,7 @@ final class BackendProtocol {
         if (digest != null && digest.startsWith("lite:")) {
             var owner = requireLiteOwner(service, target, call);
             var receipt = lite.lookupReceipt(service, row.requestKey(), "interaction.respond",
-                owner.ownerSubject(), row.sessionId(), row.resourceEpoch());
+                owner.ownerSubject(), row.sessionId(), row.resourceEpoch(), call);
             return liteInteractionResult(receipt.raw(), row, call, owner.ownerSubject(), dispatches);
         }
         var path=sessionPath(row.sessionId())+"/interaction-responses/"+PythonBackendClient.encode(row.requestKey());
@@ -429,19 +496,23 @@ final class BackendProtocol {
         var owner = requireLiteOwner(service, target, call);
         String subject = owner.ownerSubject();
         var looked = lite.lookupReceipt(service, row.requestKey(), "message.submit", subject,
-            row.sessionId(), row.resourceEpoch());
-        JsonNode raw = looked.raw();
+            row.sessionId(), row.resourceEpoch(), call);
+        return liteMessageResult(looked.raw(), row, call, subject, dispatches);
+    }
+
+    OperationLookup liteMessageResult(JsonNode raw, Dispatch row, TrustedCall call, String subject, DispatchStore dispatches) {
         require(row.requestKey().equals(Json.text(raw, "request_key"))
             && "message.submit".equals(Json.text(raw, "action"))
             && row.resourceEpoch() == Json.reqLong(raw, "resource_epoch"),
             "Message receipt binding changed");
-        if ("unknown".equals(looked.status())) {
+        String status = Json.text(raw, "status");
+        if ("unknown".equals(status)) {
             return unknown(row.operationRef());
         }
         require(row.sessionId().equals(Json.text(raw, "session_id"))
             && subject.equals(Json.text(raw, "principal")),
             "Message receipt owner or session changed");
-        if ("accepted".equals(looked.status()) || "applied".equals(looked.status())) {
+        if ("accepted".equals(status) || "applied".equals(status)) {
             JsonNode nativeReceipt = Json.obj(raw, "receipt");
             require(("channel:" + row.requestKey()).equals(Json.text(nativeReceipt, "request_id"))
                 && "message.submit".equals(Json.text(nativeReceipt, "action"))
@@ -455,7 +526,7 @@ final class BackendProtocol {
             dispatches.recordAccepted(row.operationRef(), receipt);
             return new OperationLookup(row.operationRef(), DispatchStatus.AGENT_ACCEPTED, receipt, null);
         }
-        if ("rejected".equals(looked.status())) {
+        if ("rejected".equals(status)) {
             JsonNode nativeReceipt = Json.obj(raw, "receipt");
             require(("channel:" + row.requestKey()).equals(Json.text(nativeReceipt, "request_id"))
                 && "message.submit".equals(Json.text(nativeReceipt, "action"))
@@ -525,7 +596,8 @@ final class BackendProtocol {
             JsonNode error = Json.obj(n,"error");
             Json.onlyFields(error,"code","message","retryable","retry_after_ms");
             return java.util.Set.of("INVALID_REQUEST","UNSUPPORTED_CONTENT","INTERACTION_PENDING","SESSION_BUSY",
-                "CONTENT_TOO_LARGE","UNSUPPORTED_CAPABILITY","RATE_LIMITED","INTERACTION_STALE","PERMISSION_DENIED","REQUEST_CONFLICT").contains(Json.text(error,"code"))
+                "CONTENT_TOO_LARGE","UNSUPPORTED_CAPABILITY","RATE_LIMITED","INTERACTION_STALE",
+                "INTERACTION_NOT_ACTIONABLE","PERMISSION_DENIED","REQUEST_CONFLICT").contains(Json.text(error,"code"))
                 && error.path("retryable").isBoolean() && !Json.text(error,"message").isBlank();
         } catch (RuntimeException e) { return false; }
     }
@@ -539,7 +611,7 @@ final class BackendProtocol {
             case "INTERACTION_STALE" -> ChannelErrorCode.INTERACTION_STALE;
             case "REQUEST_CONFLICT" -> ChannelErrorCode.REQUEST_CONFLICT;
             case "UNSUPPORTED_CONTENT" -> ChannelErrorCode.UNSUPPORTED_CONTENT;
-            case "UNSUPPORTED_CAPABILITY" -> ChannelErrorCode.UNSUPPORTED_CAPABILITY;
+            case "UNSUPPORTED_CAPABILITY", "INTERACTION_NOT_ACTIONABLE" -> ChannelErrorCode.UNSUPPORTED_CAPABILITY;
             case "SESSION_BUSY", "INTERACTION_PENDING" -> ChannelErrorCode.UNAVAILABLE;
             case "PERMISSION_DENIED", "DELEGATION_UNAVAILABLE" -> ChannelErrorCode.PERMISSION_DENIED;
             case "RATE_LIMITED" -> ChannelErrorCode.RATE_LIMITED;
@@ -548,6 +620,7 @@ final class BackendProtocol {
         String message = Json.text(error,"message");
         if ("INTERACTION_PENDING".equals(backendCode)) message = "会话正在等待人工交互，请先在 CoWork 中完成待处理的交互，再发送消息。";
         if ("SESSION_BUSY".equals(backendCode)) message = "会话仍在运行，暂不接受新一轮消息。请等待本轮完成后再发送。";
+        if ("INTERACTION_NOT_ACTIONABLE".equals(backendCode)) message = "该授权出于安全策略不支持在当前渠道批准，请回到 CoWork 桌面端确认，或发送 /reject 拒绝。";
         Long retryAfter = Json.optLong(error,"retry_after_ms",0L);
         require(retryAfter >= 0,"invalid rejection retry delay");
         return new ChannelError(code.name(),message,error.path("retryable").booleanValue(),null,

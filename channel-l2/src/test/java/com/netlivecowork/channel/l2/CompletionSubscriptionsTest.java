@@ -7,6 +7,7 @@ import com.netlivecowork.channel.contract.ChannelContractException;
 import com.netlivecowork.channel.contract.ChannelErrorCode;
 import com.netlivecowork.channel.contract.CompletionEventPage;
 import com.netlivecowork.channel.contract.EventSource;
+import com.netlivecowork.channel.contract.EventPayload;
 import com.netlivecowork.channel.contract.EventType;
 import com.netlivecowork.channel.contract.TrustedCall;
 import com.netlivecowork.channel.contract.VerifiedBackendEvent;
@@ -99,10 +100,13 @@ class CompletionSubscriptionsTest {
             var clock = new TestModule.MutableClock(now);
             var head = new AtomicReference<>(new CompletionEventPage("d:10", List.of(), false));
             var page = new AtomicReference<>(head.get());
+            var firstPage = new AtomicReference<CompletionEventPage>();
             var backend = (BackendAccessPort) Proxy.newProxyInstance(BackendAccessPort.class.getClassLoader(),
                 new Class<?>[]{BackendAccessPort.class}, (proxy, method, args) -> {
                     if (!"readCompletionEvents".equals(method.getName())) throw new AssertionError(method.getName());
-                    return CompletableFuture.completedFuture(args[4] == null ? head.get() : page.get());
+                    if (args[4] == null) return CompletableFuture.completedFuture(head.get());
+                    return CompletableFuture.completedFuture("d:10".equals(args[4]) && firstPage.get() != null
+                        ? firstPage.get() : page.get());
                 });
             var directory = new DirectoryRepository(db, clock);
             var grants = new GrantService(db, clock, backend);
@@ -148,21 +152,24 @@ class CompletionSubscriptionsTest {
 
                 var completed = new VerifiedBackendEvent("backend-completion", new EventSource("svc/session/1", "done"),
                     null, "target", null, EventType.TASK_COMPLETED, now, null,
-                    new AgentEventPayload.TaskCompleted("task", 11, List.of(), List.of()));
-                page.set(new CompletionEventPage("d:11", List.of(completed), false));
+                    new AgentEventPayload.TaskCompleted("task", 12, List.of(), List.of(),
+                        new EventPayload.TaskCompletion(null, "done", "child")));
+                firstPage.set(new CompletionEventPage("d:11", List.of(), false, true));
+                page.set(new CompletionEventPage("d:12", List.of(completed), false));
                 subs.poll();
-                await(() -> "d:11".equals(db.queryOne(
+                await(() -> "d:12".equals(db.queryOne(
                     "SELECT payload FROM l2_kv_store WHERE kind='LOCAL_SUB_CURSOR' AND k1=?", r -> r.getString(1), ref)));
                 var notice = PacketJson.decDelivery(db.queryOne("SELECT delivery_json FROM l2_outbox", r -> r.getString(1)));
                 assertEquals("session_subscription", notice.presentation().notification().origin());
                 assertEquals(EventType.TASK_COMPLETED, notice.packet().type());
+                assertEquals("child", notice.completionReceipt().taskScope());
                 assertTrue(grants.beginDelivery(notice.deliveryId(), "owner", "web-chat"));
                 int count = db.queryOne("SELECT count(*) FROM l2_outbox", r -> r.getInt(1));
                 assertEquals(1, count);
 
-                page.set(new CompletionEventPage("d:11", List.of(), true));
+                page.set(new CompletionEventPage("d:12", List.of(), true));
                 await(() -> {
-                    clock.advanceMillis(3000);
+                    clock.advanceMillis(60000);
                     subs.poll();
                     return "gap".equals(subs.get("svc", "owner", ref).path("state").asText());
                 });

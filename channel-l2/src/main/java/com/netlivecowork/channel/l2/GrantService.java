@@ -238,6 +238,10 @@ public final class GrantService {
     }
 
     boolean current(String operationRef) {
+        if (welinkGroups != null) {
+            var group = welinkGroups.operation(operationRef);
+            if (group != null) return welinkGroups.current(group);
+        }
         String stored = db.queryOne("SELECT payload FROM l2_kv_store WHERE kind='AUTH_BASIS' AND k1=? AND k2='' AND k3=''",
             rs -> rs.getString(1), operationRef);
         if (stored == null) {
@@ -283,6 +287,12 @@ public final class GrantService {
         return b.has("owner") && a.owner().equals(b.path("owner").asText());
     }
 
+    private WelinkGroupAccess welinkGroups;
+
+    void bindWelinkGroups(WelinkGroupAccess groups) {
+        this.welinkGroups = groups;
+    }
+
     /** 授权复验与持久领取在同一短事务内竞争撤销。 */
     boolean begin(String operationRef, BooleanSupplier claim) {
         String stored = db.queryOne("SELECT payload FROM l2_kv_store WHERE kind='AUTH_BASIS' AND k1=? AND k2='' AND k3=''",
@@ -324,6 +334,7 @@ public final class GrantService {
                     JOIN l2_reply_relations rr ON rr.relation_id=r.relation_ref
                     WHERE r.delivery_id=? AND r.relation_type='REPLY' AND r.active=1
                       AND rr.status='ACTIVE' AND rr.shared=1
+                      AND NOT EXISTS(SELECT 1 FROM l2_welink_group_runs run WHERE run.operation_ref=rr.operation_ref AND run.closed=1)
                     """, rs -> rs.getString(1), delivery)) {
                     if (current(operation)) {
                         return true;

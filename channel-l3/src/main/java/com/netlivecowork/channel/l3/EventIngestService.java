@@ -99,6 +99,19 @@ public final class EventIngestService {
         return ingest(sinkRef, presentedToken, 0L, 0L, bodyJson);
     }
 
+    String messageSink(String serviceRef, String operationRef, String preferred) {
+        String original = db.queryOne("SELECT sink_ref FROM dispatches WHERE operation_ref=? AND service_ref=?",
+            row -> row.getString(1), operationRef, serviceRef);
+        if (original != null && serves(original, serviceRef)) return original;
+        if (original == null) {
+            if (serves(preferred, serviceRef)) return preferred;
+            var candidates = sinks.entrySet().stream().filter(entry -> entry.getValue().serviceRef().equals(serviceRef))
+                .map(java.util.Map.Entry::getKey).toList();
+            if (candidates.size() == 1) return candidates.getFirst();
+        }
+        throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "No unique registered sink for this dispatch");
+    }
+
     public boolean serves(String sinkRef, String serviceRef) {
         Sink sink = sinks.get(sinkRef);
         return sink != null && sink.serviceRef().equals(serviceRef);
@@ -236,30 +249,14 @@ public final class EventIngestService {
      */
     public IngestResult ingestPaginatedEvent(TargetRegistration target, AgentEvent event,
                                              String eventCursor, boolean hasActiveSubscription) {
-        if (!target.enabled() || !target.sessionId().equals(event.resource().sessionId())) {
-            return IngestResult.rejected(ChannelErrorCode.PERMISSION_DENIED.error("event target is disabled or mismatched"));
-        }
-        String requestKey = event.correlation() == null ? null : event.correlation().requestKey();
-        String operationRef = requestKey == null ? null
-            : dispatches.operationRefForRequest(target.serviceRef(), target.sessionId(), requestKey);
-        if (operationRef == null && requestKey != null) {
-            record CreationBinding(String targetRef, String operationRef) {}
-            var creation = db.queryOne("""
-                SELECT target_ref, operation_ref FROM backend_session_creations
-                WHERE request_key=? AND service_ref=? AND resource_epoch=?
-                  AND (target_ref=? OR (target_ref IS NULL AND operation_ref IS NULL
-                       AND (protocol_mode=? OR protocol_mode IS NULL)))
-                """, r -> new CreationBinding(r.getString(1), r.getString(2)), requestKey, target.serviceRef(),
-                target.resourceEpoch(), target.targetRef(), L3LiteClient.MODE_LITE_V2);
-            if (creation != null) {
-                // The catalog can discover the session before creation recovery binds its target and operation.
-                if (creation.targetRef() == null)
-                    return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("Session creation is pending recovery"));
-                operationRef = creation.operationRef();
-            }
+        VerifiedBackendEvent verified;
+        try {
+            verified = verifyPulledEvent(target, event);
+        } catch (ChannelContractException e) {
+            return IngestResult.rejected(e.toError());
         }
         // Strictly scope delivery to causal request correlation OR active explicit subscription.
-        if (operationRef == null && !hasActiveSubscription) {
+        if (verified.operationRef() == null && !hasActiveSubscription) {
             db.tx(c -> {
                 cursors.advanceInTx(target.serviceRef(), target.sessionId(), target.resourceEpoch(), eventCursor);
                 return null;
@@ -269,11 +266,6 @@ public final class EventIngestService {
         if (intake == null) {
             return IngestResult.rejected(ChannelErrorCode.UNAVAILABLE.error("application intake is not configured"));
         }
-        String resourceRef = target.resourceRef();
-        String backendEventRef = "backend-event-" + Digests.sha256(resourceRef + "\u0000" + event.eventId()).substring(0, 32);
-        VerifiedBackendEvent verified = new VerifiedBackendEvent(backendEventRef,
-            new EventSource(resourceRef, event.eventId()), operationRef, target.targetRef(), null,
-            event.eventType(), event.occurredAt(), event.order(), event.payload());
         return db.tx(c -> {
             try {
                 IntakeAck ack = intake.receiveEvent(verified).toCompletableFuture()
@@ -304,12 +296,27 @@ public final class EventIngestService {
         });
     }
 
-    VerifiedBackendEvent acceptSnapshot(TargetRegistration target, com.netlivecowork.channel.contract.AgentEvent event, String raw) {
+    VerifiedBackendEvent verifyPulledEvent(TargetRegistration target, AgentEvent event) {
         if (!target.enabled() || !target.sessionId().equals(event.resource().sessionId())) {
-            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Interaction snapshot resource mismatch");
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Event target is disabled or mismatched");
         }
         String request = event.correlation() == null ? null : event.correlation().requestKey();
         String operation = dispatches.operationRefForRequest(target.serviceRef(), target.sessionId(), request);
+        if (operation == null && request != null) {
+            record CreationBinding(String targetRef, String operationRef) {}
+            var creation = db.queryOne("""
+                SELECT target_ref, operation_ref FROM backend_session_creations
+                WHERE request_key=? AND service_ref=? AND resource_epoch=?
+                  AND (target_ref=? OR (target_ref IS NULL AND operation_ref IS NULL
+                       AND (protocol_mode=? OR protocol_mode IS NULL)))
+                """, r -> new CreationBinding(r.getString(1), r.getString(2)), request, target.serviceRef(),
+                target.resourceEpoch(), target.targetRef(), L3LiteClient.MODE_LITE_V2);
+            if (creation != null) {
+                if (creation.targetRef() == null)
+                    throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Session creation is pending recovery");
+                operation = creation.operationRef();
+            }
+        }
         String backendEventRef = "backend-event-" + Digests.sha256(target.resourceRef() + "\u0000" + event.eventId()).substring(0, 32);
         return new VerifiedBackendEvent(backendEventRef, new EventSource(target.resourceRef(), event.eventId()),
             operation, target.targetRef(), null, event.eventType(), event.occurredAt(), event.order(), event.payload());

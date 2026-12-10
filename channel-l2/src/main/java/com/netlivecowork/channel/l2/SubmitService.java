@@ -58,12 +58,13 @@ public final class SubmitService {
     private final CommandInterpreter interpreter;
     private final BackendDispatcher dispatcher;
     private final GrantService grants;
+    private final WelinkGroupAccess welinkGroups;
     private final com.netlivecowork.channel.contract.port.AdapterCatalog catalog;
 
     public SubmitService(Db db, Clock clock, L2Settings settings, DirectoryRepository directory,
                          RequestRepository requests, DeliveryRepository deliveries,
                          CommandInterpreter interpreter, BackendDispatcher dispatcher, GrantService grants,
-                         com.netlivecowork.channel.contract.port.AdapterCatalog catalog) {
+                         com.netlivecowork.channel.contract.port.AdapterCatalog catalog, WelinkGroupAccess welinkGroups) {
         this.db = db;
         this.clock = clock;
         this.settings = settings;
@@ -73,6 +74,7 @@ public final class SubmitService {
         this.interpreter = interpreter;
         this.dispatcher = dispatcher;
         this.grants = grants;
+        this.welinkGroups = welinkGroups;
         this.catalog = catalog;
         this.navigation = new NavigationService(db,directory,grants,dispatcher);
         this.creation = new SessionCreationService(db,clock,directory,dispatcher,grants,requests,settings);
@@ -113,6 +115,7 @@ public final class SubmitService {
         if (admittedScope != null && admittedScope.shared() && CommandInterpreter.privateNavigation(request.operation())) {
             throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, GROUP_NAVIGATION_MESSAGE);
         }
+        requireWelinkGroupAction(entry, admission, admittedScope, request.operation());
 
         RequestFingerprint fingerprint = fingerprint(entry, admission, request);
         ChannelResponse recorded = replayIfRecorded(fingerprint, "requestId was already accepted with different content");
@@ -154,7 +157,7 @@ public final class SubmitService {
                 () -> selectResult(tenant, workspace, scopeRef, select, admission, metadata));
             case ChannelOperation.SessionList list -> local(entry, admission, request, scopeRef, list,
                 () -> sessionListResult(list, entry, scopeRef, admission.callerRef(), metadata));
-            default -> backend(entry, admission, request, scopeRef, replyTarget, operation);
+            default -> backend(entry, admission, request, scopeRef, replyTarget, admittedScope, operation);
         };
     }
 
@@ -220,6 +223,10 @@ public final class SubmitService {
             }
             return response;
         }
+        if (row.status() == RequestRepository.OperationStatus.UNKNOWN) {
+            return new ChannelResponse.Unknown(requestId, row.operationRef(),
+                ChannelErrorCode.OUTCOME_UNKNOWN.error("The original dispatch outcome is unknown"));
+        }
         return new ChannelResponse.Accepted(requestId, row.operationRef(), null);
     }
 
@@ -280,6 +287,30 @@ public final class SubmitService {
     private static boolean isGroupChatAllowed(EntryConfig entry) {
         return entry != null && entry.settings() != null
             && entry.settings().path("groupChatEnabled").asBoolean(false);
+    }
+
+    private void requireWelinkGroupAction(EntryConfig entry, DirectoryRepository.AdmissionRow admission,
+                                         DirectoryRepository.ScopeRow scope, ChannelOperation operation) {
+        if (scope == null || !scope.shared() || !WelinkGroupAccess.ADAPTER.equals(entry.adapterType())) return;
+        if (!WelinkGroupAccess.SCOPE.equals(scope.namespace()) || !entry.entryRef().equals(scope.entryRef())
+            || scope.accountBindingEpoch() != entry.accountBindingEpoch()) {
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "The WeLink group scope is invalid");
+        }
+        welinkGroups.requireActor(entry, scope.externalKey(), admission.identitySubjectKey(), admission.callerRef(), groupAction(operation));
+    }
+
+    private static WelinkGroupAccess.Action groupAction(ChannelOperation operation) {
+        return switch (operation) {
+            case ChannelOperation.InputSubmit ignored -> WelinkGroupAccess.Action.SUBMIT;
+            case ChannelOperation.InteractionRespond respond -> respond.payload().response() instanceof InteractionResponse.Answer
+                ? WelinkGroupAccess.Action.ANSWER : WelinkGroupAccess.Action.APPROVE;
+            default -> throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
+                "This operation is unavailable in a WeLink group");
+        };
+    }
+
+    private static boolean isWelinkGroup(EntryConfig entry, DirectoryRepository.ScopeRow scope) {
+        return scope != null && scope.shared() && WelinkGroupAccess.ADAPTER.equals(entry.adapterType());
     }
 
     private void requirePrivateScope(EntryConfig entry,String tenant,String workspace,String scope) {
@@ -385,7 +416,7 @@ public final class SubmitService {
 
     private ChannelResponse backend(EntryConfig entry, DirectoryRepository.AdmissionRow admission,
                                     IngressRequest request, String scopeRef, String replyTarget,
-                                    ChannelOperation operation) {
+                                     DirectoryRepository.ScopeRow scope, ChannelOperation operation) {
         String tenant = entry.tenantRef();
         String workspace = entry.workspaceRef();
         CommandType type = CommandType.ofOperation(operation);
@@ -409,8 +440,22 @@ public final class SubmitService {
                         "no target selected for this scope; use /use or pass an explicit target");
                 }
                 String principal = admission.callerRef();
-                requireTarget(tenant, workspace, admission.entryRef(), targetRef, principal, "input.submit");
-                requireTarget(tenant, workspace, admission.entryRef(), targetRef, principal, "target.read");
+                if (scope == null || !scope.shared()) {
+                    if (welinkGroups.isGroupSession(targetRef)) {
+                        throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
+                            "Ordinary input to a WeLink group session must come from that group");
+                    }
+                } else {
+                    welinkGroups.requireGroupSession(entry, scope, targetRef);
+                }
+                if (isWelinkGroup(entry, scope)) {
+                    if (dispatcher.groupReadiness(entry, principal, targetRef) == com.netlivecowork.channel.contract.port.BackendAccessPort.GroupReadiness.OFFLINE) {
+                        throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "The CoWork Host is offline");
+                    }
+                } else {
+                    requireTarget(tenant, workspace, admission.entryRef(), targetRef, principal, "input.submit");
+                    requireTarget(tenant, workspace, admission.entryRef(), targetRef, principal, "target.read");
+                }
                 requireBoundCaller(admission.callerRef());
                 DirectoryRepository.DestinationRow destination = requireDestination(tenant, workspace,
                     replyTarget, entry.entryRef());
@@ -457,6 +502,13 @@ public final class SubmitService {
             }
             case ChannelOperation.InteractionRespond respond -> {
                 RequestRepository.InteractionRow interaction = requireInteraction(tenant, workspace, respond);
+                welinkGroups.requireGroupSession(entry, scope, interaction.targetRef());
+                if (isWelinkGroup(entry, scope) && !scope.scopeRef().equals(interaction.scopeRef())) {
+                    throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "The interaction belongs to another scope");
+                }
+                if (isWelinkGroup(entry, scope) && interaction.expiresAt() != null && !interaction.expiresAt().isAfter(clock.instant())) {
+                    throw new ChannelContractException(ChannelErrorCode.INTERACTION_STALE, "The interaction expired");
+                }
                 validateInteractionResponse(interaction, respond.payload());
                 // 领取（CAS）在受理事务内完成，这里只做校验，避免领取与受理分离。
                 flowId = interaction.flowId();
@@ -478,8 +530,11 @@ public final class SubmitService {
             new Producer(Layer.L2, settings.componentRef()), Actor.of(admission.callerRef()), payload);
 
         boolean write = isWrite(type);
-        acceptForDispatch(entry, admission, request, packet, write ? scopeRef : admission.scopeRef(),
+        ChannelResponse replay = acceptForDispatch(entry, admission, request, packet, write ? scopeRef : admission.scopeRef(),
             replyTarget, selectionRevision, write ? 0 : 1);
+        if (replay != null) {
+            return replay;
+        }
         if (write) {
             dispatcher.schedule(operationRef);
             return new ChannelResponse.Accepted(request.requestId(), operationRef, null);
@@ -492,15 +547,21 @@ public final class SubmitService {
             || type == CommandType.INTERACTION_RESPOND;
     }
 
-    private void acceptForDispatch(EntryConfig entry, DirectoryRepository.AdmissionRow admission,
+    private ChannelResponse acceptForDispatch(EntryConfig entry, DirectoryRepository.AdmissionRow admission,
                                    IngressRequest request, CommandPacket packet,
                                    String scopeRef, String replyTarget, Long selectionRevision,
                                    int dispatchAttempts) {
         String operationRef = packet.context().operationRef();
         RequestFingerprint fingerprint = fingerprint(entry, admission, request);
-        db.tx(connection -> {
+        return db.tx(connection -> {
             // 受理事务内再次复验原绑定：与重绑屏障竞争时只有一个可核验先后顺序（SM07 §9.3）。
             requireBindingCurrent(entry, admission);
+            var scope = scopeRef == null ? null : directory.scope(entry.tenantRef(), entry.workspaceRef(), scopeRef);
+            requireWelinkGroupAction(entry, admission, scope, request.operation());
+            boolean group = isWelinkGroup(entry, scope);
+            if (group && !requests.trySaveInbox(inboxRow(entry, admission, fingerprint, packet, null, dispatchAttempts))) {
+                return replayIfRecorded(fingerprint, "requestId was already accepted with different content");
+            }
             if (packet.type()==CommandType.INPUT_SUBMIT && request.operation() instanceof ChannelOperation.InputSubmit input) {
                 var binding=directory.binding(entry.tenantRef(),entry.workspaceRef(),scopeRef);
                 // Explicit legacy writes remain supported only before a scope uses navigation.
@@ -512,13 +573,17 @@ public final class SubmitService {
                     if(binding==null || !java.util.Objects.equals(binding.targetRef(),packet.context().targetRef()))throw NavigationService.conflict();
                 }
             }
-            grants.capture(packet, admission.entryRef());
-            saveInbox(entry, admission, fingerprint, packet, null, dispatchAttempts);
+            if (group) {
+                welinkGroups.capture(entry, scope, admission, operationRef, packet.context().targetRef(),
+                    groupAction(request.operation()), settings.pendingDispatchTtl());
+                requests.linkWelinkRun(admission.admissionRef(), operationRef);
+            } else {
+                grants.capture(packet, admission.entryRef());
+                saveInbox(entry, admission, fingerprint, packet, null, dispatchAttempts);
+            }
             if (packet.payload() instanceof CommandPayload.InputSubmit) {
                 DirectoryRepository.DestinationRow destination = requireDestination(entry.tenantRef(),
                     entry.workspaceRef(), replyTarget, entry.entryRef());
-                DirectoryRepository.ScopeRow scope = scopeRef == null ? null
-                    : directory.scope(entry.tenantRef(), entry.workspaceRef(), scopeRef);
                 requests.saveReplyRelation(new RequestRepository.ReplyRelation(Ids.next("rel"), packet.correlation().flowId(),
                     operationRef, entry.tenantRef(), entry.workspaceRef(), entry.entryRef(),
                     destination.destinationRef(), destination.destinationRevision(), admission.callerRef(),
@@ -544,14 +609,20 @@ public final class SubmitService {
     private void saveInbox(EntryConfig entry, DirectoryRepository.AdmissionRow admission,
                            RequestFingerprint fingerprint, CommandPacket packet,
                            ChannelResponse.Completed completion, int dispatchAttempts) {
-        requests.saveInbox(new RequestRepository.InboxRow(fingerprint.dedupeKey(), entry.tenantRef(),
+        requests.saveInbox(inboxRow(entry, admission, fingerprint, packet, completion, dispatchAttempts));
+    }
+
+    private RequestRepository.InboxRow inboxRow(EntryConfig entry, DirectoryRepository.AdmissionRow admission,
+                                                 RequestFingerprint fingerprint, CommandPacket packet,
+                                                 ChannelResponse.Completed completion, int dispatchAttempts) {
+        return new RequestRepository.InboxRow(fingerprint.dedupeKey(), entry.tenantRef(),
             entry.workspaceRef(), entry.entryRef(), entry.accountBindingEpoch(), admission.callerRef(),
             fingerprint.requestId(), fingerprint.digest(), packet.packetId(), packet.context().operationRef(),
             packet.correlation().flowId(), packet.type().name(), Json.write(PacketJson.enc(packet)),
             completion == null ? RequestRepository.OperationStatus.PENDING_DISPATCH : RequestRepository.OperationStatus.LOCAL_DONE,
             completion == null ? null : Json.write(PacketJson.enc(completion)), dispatchAttempts,
             null, clock.instant(), admission.identitySubjectKind(),
-            admission.identitySubjectKey(), admission.identityBindingRevision()));
+            admission.identitySubjectKey(), admission.identityBindingRevision());
     }
 
     private String boundTarget(String tenant, String workspace, String scopeRef) {

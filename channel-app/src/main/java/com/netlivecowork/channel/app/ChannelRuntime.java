@@ -80,6 +80,48 @@ public final class ChannelRuntime implements AutoCloseable {
                 // Skip malformed legacy rows safely.
             }
         }
+        loadUserIdentities();
+    }
+
+    private void loadUserIdentities() {
+        for (String[] row : db.query(
+                "SELECT k1, meta FROM l2_kv_store WHERE kind='USER_IDENTITY' AND k2='' AND k3=''",
+                rs -> new String[]{rs.getString(1), rs.getString(2)})) {
+            try {
+                if (row[0] != null && !row[0].isBlank() && row[1] != null && !row[1].isBlank()) {
+                    identities.rememberCloudSubject(row[0], row[1]);
+                }
+            } catch (RuntimeException ignored) {
+                // Skip malformed identity rows safely.
+            }
+        }
+    }
+
+    void recordUserIdentity(String principalRef, String username, String surrogateId) {
+        if (principalRef == null || principalRef.isBlank() || surrogateId == null || surrogateId.isBlank()) return;
+        String p = principalRef.trim();
+        String s = surrogateId.trim();
+        db.tx(c -> {
+            String owner = db.queryOne(
+                "SELECT k1 FROM l2_kv_store WHERE kind='USER_IDENTITY' AND k2='' AND k3='' AND meta=? AND k1<>?",
+                rs -> rs.getString(1), s, p);
+            if (owner != null && !owner.isBlank()) {
+                throw new com.netlivecowork.channel.contract.ChannelContractException(
+                    com.netlivecowork.channel.contract.ChannelErrorCode.PERMISSION_DENIED,
+                    "Cloud surrogate identity is already bound to another account");
+            }
+            var payload = com.netlivecowork.channel.contract.json.Json.obj()
+                .put("username", username == null ? "" : username.trim())
+                .put("surrogateId", s)
+                .put("updatedAt", java.time.Instant.now().toString());
+            db.update("""
+                INSERT INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
+                VALUES('USER_IDENTITY', ?, '', '', 1, ?, ?, NULL)
+                ON CONFLICT(kind, k1, k2, k3) DO UPDATE SET meta=excluded.meta, payload=excluded.payload
+                """, p, s, com.netlivecowork.channel.contract.json.Json.write(payload));
+            return null;
+        });
+        identities.rememberCloudSubject(p, s);
     }
 
     com.fasterxml.jackson.databind.node.ObjectNode autoEnrollDesktop(String authorization, String installId, String backendId) {
@@ -172,6 +214,7 @@ public final class ChannelRuntime implements AutoCloseable {
             deviceRef));
 
         var cred = l3.devices().autoEnroll(serviceRef, deviceRef, properties.tenantRef(), properties.workspaceRef());
+        recordUserIdentity("user-" + canonicalUid, verified.username(), verified.surrogateId());
         return com.netlivecowork.channel.contract.json.Json.obj()
             .put("serviceRef", serviceRef)
             .put("deviceRef", cred.deviceRef())
@@ -191,13 +234,34 @@ public final class ChannelRuntime implements AutoCloseable {
     }
 
     com.netlivecowork.channel.contract.SessionAccess.Manager coworkManager(String serviceRef,String authorization,String protectedProof) {
+        return coworkManager(serviceRef, authorization, protectedProof, null);
+    }
+
+    com.netlivecowork.channel.contract.SessionAccess.Manager coworkManager(String serviceRef,String authorization,String protectedProof,String userJwt) {
         requireServiceToken(serviceRef, authorization);
         try {
             var manager=l3.access().verifySessionManager(serviceRef,protectedProof).toCompletableFuture().get(20,java.util.concurrent.TimeUnit.SECONDS);
-            identities.useVerifiedDesktopProof(serviceRef,manager,protectedProof);return manager;
+            identities.useVerifiedDesktopProof(serviceRef,manager,protectedProof);
+            if (userJwt != null && !userJwt.isBlank()
+                    && !com.netlivecowork.channel.infra.SubstrateJwtVerifier.configuredSecret().isBlank()) {
+                try {
+                    String raw = userJwt.startsWith("Bearer ") ? userJwt.substring(7).trim() : userJwt.trim();
+                    var claims = com.netlivecowork.channel.infra.SubstrateJwtVerifier.verify(raw);
+                    if (claims != null && manager.principalRef().equals(claims.principalRef())) {
+                        recordUserIdentity(manager.principalRef(), claims.username(), claims.surrogateId());
+                    }
+                } catch (RuntimeException ignored) {
+                    // Optional user JWT refresh never blocks desktop management calls.
+                }
+            }
+            return manager;
         }catch(java.util.concurrent.ExecutionException e){if(e.getCause()instanceof RuntimeException r)throw r;throw new IllegalStateException(e);}
         catch(InterruptedException e){Thread.currentThread().interrupt();throw new IllegalStateException("Authentication interrupted");}
         catch(java.util.concurrent.TimeoutException e){throw new com.netlivecowork.channel.contract.ChannelContractException(com.netlivecowork.channel.contract.ChannelErrorCode.UNAVAILABLE,"CoWork authentication unavailable");}
+    }
+
+    String groupInvitationPrincipal(String serviceRef, String subject) {
+        return identities.principalRef(serviceRef, "w3", subject);
     }
 
     String completionSink(String serviceRef) {
@@ -264,6 +328,14 @@ public final class ChannelRuntime implements AutoCloseable {
             welinkDefaults.path(BridgeRuntimeAdapterFactory.SETTING_NODE_COMMAND).asText("node"),
             BridgeRuntimeSidecarClient.resolveSidecarScript(null)));
         intake.bind(l2.intake());
+        l3.connectors().setHintListener((deviceRef, sessionId) -> {
+            for (var svc : l3.registry().deviceServices(deviceRef)) {
+                var target = l3.registry().targetBySession(svc.serviceRef(), sessionId);
+                if (target != null && target.enabled()) {
+                    l2.notifySessionCompleted(target.targetRef());
+                }
+            }
+        });
         var runtime=new ChannelRuntime(properties, db, l1, l2, l3);
         runtime.identities=identities;
         runtime.credentials=credentials;
@@ -279,7 +351,7 @@ public final class ChannelRuntime implements AutoCloseable {
             .put(BridgeRuntimeAdapterFactory.SETTING_TOOL_VERSION, envOrDefault("CHANNEL_WELINK_TOOL_VERSION", "1.0.0"))
             .put(BridgeRuntimeAdapterFactory.SETTING_REQUEST_RUN_POLICY, envOrDefault("CHANNEL_WELINK_RUN_POLICY", "reject"))
             .put(BridgeRuntimeAdapterFactory.SETTING_GROUP_CHAT_ENABLED,
-                !"false".equalsIgnoreCase(System.getenv("CHANNEL_WELINK_GROUP_CHAT_ENABLED")));
+                Boolean.parseBoolean(envOrDefault("CHANNEL_WELINK_GROUP_CHAT_ENABLED", "false")));
         String gatewayUrl = System.getenv("CHANNEL_WELINK_GATEWAY_URL");
         if (gatewayUrl != null && !gatewayUrl.isBlank()) {
             defaults.put(BridgeRuntimeAdapterFactory.SETTING_GATEWAY_URL, gatewayUrl.trim());
@@ -360,6 +432,9 @@ public final class ChannelRuntime implements AutoCloseable {
             l3.registry().upsertService(new BackendService(service.serviceRef(), properties.tenantRef(),
                 properties.workspaceRef(), service.label(), service.baseUrl(),
                 parseAccessType(service.accessType()), service.credentialRef(), service.enabled(),service.deviceRef()));
+            if ("w3-cloud-lite".equals(service.adapterId())) {
+                l3.lite().setProtocolMode(service.serviceRef(), com.netlivecowork.channel.l3.L3LiteClient.MODE_LITE_V2);
+            }
         }
         for (ChannelProperties.Target target : properties.targets()) {
             l3.registry().upsertTarget(new TargetRegistration(target.targetRef(), properties.tenantRef(),

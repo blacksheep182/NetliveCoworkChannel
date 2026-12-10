@@ -57,6 +57,29 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
     private ConnectorHub connectorHub;
     private L3LiteClient liteClient;
     void bindDevices(DeviceRegistry devices,ConnectorHub connectors){this.devices=devices;this.connectorHub=connectors;}
+
+    @Override
+    public CompletionStage<GroupReadiness> groupReadiness(String targetRef, TrustedCall call) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                var resolved = resolver.resolve(targetRef, call.tenantRef(), call.workspaceRef());
+                var service = resolved.service();
+                if (service.accessType() == AccessType.CONNECTOR && !connectorHub.online(service.deviceRef()))
+                    return GroupReadiness.OFFLINE;
+                var caps = protocol.rawCapabilities(service);
+                if (!protocol.isLite(service, caps) || !caps.path("operations").path("welink_group_v1").asBoolean())
+                    return GroupReadiness.OFFLINE;
+                var input = liteClient.sessionDetail(service, resolved.target()).raw().path("input");
+                return input.path("allowed").asBoolean() && "new_task".equals(input.path("mode").asText())
+                    ? GroupReadiness.READY : GroupReadiness.BUSY;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return GroupReadiness.BUSY;
+            } catch (IOException | ChannelContractException e) {
+                return GroupReadiness.BUSY;
+            }
+        }, executor);
+    }
     void bindLite(L3LiteClient liteClient){this.liteClient=liteClient;}
     public CompletionStage<Void> revokeDevice(String deviceRef,TrustedCall call){
         return CompletableFuture.runAsync(()->{devices.requireScope(deviceRef,call.tenantRef(),call.workspaceRef());connectorHub.revoke(deviceRef);},executor);
@@ -84,10 +107,10 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
     private final Duration lease;
     BackendAccessService(Db db, Clock clock, L3Settings settings, BackendRegistry registry,
                          DispatchStore dispatches, InteractionStore interactions,
-                         BackendTransport client, Executor executor, BackendProtocol protocol) {
+                         BackendTransport client, Executor executor, BackendProtocol protocol, LiteEventPump eventPump) {
         this.db = db;
         this.protocol = protocol;
-        this.creation = protocol.creationBackend(registry,settings.sinkRef());
+        this.creation = protocol.creationBackend(registry,settings.sinkRef(),eventPump);
         this.settings = settings;
         this.clock = clock;
         this.registry = registry;
@@ -246,34 +269,58 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                 var capabilities = protocol.rawCapabilities(resolved.service());
                 boolean isLiteSvc = protocol.isLite(resolved.service(), capabilities, row.operationRef());
                 boolean liteInteraction = interaction && isLiteSvc;
-                if (liteInteraction) {
+                String sink = !isLiteSvc && command.type() == CommandType.INPUT_SUBMIT
+                        && "w3-cloud-delegation".equals(protocol.registration(resolved.service()).adapterId())
+                    ? interactionEvents.messageSink(row.serviceRef(), row.operationRef(), settings.sinkRef())
+                    : settings.sinkRef();
+                if (call.group() != null) {
+                    if (!isLiteSvc || resuming || !capabilities.path("operations").path("welink_group_v1").asBoolean())
+                        throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY, "Desktop Host group execution is unavailable");
+                    var detail = liteClient.sessionDetail(resolved.service(), resolved.target());
+                    if (!"w3".equals(detail.ownerIssuer()) || !call.group().owner().equals(detail.ownerSubject()))
+                        throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "Group session owner changed");
+                    liteSubject = call.group().subject();
+                    if (interaction) {
+                        prepared = preparedInteraction(command, resolved, row, true);
+                    } else {
+                        String path = BackendProtocol.sessionPath(resolved.target().sessionId()) + "/messages";
+                        var body = Json.obj().put("request_key", row.requestKey())
+                            .put("content", textContent((CommandPayload.InputSubmit) command.payload()));
+                        prepared = new Prepared(path, Json.write(body));
+                    }
+                    authorization = protocol.authorizeGroup(resolved.service(), call, row.sessionId(), row.resourceEpoch(),
+                        "POST", prepared.path(), Json.read(prepared.body()), row.requestKey());
+                } else if (liteInteraction) {
                     var liteCaps = liteClient.parseCapabilities(capabilities);
                     if (!liteCaps.interactionResponse() || !liteCaps.receiptsLookup())
                         throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY, "Backend interaction response is unavailable");
                     var owner = protocol.requireLiteOwner(resolved.service(), resolved.target(), call);
                     liteSubject = owner.ownerSubject();
                     prepared = preparedInteraction(command, resolved, row, true);
-                    authorization = protocol.authorizeLiteInteraction(owner, prepared.path(), Json.read(prepared.body()));
+                    authorization = protocol.authorizeLiteInteraction(resolved.service(), resolved.target(), owner, call, prepared.path(), Json.read(prepared.body()));
+                } else if (!interaction && !resuming && isLiteSvc) {
+                    var owner = protocol.requireLiteOwner(resolved.service(), resolved.target(), call);
+                    String path = BackendProtocol.sessionPath(resolved.target().sessionId()) + "/messages";
+                    var body = Json.obj().put("request_key", row.requestKey())
+                        .put("content", textContent((CommandPayload.InputSubmit) command.payload()));
+                    prepared = new Prepared(path, Json.write(body));
+                    authorization = protocol.authorizeLiteMessage(resolved.service(), resolved.target(), owner, call, path, body);
                 } else {
                     protocol.facts(resolved.service(), resolved.target(), capabilities);
                     if(interaction && !protocol.validateV1Capabilities(resolved.service(), capabilities).path("features").path("interaction_response").asBoolean(false))
                         throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,"Backend interaction response is unavailable");
                     if(resuming && !protocol.validateV1Capabilities(resolved.service(), capabilities).path("features").path("session_resume").asBoolean(false))
                         throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,"Backend session recovery is unavailable");
-                    prepared = interaction ? preparedInteraction(command, resolved, row, false) : prepare(command, resolved, row);
+                    prepared = interaction ? preparedInteraction(command, resolved, row, false) : prepare(command, resolved, row, sink);
                     authorization = protocol.authorize(resolved.service(), resolved.target(), call,
                         interaction?"interaction.respond":resuming?"session.resume":"message.submit",
                         "POST", prepared.path(), Json.read(prepared.body()), row.requestKey());
-                    if (!interaction && !resuming && isLiteSvc
-                            && !authorization.digest().startsWith("lite:")) {
-                        authorization = new BackendProtocol.Authorized(authorization.headers(), "lite:" + authorization.digest());
-                    }
                 }
                 var auth = authorization;
                 claimed = db.tx(c -> {
                     if (isLiteSvc != (liteClient != null && liteClient.isLiteEnabled(row.serviceRef())))
                         throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Host protocol changed during dispatch preparation");
-                    protocol.bind(row, call, auth, settings.sinkRef(), receipt(command,
+                    protocol.bind(row, call, auth, sink, receipt(command,
                         new ReceiptPayload.Accepted(ReceiptPayload.AcceptedBy.AGENT)));
                     if(interaction)protocol.bindInteraction(row.operationRef(),((CommandPayload.InteractionRespond)command.payload()).payload().interactionRef());
                     return dispatches.claim(operationRef, owner, clock.instant(), lease);
@@ -327,6 +374,16 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                     receipt(command, new ReceiptPayload.Unknown(error)), e.getMessage());
                 return CommandOutcome.unknown(operationRef, error);
             }
+            if (call.group() != null && command.type() == CommandType.INPUT_SUBMIT && reply.status() == 409) {
+                JsonNode rejected = null;
+                try { rejected = Json.read(reply.body()); } catch (ChannelContractException ignored) {}
+                if (rejected != null && claimed.requestKey().equals(rejected.path("request_key").asText())
+                    && "SESSION_BUSY".equals(rejected.path("error").path("code").asText())
+                    && rejected.path("error").path("retryable").asBoolean()
+                    && dispatches.releaseUnstarted(claimed, owner))
+                    return new CommandOutcome(DispatchStatus.NOT_SENT, operationRef, null,
+                        ChannelErrorCode.UNAVAILABLE.error("Group session cannot start another task"));
+            }
             if(command.type()==CommandType.INTERACTION_RESPOND && reply.success()) {
                 try {
                     var result = liteSubject == null ? protocol.interactionResult(Json.read(reply.body()), claimed, call, dispatches)
@@ -351,6 +408,16 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                     var error=ChannelErrorCode.OUTCOME_UNKNOWN.error("Backend did not confirm the original resume request");
                     dispatches.recordUnknown(operationRef,receipt(command,new ReceiptPayload.Unknown(error)),error.message());
                     return CommandOutcome.unknown(operationRef,error);
+                }
+            }
+            if (call.group() != null && reply.success()) {
+                try {
+                    var result = protocol.liteMessageResult(Json.read(reply.body()), claimed, call, liteSubject, dispatches);
+                    return new CommandOutcome(result.status(), operationRef, result.receipt(), result.error());
+                } catch (RuntimeException invalidReply) {
+                    var error = ChannelErrorCode.OUTCOME_UNKNOWN.error("Desktop Host did not confirm the original group request");
+                    dispatches.recordUnknown(operationRef, receipt(command, new ReceiptPayload.Unknown(error)), error.message());
+                    return CommandOutcome.unknown(operationRef, error);
                 }
             }
             return interpret(command, claimed, reply);
@@ -426,7 +493,7 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                     if(!rawCaps.path("operations").path("history_read").asBoolean(false))
                         throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,"Backend does not support history queries");
                     protocol.requireLiteOwner(resolved.service(),resolved.target(),call);
-                    result=liteClient.messageHistory(resolved.service(),resolved.target(),page.effectiveLimit(),page.cursor());
+                    result=liteClient.messageHistory(resolved.service(),resolved.target(),page.effectiveLimit(),page.cursor(),call);
                 } else {
                     if(!protocol.validateV1Capabilities(resolved.service(), rawCaps).path("features").path("history_read").asBoolean(false))
                         throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,"Backend does not support history queries");
@@ -589,19 +656,24 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                 var resolved = resolver.resolve(targetRef, call.tenantRef(), call.workspaceRef());
                 var service = resolved.service();
                 var target = resolved.target();
-                if (!serviceRef.equals(service.serviceRef()) || target.resourceEpoch() != resourceEpoch) {
+                if ((serviceRef != null && !serviceRef.isBlank() && !serviceRef.equals(service.serviceRef()))
+                        || target.resourceEpoch() != resourceEpoch) {
                     throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "The subscription session binding changed");
                 }
                 var capabilities = protocol.rawCapabilities(service);
                 if (!protocol.isLite(service, capabilities) || !capabilities.path("operations").path("completion_observation").asBoolean()) {
                     throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY, "The CoWork Host does not expose completion events");
                 }
-                if (!call.principalRef().equals(protocol.facts(service, target, capabilities).ownerPrincipalRef())) {
+                if (!call.principalRef().equals(protocol.facts(service, target, capabilities, true, call).ownerPrincipalRef())) {
                     throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "The subscription session owner changed");
                 }
-                return liteClient.readCompletionEvents(service, target, cursor);
+                return liteClient.readCompletionEvents(service, target, cursor, call);
             } catch (IOException e) {
-                throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Completion history is temporarily unavailable");
+                String detail = e.getMessage();
+                throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,
+                    detail == null || detail.isBlank()
+                        ? "Completion history is temporarily unavailable"
+                        : "Completion history is temporarily unavailable: " + detail);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Completion history request was interrupted");
@@ -620,7 +692,7 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                     if (!liteClient.parseCapabilities(capabilities).interactionResponse())
                         throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY, "Backend interactions are unavailable");
                     protocol.requireLiteOwner(resolved.service(), resolved.target(), call);
-                    body = liteClient.interactionSnapshot(resolved.service(), resolved.target());
+                    body = liteClient.interactionSnapshot(resolved.service(), resolved.target(), call);
                 } else {
                     if(!protocol.validateV1Capabilities(resolved.service(), capabilities).path("features").path("interaction_response").asBoolean(false))
                         throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,"Backend interactions are unavailable");
@@ -634,7 +706,9 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                 if(!resolved.target().sessionId().equals(Json.text(body,"session_id")) || resolved.target().resourceEpoch()!=Json.reqLong(body,"resource_epoch"))
                     throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Interaction snapshot resource mismatch");
                 var result=new java.util.ArrayList<VerifiedBackendEvent>();
-                for(var raw:Json.array(body,"events"))result.add(interactionEvents.acceptSnapshot(resolved.target(),BackendEventCodec.decodeSnapshot(Json.write(raw)),Json.write(raw)));
+                for (var raw : Json.array(body, "events")) {
+                    result.add(interactionEvents.verifyPulledEvent(resolved.target(), BackendEventCodec.decodeSnapshot(Json.write(raw))));
+                }
                 return java.util.List.copyOf(result);
             } catch(java.io.IOException e) {throw new IllegalStateException("Interaction recovery failed",e);}
             catch(InterruptedException e){Thread.currentThread().interrupt();throw new IllegalStateException(e);}
@@ -666,6 +740,7 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
         if (row.phase() == Dispatch.Phase.SENT_UNKNOWN) {
             try {
                 var svc = expectedService(row.serviceRef());
+                if (call.group() != null) return protocol.lookupGroup(svc, target, row, call, dispatches);
                 if(row.commandType()==CommandType.INTERACTION_RESPOND)return protocol.lookupInteraction(svc,target,row,call,dispatches);
                 if(row.commandType()==CommandType.SESSION_RESUME)return protocol.lookupResume(svc,target,row,call,dispatches);
                 String origDigest = protocol.dispatchDigest(row.operationRef(), call);
@@ -812,14 +887,13 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
     }
 
     /** 构造后端写请求（不含任何平台标识）；能力/内容不足时在派发前明确拒绝。 */
-    private Prepared prepare(CommandPacket command, TargetResolver.Resolved resolved, Dispatch row) {
+    private Prepared prepare(CommandPacket command, TargetResolver.Resolved resolved, Dispatch row, String sinkRef) {
         return switch (command.type()) {
             case SESSION_RESUME -> {
                 ObjectNode body=Json.obj().put("request_key",row.requestKey());
                 yield new Prepared(BackendProtocol.sessionPath(resolved.target().sessionId())+"/resume",Json.write(body));
             }
             case INPUT_SUBMIT -> {
-                String sinkRef = settings.sinkRef();
                 if (sinkRef == null) {
                     throw new ChannelContractException(ChannelErrorCode.INTERNAL_ERROR,
                         "event sink ref is not configured for backend submission");

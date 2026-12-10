@@ -34,7 +34,15 @@ public sealed interface EventPayload permits EventPayload.MessageReady, EventPay
     }
 
     /** Text captured from this task's input and terminal event. */
-    record TaskCompletion(String query, String result) {}
+    record TaskCompletion(String query, String result, String taskScope) {
+        public TaskCompletion(String query, String result) { this(query, result, null); }
+
+        public TaskCompletion {
+            if (taskScope != null && !taskScope.equals("main") && !taskScope.equals("child")) {
+                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Invalid completion task scope");
+            }
+        }
+    }
 
     /** 终态。resultMessageRefs 引用结果消息，不重复展示相同内容（INV-26）。 */
     record TaskCompleted(long revision, java.util.List<String> resultMessageRefs, java.util.List<String> fileRefs,

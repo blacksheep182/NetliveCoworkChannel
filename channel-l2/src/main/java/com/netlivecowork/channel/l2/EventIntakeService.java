@@ -133,6 +133,9 @@ public final class EventIntakeService implements ApplicationIntakePort {
     }
 
     IntakeAck receiveCompletion(VerifiedBackendEvent observed, HostSubscriptionDeliveries.Basis basis) {
+        if (observed.type().terminalTaskStatus() == null) {
+            return IntakeAck.rejected(ChannelErrorCode.INVALID_ARGUMENT.error("Completion requires a terminal task event"));
+        }
         var target = directory.target(observed.targetRef());
         if (target == null) return IntakeAck.ok();
         return db.tx(connection -> {
@@ -215,7 +218,11 @@ public final class EventIntakeService implements ApplicationIntakePort {
                     RequestRepository.ResponseRow stored = requests.responseByOperation(operationRef);
                     if (stored != null) {
                         requests.updateResponseStatus(stored.responseRef(), "REJECTED");
-                        requests.resetInteractionToPending(stored.interactionRef());
+                        // SM11: 仅在后端仍允许同版本响应时释放本地 claim；INTERACTION_STALE 不得回退为 PENDING。
+                        if (rejected.error() == null
+                            || rejected.error().errorCode() != ChannelErrorCode.INTERACTION_STALE) {
+                            requests.resetInteractionToPending(stored);
+                        }
                     }
                 }
             }

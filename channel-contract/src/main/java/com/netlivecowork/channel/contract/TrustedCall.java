@@ -6,7 +6,12 @@ import java.time.Instant;
  * L2 → L3 的可信调用上下文：只补可信身份/委托与授权复验依据，覆盖不反写不可变 CommandPacket。
  */
 public record TrustedCall(String tenantRef, String workspaceRef, String entryRef, String principalRef,
-                          String delegationRef, long configRevision, Instant deadline) {
+                          String delegationRef, long configRevision, Instant deadline, WeLinkGroupExecution group) {
+    public TrustedCall(String tenantRef, String workspaceRef, String entryRef, String principalRef,
+                       String delegationRef, long configRevision, Instant deadline) {
+        this(tenantRef, workspaceRef, entryRef, principalRef, delegationRef, configRevision, deadline, null);
+    }
+
     public TrustedCall {
         Producer.requireText(tenantRef, "tenantRef");
         Producer.requireText(workspaceRef, "workspaceRef");

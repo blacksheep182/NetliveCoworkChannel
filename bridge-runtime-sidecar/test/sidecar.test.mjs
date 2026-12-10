@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import { createSidecarCore } from '../lib/sidecar-core.mjs';
 import { IpcPeer } from '../lib/ipc.mjs';
+import { createProvider } from '../lib/provider-host.mjs';
+import { RunStreamRegistry } from '../lib/run-streams.mjs';
 
 function createFakeSdk() {
   let activeProvider = null;
@@ -113,6 +115,85 @@ function createHarness(sdk, onJavaRequest) {
     },
   };
 }
+
+test('failed Provider startup releases its output slot without overtaking the previous run', { timeout: 1000 }, async () => {
+  const registry = new RunStreamRegistry();
+  const provider = createProvider({
+    registry,
+    isSerializeBySession: () => true,
+    ipc: { async request(_method, data) {
+      if (data.runId === 'bad') throw new Error('IPC failed');
+      return {};
+    } },
+  });
+  const earlier = await provider.runMessage({ runId: 'first', toolSessionId: 'group' });
+  await assert.rejects(provider.runMessage({ runId: 'bad', toolSessionId: 'group' }), /IPC failed/);
+  const later = await provider.runMessage({ runId: 'next', toolSessionId: 'group' });
+
+  const earlierFact = { type: 'message.start', messageId: 'first' };
+  const laterFact = { type: 'message.start', messageId: 'next' };
+  registry.get('first').push(earlierFact);
+  registry.get('next').push(laterFact);
+  registry.end('next');
+
+  let laterStarted = false;
+  const nextFact = later.facts.next().then((fact) => {
+    laterStarted = true;
+    return fact;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(laterStarted, false);
+  assert.deepEqual(await earlier.facts.next(), { value: earlierFact, done: false });
+  registry.end('first');
+  assert.equal((await earlier.facts.next()).done, true);
+  assert.deepEqual(await nextFact, { value: laterFact, done: false });
+  assert.equal((await later.facts.next()).done, true);
+});
+
+test('question and approval callbacks retain the clicker and require Host applied evidence', async () => {
+  const payloads = [];
+  const provider = createProvider({
+    registry: new RunStreamRegistry(),
+    ipc: { async request(method, data) {
+      payloads.push({ method, data });
+      return method === 'provider.replyPermission' ? { applied: true } : { accepted: true };
+    } },
+  });
+  const context = { sendUserAccount: 'member-b', imGroupId: 'same-group' };
+  assert.deepEqual(await provider.replyQuestion({ questionId: 'question-1', context, answers: [['Option']] }), { applied: false });
+  assert.deepEqual(await provider.replyPermission({ permissionId: 'permission-1', context, reply: 'once' }), { applied: true });
+  assert.deepEqual(payloads.map(({ data }) => data.context), [context, context]);
+});
+
+test('aborting and closing unconsumed runs releases their output without affecting another session', { timeout: 1000 }, async () => {
+  const registry = new RunStreamRegistry();
+  const provider = createProvider({
+    registry,
+    isSerializeBySession: () => true,
+    ipc: { async request() { return {}; } },
+  });
+  const aborted = await provider.runMessage({ runId: 'aborted', toolSessionId: 'group' });
+  const closed = await provider.runMessage({ runId: 'closed', toolSessionId: 'group' });
+  const other = await provider.runMessage({ runId: 'other', toolSessionId: 'other-group' });
+  registry.get('aborted').push({ type: 'message.start', messageId: 'stale' });
+  registry.get('closed').push({ type: 'message.start', messageId: 'unread' });
+  registry.end('closed');
+
+  await provider.abortSession({ toolSessionId: 'group', runIds: ['aborted', 'other'] });
+  assert.equal((await aborted.result()).outcome, 'aborted');
+  assert.equal((await aborted.facts.next()).done, true);
+  await provider.closeSession({ toolSessionId: 'group' });
+  assert.equal((await closed.facts.next()).done, true);
+  assert.notEqual(registry.get('other'), null);
+
+  const successor = await provider.runMessage({ runId: 'successor', toolSessionId: 'group' });
+  const fact = { type: 'message.start', messageId: 'fresh' };
+  registry.get('successor').push(fact);
+  assert.deepEqual(await successor.facts.next(), { value: fact, done: false });
+  await provider.dispose();
+  assert.equal((await other.result()).outcome, 'aborted');
+  assert.equal((await successor.result()).outcome, 'aborted');
+});
 
 test('runtime.start deduplicates concurrent starts, passes env, and handles group chat + outbound', async () => {
   const sdk = createFakeSdk();

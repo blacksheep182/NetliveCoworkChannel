@@ -199,10 +199,12 @@ class EventIngestTest {
 
             db.update("UPDATE backend_session_creations SET target_ref=?, operation_ref=? WHERE request_key=?",
                 target.targetRef(), "original-operation", "original-key");
+            var recovered = module.events().verifyPulledEvent(target, event);
             assertTrue(module.events().ingestPaginatedEvent(target, event, "d:1", false).accepted());
             assertEquals("d:1", module.cursors().load(target.serviceRef(), target.sessionId(), target.resourceEpoch()).committedCursor());
             assertEquals(1, intake.received().size());
             assertEquals("original-operation", intake.received().getFirst().operationRef());
+            assertEquals(recovered, intake.received().getFirst());
         }
     }
 

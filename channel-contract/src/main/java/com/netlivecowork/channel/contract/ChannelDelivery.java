@@ -30,7 +30,23 @@ public record ChannelDelivery(String version, String deliveryId, EventPacket pac
     /** The same task receipt is projected by every L1 adapter. */
     public record CompletionReceipt(String origin, String sessionWorkspaceRef, String workspaceLabel,
                                     String targetRef, String sessionLabel, String taskRef,
-                                    String query, String status, String result) {}
+                                    String query, String status, String result, String taskScope) {
+        public String taskScopeLabel() {
+            return switch (taskScope) {
+                case "main" -> "主任务";
+                case "child" -> "子任务";
+                case null, default -> null;
+            };
+        }
+
+        public String statusLabel() {
+            return switch (status) {
+                case "failed" -> "失败";
+                case "cancelled" -> "已取消";
+                default -> "已完成";
+            };
+        }
+    }
 
     public CompletionReceipt completionReceipt() {
         if (presentation.notification() == null) return null;
@@ -49,7 +65,8 @@ public record ChannelDelivery(String version, String deliveryId, EventPacket pac
         return new CompletionReceipt(presentation.notification().origin(),
             source == null ? null : source.sessionWorkspaceRef(), source == null ? null : source.workspaceLabel(),
             packet.context().targetRef(), source == null ? presentation.sourceLabel() : source.sessionLabel(),
-            packet.context().taskRef(), query, packet.type().terminalTaskStatus().wire(), result);
+            packet.context().taskRef(), query, packet.type().terminalTaskStatus().wire(), result,
+            details == null ? null : details.taskScope());
     }
 
     public record Routing(String entryRef, String destinationRef, long destinationRevision) {

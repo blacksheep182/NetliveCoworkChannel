@@ -20,6 +20,7 @@ public final class ConnectorHub implements BackendTransport, AutoCloseable {
         private final ConcurrentMap<String,CompletableFuture<JsonNode>> pending=new ConcurrentHashMap<>();
         private final AtomicBoolean ended=new AtomicBoolean();
         private volatile long seen;
+        private volatile String hintService;
         private Connection(String device,String token,long generation,Wire wire){
             this.device=device;this.token=token;this.generation=generation;this.wire=wire;seen=clock.millis();
         }
@@ -44,17 +45,32 @@ public final class ConnectorHub implements BackendTransport, AutoCloseable {
     private final Clock clock;
     private final L3Settings settings;
     private final ExecutorService eventExecutor = Executors.newVirtualThreadPerTaskExecutor();
+    private volatile java.util.function.BiConsumer<String, String> hintListener;
+    private volatile java.util.function.BiConsumer<BackendService, String> sessionEventsListener;
     ConnectorHub(DeviceRegistry devices,BackendRegistry backends,EventIngestService events,
                  ServiceCredentialResolver credentials,Clock clock,L3Settings settings){
         this.devices=devices;this.backends=backends;this.events=events;this.credentials=credentials;this.clock=clock;this.settings=settings;
     }
+    public void setHintListener(java.util.function.BiConsumer<String, String> listener) {
+        this.hintListener = listener;
+    }
     public String authenticate(String token){return devices.authenticate(token);}
+    void onSessionEvents(java.util.function.BiConsumer<BackendService, String> listener) {
+        this.sessionEventsListener = listener;
+    }
+    boolean hasSessionEventHints(BackendService service) {
+        if (service.accessType() != AccessType.CONNECTOR) return false;
+        Connection c = online.get(service.deviceRef());
+        return c != null && service.serviceRef().equals(c.hintService) && current(c);
+    }
     public synchronized Connection open(String token,Wire wire)throws IOException{
         String device=devices.authenticate(token);long generation=devices.connect(token);
         var connection=new Connection(device,token,generation,wire);
         Connection prior=online.put(device,connection);if(prior!=null)drop(prior);
         try {connection.send(Json.write(Json.obj().put("type","welcome").put("protocol","connector-v1")
-            .put("generation",generation).put("heartbeatMs",HEARTBEAT_MS)));}
+            .put("generation",generation).put("heartbeatMs",HEARTBEAT_MS)
+            .put("completionHints",hintListener != null)
+            .put("sessionEventHints",sessionEventsListener != null)));}
         catch(IOException e){drop(connection);throw e;}
         return connection;
     }
@@ -65,6 +81,10 @@ public final class ConnectorHub implements BackendTransport, AutoCloseable {
     public void revoke(String device){devices.revoke(device);Connection c=online.get(device);if(c!=null)drop(c);}
     public void tick(){for(Connection c:online.values())if(clock.millis()-c.seen>DEAD_MS||!current(c))drop(c);}
     private boolean current(Connection c){return !c.ended.get()&&online.get(c.device)==c&&devices.current(c.device,c.token,c.generation);}
+    boolean online(String deviceRef) {
+        Connection connection = online.get(deviceRef);
+        return connection != null && current(connection);
+    }
     private void drop(Connection c){
         if(!c.ended.compareAndSet(false,true))return;
         online.remove(c.device,c);
@@ -89,10 +109,41 @@ public final class ConnectorHub implements BackendTransport, AutoCloseable {
                     if(future!=null)future.complete(frame);
                 }
                 case "event" -> event(c,frame);
+                case "session_events_ready", "session_events_hint" -> sessionEvents(c, frame, type);
+                case "completion_hint" -> {
+                    Json.onlyFields(frame, "type", "generation", "sessionId");
+                    String sessionId = Json.text(frame, "sessionId");
+                    var listener = this.hintListener;
+                    if (listener != null && sessionId != null && !sessionId.isBlank()) {
+                        String device = c.device;
+                        eventExecutor.execute(() -> listener.accept(device, sessionId));
+                    }
+                }
                 default -> throw new IllegalArgumentException("Unsupported connector frame");
             }
         }catch(RuntimeException error){drop(c);throw new IOException("Invalid connector frame",error);}
     }
+    private void sessionEvents(Connection c, JsonNode frame, String type) {
+        boolean ready = type.equals("session_events_ready");
+        Json.onlyFields(frame, "type", "generation", ready ? "serviceRef" : "sessionId");
+        String serviceRef = ready ? Json.text(frame, "serviceRef") : c.hintService;
+        if (sessionEventsListener == null || serviceRef == null) return;
+        BackendService service = backends.service(serviceRef);
+        if (service == null || !service.enabled() || service.accessType() != AccessType.CONNECTOR
+                || !c.device.equals(service.deviceRef())) return;
+        devices.requireScope(c.device, service.tenantRef(), service.workspaceRef());
+        String sessionId = ready ? null : Json.text(frame, "sessionId");
+        if (!ready && (sessionId == null || sessionId.isBlank() || sessionId.length() > 256)) return;
+        if (ready) {
+            if (c.hintService != null) return;
+            c.hintService = serviceRef;
+        }
+        // Pulling uses this same socket. Keep the reader available for responses.
+        eventExecutor.execute(() -> {
+            if (current(c)) sessionEventsListener.accept(service, sessionId);
+        });
+    }
+
     private void event(Connection c,JsonNode frame)throws IOException{
         Json.onlyFields(frame,"type","id","generation","serviceRef","headers","body");
         String serviceRef=Json.text(frame,"serviceRef");BackendService service=backends.service(serviceRef);

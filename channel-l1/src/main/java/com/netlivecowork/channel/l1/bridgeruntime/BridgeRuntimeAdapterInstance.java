@@ -38,6 +38,7 @@ import com.netlivecowork.channel.contract.adapter.StopReason;
 import com.netlivecowork.channel.contract.json.Json;
 import com.netlivecowork.channel.contract.port.AdapterHost;
 import com.netlivecowork.channel.contract.port.DeliveryPort;
+import com.netlivecowork.channel.infra.Digests;
 import com.netlivecowork.channel.l1.render.PlainTextRenderer;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -61,7 +62,7 @@ import org.slf4j.LoggerFactory;
  * <p>职责：
  * <ul>
  *   <li>通过 {@link AuthPort} 驱动扫码授权（{@code qrcodeAuth.run}），授权成功后将 AK/SK 加密落盘并自动建立网关连接。</li>
- *   <li>桥接 {@code ThirdPartyAgentProvider} 回调：支持单聊（direct）与群聊（group，含 {@code chatHistory}、{@code atList}、
+ *   <li>桥接 {@code ThirdPartyAgentProvider} 回调：支持单聊（direct）与群聊（group，含 {@code atList}、
  *       {@code quoteMessageId}、{@code suppressReply}）。</li>
  *   <li>通过 {@link DeliveryPort} 将 L2 出站事件映射为 {@code ProviderFact} 流（request run 走 {@code run.push}，
  *       主动通知与完成提醒走 {@code outbound.emit} + {@code businessPush}）。</li>
@@ -71,7 +72,6 @@ import org.slf4j.LoggerFactory;
 public final class BridgeRuntimeAdapterInstance implements AdapterInstance, ConnectionPort, DeliveryPort, AuthPort {
 
     private static final Logger log = LoggerFactory.getLogger(BridgeRuntimeAdapterInstance.class);
-    private static final int MAX_GROUP_HISTORY_ITEMS = 12;
 
     /** 可替换的 sidecar 传输层，便于单元测试注入假 sidecar。 */
     public interface SidecarTransport extends AutoCloseable {
@@ -107,19 +107,22 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
     private static final class ActiveRun {
         final String runId;
         final String toolSessionId;
+        final SessionRoute route;
         final boolean group;
         final String businessMessageId;
         final String sendUserAccount;
         final AtomicLong seq = new AtomicLong(0);
+        final java.util.Set<String> operationRefs = new java.util.HashSet<>();
         volatile String operationRef;
         volatile String taskRef;
         volatile boolean emittedText;
         volatile boolean ended;
 
-        ActiveRun(String runId, String toolSessionId, boolean group, String businessMessageId, String sendUserAccount) {
+        ActiveRun(String runId, SessionRoute route, String businessMessageId, String sendUserAccount) {
             this.runId = runId;
-            this.toolSessionId = toolSessionId;
-            this.group = group;
+            this.route = route;
+            this.toolSessionId = route.toolSessionId();
+            this.group = route.isGroup();
             this.businessMessageId = businessMessageId;
             this.sendUserAccount = sendUserAccount;
         }
@@ -130,7 +133,11 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         long revision,
         String toolSessionId,
         SessionRoute route,
-        InteractionPrompt prompt
+        InteractionPrompt prompt,
+        String runId,
+        String sendUserAccount,
+        long accountBindingEpoch,
+        String externalAccountKey
     ) {}
 
     private final AdapterInstanceConfig config;
@@ -606,12 +613,17 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             return immediateCompleted(null, null, null);
         }
 
-        String sendUserAccount = ctx.path("sendUserAccount").textValue();
-        requireSender(sendUserAccount);
         JsonNode bizExt = ext.path("businessExtParam");
         String businessMessageId = bizExt.path("businessMessageId").asText("");
         boolean isGroup = route.isGroup();
+        String groupId = bizExt.path("imGroupId").asText("");
+        if (isGroup && (!"im".equals(route.domain()) || groupId.isBlank() || businessMessageId.isBlank()
+            || !mentionsAssistant(ctx, bizExt))) {
+            return immediateCompleted(null, null, null);
+        }
 
+        String sendUserAccount = ctx.path("sendUserAccount").textValue();
+        requireSender(sendUserAccount);
         if (isGroup && !isGroupChatEnabled()) {
             return immediateText(
                 "当前 WeLink 助手未启用群聊模式。",
@@ -621,21 +633,41 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             );
         }
 
-        String effectiveText = buildInboundText(rawText, isGroup, sendUserAccount, bizExt.path("chatHistory"));
+        String effectiveText = rawText.trim();
         if (effectiveText.isBlank()) {
             return immediateCompleted(null, null, null);
         }
 
-        String requestId = "wl-" + runId;
-        ObjectNode protocolData = buildProtocolData(route, businessMessageId, sendUserAccount);
+        if (isGroup && effectiveText.startsWith("/group-bind ")) {
+            try {
+                host.ingress().connectWeLinkGroup(groupId, sendUserAccount,
+                    effectiveText.substring("/group-bind ".length()).strip()).toCompletableFuture().join();
+                return immediateText("已验证目标群，请返回 CoWork 桌面端确认。", businessMessageId, sendUserAccount, true);
+            } catch (RuntimeException ignored) {
+                return immediateText("未能验证群连接码，请在 CoWork 桌面端检查后重试。", businessMessageId, sendUserAccount, true);
+            }
+        }
+        if (isGroup && effectiveText.startsWith("/group-join ")) {
+            try {
+                host.ingress().confirmWeLinkGroupMember(groupId, sendUserAccount,
+                    effectiveText.substring("/group-join ".length()).strip()).toCompletableFuture().join();
+                return immediateText("已确认群成员身份。", businessMessageId, sendUserAccount, true);
+            } catch (RuntimeException ignored) {
+                return immediateText("未能确认群成员身份，请检查邀请与本人账号。", businessMessageId, sendUserAccount, true);
+            }
+        }
+
+        String requestId = isGroup ? "wl-group-" + Digests.sha256(groupId + "\u0000" + businessMessageId) : "wl-" + runId;
+        ObjectNode protocolData = isGroup ? groupDestinationData(groupId)
+            : buildProtocolData(route, "", sendUserAccount);
 
         VerifiedIngress.ExternalScope scope = isGroup
-            ? new VerifiedIngress.ExternalScope("welink-group", route.effectiveBusinessId(toolSessionId))
+            ? new VerifiedIngress.ExternalScope("welink-group", groupId)
             : new VerifiedIngress.ExternalScope("welink-direct", toolSessionId);
 
         VerifiedIngress.ExternalReplyTarget replyTarget = isGroup
             ? new VerifiedIngress.ExternalReplyTarget(
-                VerifiedIngress.Audience.SHARED, "group:" + route.effectiveBusinessId(toolSessionId), protocolData)
+                VerifiedIngress.Audience.SHARED, "group:" + groupId, protocolData)
             : new VerifiedIngress.ExternalReplyTarget(
                 VerifiedIngress.Audience.PERSONAL, "direct:" + toolSessionId, protocolData);
 
@@ -645,15 +677,22 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             new VerifiedIngress.Subject(VerifiedIngress.SubjectKind.USER, sendUserAccount),
             scope,
             replyTarget,
-            businessMessageId.isBlank() ? null : businessMessageId,
-            null
+            isGroup ? requestId : businessMessageId.isBlank() ? null : businessMessageId,
+            null,
+            isGroup ? new VerifiedIngress.WeLinkRun(runId, toolSessionId, businessMessageId) : null
         );
 
-        ActiveRun run = new ActiveRun(runId, toolSessionId, isGroup, businessMessageId, sendUserAccount);
-        runsById.put(runId, run);
+        ActiveRun run = new ActiveRun(runId, route, businessMessageId, sendUserAccount);
+        if (runsById.putIfAbsent(runId, run) != null) {
+            throw new BridgeRuntimeSidecarClient.SidecarRpcException("invalid_input", "WeLink run is already active");
+        }
 
         try {
             IngressResolution resolution = host.ingress().resolve(verified).toCompletableFuture().join();
+            if (run.ended) {
+                if (run.group) host.ingress().closeWeLinkRun(run.runId, run.toolSessionId).toCompletableFuture().join();
+                return immediateCompleted(Json.arr(), null, "aborted");
+            }
             IngressRequest req = new IngressRequest(
                 IngressRequest.SUPPORTED_VERSION,
                 requestId,
@@ -661,7 +700,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
                 resolution.routing(),
                 new ChannelOperation.InputSubmit(
                     null,
-                    ChannelOperation.Interpretation.COMMAND_AWARE,
+                    isGroup ? ChannelOperation.Interpretation.LITERAL : ChannelOperation.Interpretation.COMMAND_AWARE,
                     List.of(new ContentPart.Text("p1", effectiveText)),
                     null
                 )
@@ -693,9 +732,13 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         if (response instanceof ChannelResponse.Accepted accepted) {
             synchronized (run) {
                 if (!run.ended) {
-                    runsByOperation.put(accepted.operationRef(), run);
+                    if (runsByOperation.putIfAbsent(accepted.operationRef(), run) != null) {
+                        closeRun(run);
+                        return immediateCompleted(null, null, null);
+                    }
                     run.taskRef = accepted.taskRef();
                     run.operationRef = accepted.operationRef();
+                    run.operationRefs.add(accepted.operationRef());
                 }
             }
             return Json.obj();
@@ -708,7 +751,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
 
     private JsonNode handleReplyQuestion(JsonNode data) {
         String questionId = data.path("questionId").asText("");
-        PendingInteraction pending = pendingQuestions.get(questionId);
+        PendingInteraction pending = pendingCard(pendingQuestions, questionId);
         if (pending == null) {
             throw new BridgeRuntimeSidecarClient.SidecarRpcException("not_found", "unknown questionId: " + questionId);
         }
@@ -762,10 +805,12 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
     private JsonNode handleReplyPermission(JsonNode data) {
         String permissionId = data.path("permissionId").asText("");
         String reply = data.path("reply").asText("reject");
-        PendingInteraction pending = pendingPermissions.get(permissionId);
+        PendingInteraction pending = pendingCard(pendingPermissions, permissionId);
         if (pending == null) {
             throw new BridgeRuntimeSidecarClient.SidecarRpcException("not_found", "unknown permissionId: " + permissionId);
         }
+        if (pending.route() != null && pending.route().isGroup() && !java.util.Set.of("once", "reject").contains(reply))
+            throw new BridgeRuntimeSidecarClient.SidecarRpcException("permission_denied", "Group approval must be a single approve or reject");
         InteractionResponse response = ("once".equalsIgnoreCase(reply) || "always".equalsIgnoreCase(reply))
             ? InteractionResponse.Approve.plain()
             : new InteractionResponse.Reject("Rejected from WeLink");
@@ -782,11 +827,25 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
                                            Map<String,PendingInteraction> cards, String cardId) {
         String sender = data.path("context").path("sendUserAccount").textValue();
         requireSender(sender);
-        String requestId = "wl-ir-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+        if (pending.accountBindingEpoch() != config.accountBindingEpoch()
+            || !accountKey().equals(pending.externalAccountKey())) {
+            throw new BridgeRuntimeSidecarClient.SidecarRpcException("permission_denied",
+                "WeLink account binding changed since this card was issued");
+        }
         SessionRoute route = pending.route();
         boolean isGroup = route != null && route.isGroup();
+        if (isGroup && !route.imGroupId().equals(data.path("context").path("imGroupId").textValue()))
+            throw new BridgeRuntimeSidecarClient.SidecarRpcException("permission_denied", "Verified card group is required");
+        if (!isGroup && pending.sendUserAccount() != null && !pending.sendUserAccount().isBlank()
+            && !pending.sendUserAccount().equals(sender)) {
+            throw new BridgeRuntimeSidecarClient.SidecarRpcException("permission_denied",
+                "Verified WeLink sender does not match card owner");
+        }
+        String requestId = "wl-ir-" + com.netlivecowork.channel.infra.Digests.sha256(
+            cardId + "\0" + sender + "\0" + pending.revision() + "\0"
+                + Json.write(com.netlivecowork.channel.contract.json.ContentJson.encode(response)));
         String toolSessionId = pending.toolSessionId();
-        ObjectNode protocolData = buildProtocolData(route, "", sender);
+        ObjectNode protocolData = isGroup ? groupDestinationData(route.imGroupId()) : buildProtocolData(route, "", sender);
         VerifiedIngress verified = new VerifiedIngress(
             requestId,
             accountKey(),
@@ -815,11 +874,140 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             if (cards.get(cardId) != pending)
                 throw new BridgeRuntimeSidecarClient.SidecarRpcException("not_found", "Interaction already handled");
             var result = host.ingress().submit(res.admissionRef(), req).toCompletableFuture().join();
-            if (result instanceof ChannelResponse.Rejected rejected)
+            if (isGroup) {
+                long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+                while (result instanceof ChannelResponse.Accepted && System.nanoTime() < deadline) {
+                    try {
+                        Thread.sleep(100);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                    result = host.ingress().lookup(res.admissionRef(), requestId).toCompletableFuture().join();
+                }
+                if (result instanceof ChannelResponse.Completed completed
+                    && completed.result() instanceof com.netlivecowork.channel.contract.OperationResult.InteractionRespond decision
+                    && pending.interactionRef().equals(decision.interactionRef())) return;
+            }
+            if (result instanceof ChannelResponse.Rejected rejected) {
+                if (!isGroup && rejected.error() != null
+                    && rejected.error().errorCode() == ChannelErrorCode.INTERACTION_STALE) {
+                    removeCard(cards, cardId, pending);
+                }
                 throw new BridgeRuntimeSidecarClient.SidecarRpcException("rejected", rejected.error().message());
-            cards.remove(cardId, pending);
+            }
+            if (isGroup)
+                throw new BridgeRuntimeSidecarClient.SidecarRpcException("outcome_unknown", "Host has not confirmed this group decision");
             if (result instanceof ChannelResponse.Unknown)
                 throw new BridgeRuntimeSidecarClient.SidecarRpcException("outcome_unknown", "Interaction outcome is unknown");
+            if (result instanceof ChannelResponse.Accepted accepted && pending.runId() != null) {
+                bindOperationToRun(runsById.get(pending.runId()), accepted.operationRef());
+            }
+            removeCard(cards, cardId, pending);
+        }
+    }
+
+    private void bindOperationToRun(ActiveRun run, String operationRef) {
+        if (run == null || operationRef == null || operationRef.isBlank()) return;
+        synchronized (run) {
+            if (!run.ended) {
+                run.operationRefs.add(operationRef);
+                runsByOperation.put(operationRef, run);
+            }
+        }
+    }
+
+    private PendingInteraction pendingCard(Map<String, PendingInteraction> cards, String cardId) {
+        if (cardId == null || !cardId.matches("(que|perm)_[a-zA-Z0-9_]{12,80}")) return cards.get(cardId == null ? "" : cardId);
+        var found = cards.get(cardId);
+        if (found != null) return found;
+        var stored = host.protocolState().get("welink-card-" + cardId).toCompletableFuture().join();
+        if (stored == null) return null;
+        var data = stored.value();
+        long epoch = data.has("accountBindingEpoch") ? data.path("accountBindingEpoch").asLong(-1L) : config.accountBindingEpoch();
+        String storedAccount = data.has("externalAccountKey") ? data.path("externalAccountKey").asText("") : accountKey();
+        if (epoch != config.accountBindingEpoch() || !accountKey().equals(storedAccount)) {
+            return null;
+        }
+        var toolSessionId = data.path("toolSessionId").asText();
+        var mode = data.path("mode").asText("");
+        var group = data.path("group").asText("");
+        SessionRoute route;
+        if ("direct".equals(mode) || group.isBlank()) {
+            route = new SessionRoute(toolSessionId, data.path("domain").asText("im"), "direct",
+                data.path("sessionId").asText(toolSessionId), "");
+        } else {
+            route = new SessionRoute(toolSessionId, data.path("domain").asText("im"), "group", group, group);
+        }
+        String runId = data.path("runId").asText("");
+        String sendUserAccount = data.path("sendUserAccount").asText("");
+        var pending = new PendingInteraction(data.path("interaction").asText(), data.path("revision").asLong(),
+            toolSessionId, route, com.netlivecowork.channel.contract.json.ContentJson.decodePrompt(data.path("prompt")),
+            runId.isBlank() ? null : runId, sendUserAccount.isBlank() ? null : sendUserAccount,
+            epoch, storedAccount);
+        var previous = cards.putIfAbsent(cardId, pending);
+        return previous != null ? previous : pending;
+    }
+
+    private void saveCard(Map<String, PendingInteraction> cards, String id, PendingInteraction pending) {
+        var route = pending.route();
+        boolean isGroup = route != null && route.isGroup();
+        var data = Json.obj()
+            .put("interaction", pending.interactionRef())
+            .put("revision", pending.revision())
+            .put("toolSessionId", pending.toolSessionId())
+            .put("mode", isGroup ? "group" : "direct")
+            .put("domain", route == null ? "im" : route.domain())
+            .put("accountBindingEpoch", pending.accountBindingEpoch())
+            .put("externalAccountKey", pending.externalAccountKey());
+        if (isGroup) {
+            data.put("group", route.imGroupId());
+        } else {
+            data.put("sessionId", route == null ? pending.toolSessionId() : route.sessionId());
+            if (pending.runId() != null && !pending.runId().isBlank()) {
+                data.put("runId", pending.runId());
+            }
+            if (pending.sendUserAccount() != null && !pending.sendUserAccount().isBlank()) {
+                data.put("sendUserAccount", pending.sendUserAccount());
+            }
+        }
+        data.set("prompt", com.netlivecowork.channel.contract.json.ContentJson.encode(pending.prompt()));
+        host.protocolState().put("welink-card-" + id, null, data).toCompletableFuture().join();
+        cards.put(id, pending);
+    }
+
+    private void removeCard(Map<String, PendingInteraction> cards, String cardId, PendingInteraction pending) {
+        cards.remove(cardId, pending);
+        removeCardState(cardId);
+    }
+
+    private void removeCardState(String cardId) {
+        try {
+            var stored = host.protocolState().get("welink-card-" + cardId).toCompletableFuture().join();
+            if (stored != null) {
+                host.protocolState().remove("welink-card-" + cardId, stored.revision()).toCompletableFuture().join();
+            }
+        } catch (Exception ignored) {
+            // Best-effort cleanup of completed/stale card state.
+        }
+    }
+
+    private void clearCardsForInteraction(String interactionRef) {
+        if (interactionRef == null || interactionRef.isBlank()) return;
+        clearCardsFrom(pendingQuestions, interactionRef);
+        clearCardsFrom(pendingPermissions, interactionRef);
+    }
+
+    private void clearCardsFrom(Map<String, PendingInteraction> cards, String interactionRef) {
+        var matchedIds = new ArrayList<String>();
+        cards.forEach((id, pending) -> {
+            if (interactionRef.equals(pending.interactionRef())) {
+                matchedIds.add(id);
+            }
+        });
+        for (String id : matchedIds) {
+            cards.remove(id);
+            removeCardState(id);
         }
     }
 
@@ -827,6 +1015,9 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         String toolSessionId = data.path("toolSessionId").asText("");
         if (!toolSessionId.isBlank()) {
             sessionRoutes.remove(toolSessionId);
+            for (ActiveRun run : runsById.values()) {
+                if (toolSessionId.equals(run.toolSessionId) && run.group) closeGroupRun(run);
+            }
         }
         return Json.obj().put("applied", true);
     }
@@ -837,10 +1028,18 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             for (JsonNode n : runIds) {
                 String runId = n.asText("");
                 ActiveRun run = runsById.get(runId);
-                if (run != null) closeRun(run);
+                if (run != null) {
+                    if (run.group) closeGroupRun(run);
+                    else closeRun(run);
+                }
             }
         }
         return Json.obj().put("applied", true);
+    }
+
+    private void closeGroupRun(ActiveRun run) {
+        closeRun(run);
+        host.ingress().closeWeLinkRun(run.runId, run.toolSessionId).toCompletableFuture().join();
     }
 
     private void closeRun(ActiveRun run) {
@@ -848,6 +1047,8 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             run.ended = true;
             runsById.remove(run.runId, run);
             if (run.operationRef != null) runsByOperation.remove(run.operationRef, run);
+            for (String op : run.operationRefs) runsByOperation.remove(op, run);
+            run.operationRefs.clear();
         }
     }
 
@@ -866,12 +1067,15 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
     private CompletionStage<DeliveryReceipt> deliverResolved(ChannelDelivery delivery, ResolvedDestination dest,
                                                              DeliveryAttempt attempt) {
         JsonNode proto = dest.protocolData() == null ? Json.obj() : dest.protocolData();
+        String groupId = proto.path("imGroupId").asText("");
+        boolean groupDestination = !groupId.isBlank() || "group".equalsIgnoreCase(proto.path("businessSessionType").asText());
         String toolSessionId = proto.path("toolSessionId").asText("");
         if (toolSessionId.isBlank()) {
             toolSessionId = "ses_" + dest.destinationRef();
         }
         ChannelDelivery.Notification notice = delivery.presentation().notification();
         if (notice != null && !"request_reply".equals(notice.origin())) {
+            if (groupDestination) return groupRunUnavailable(delivery);
             return deliverProactiveOutbound(delivery, toolSessionId, proto, attempt);
         }
         String operationRef = delivery.packet().context().operationRef();
@@ -879,19 +1083,26 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         ActiveRun run;
         if (operationRef != null) {
             run = runsByOperation.get(operationRef);
-            if (run == null && isIngressPending(toolSessionId)) {
+            if (run == null && isIngressPending(toolSessionId, groupId)) {
                 // L2 can dispatch and enqueue a reply before submit returns its operationRef.
                 return CompletableFuture.completedFuture(new DeliveryReceipt.Failed(delivery.deliveryId(),
                     ChannelErrorCode.UNAVAILABLE.error("Waiting for the WeLink request to be accepted")));
             }
             if (run == null) run = runsByOperation.get(operationRef);
         } else {
-            run = taskRef != null ? findRunForTask(toolSessionId, taskRef) : null;
+            run = !groupDestination && taskRef != null ? findRunForTask(toolSessionId, taskRef) : null;
         }
-        if (run != null && !run.ended && run.toolSessionId.equals(toolSessionId)) {
-            return deliverIntoActiveRun(delivery, run, proto, attempt);
+        if (run != null && !run.ended && run.group == groupDestination
+            && (groupDestination ? groupId.equals(run.route.imGroupId()) : run.toolSessionId.equals(toolSessionId))) {
+            return deliverIntoActiveRun(delivery, run, attempt);
         }
+        if (groupDestination) return groupRunUnavailable(delivery);
         return deliverProactiveOutbound(delivery, toolSessionId, proto, attempt);
+    }
+
+    private CompletionStage<DeliveryReceipt> groupRunUnavailable(ChannelDelivery delivery) {
+        return CompletableFuture.completedFuture(new DeliveryReceipt.Unknown(delivery.deliveryId(),
+            ChannelErrorCode.OUTCOME_UNKNOWN.error("The original WeLink group run is unavailable")));
     }
 
     private ActiveRun findRunForTask(String toolSessionId, String taskRef) {
@@ -902,24 +1113,23 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         return matches.size() == 1 ? matches.getFirst() : null;
     }
 
-    private boolean isIngressPending(String toolSessionId) {
+    private boolean isIngressPending(String toolSessionId, String groupId) {
         return runsById.values().stream()
-            .anyMatch(run -> run.toolSessionId.equals(toolSessionId) && !run.ended && run.operationRef == null);
+            .anyMatch(run -> !run.ended && run.operationRef == null && (run.group
+                ? !groupId.isBlank() && groupId.equals(run.route.imGroupId()) : run.toolSessionId.equals(toolSessionId)));
     }
 
     private CompletionStage<DeliveryReceipt> deliverIntoActiveRun(ChannelDelivery delivery, ActiveRun run,
-                                                                  JsonNode proto, DeliveryAttempt attempt) {
+                                                                  DeliveryAttempt attempt) {
         EventPayload payload = delivery.packet().payload();
         ArrayNode facts = Json.arr();
         ObjectNode endNode = null;
         boolean includesText = false;
-        String quoteId = run.group ? run.businessMessageId : null;
-        String atUser = run.group ? run.sendUserAccount : null;
 
         if (payload instanceof EventPayload.MessageReady ready) {
             String text = renderText(ready.message().content());
             if (!text.isBlank()) {
-                appendTextMessageFacts(facts, text, quoteId, atUser);
+                appendRunText(facts, run, text);
                 includesText = true;
             }
         } else if (payload instanceof EventPayload.TaskProgress progress) {
@@ -932,17 +1142,31 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
                 facts.add(Json.obj().put("type", "message.done").put("messageId", msgId));
             }
         } else if (payload instanceof EventPayload.InteractionRequired req) {
-            appendInteractionFacts(facts, req.payload(), run.toolSessionId, parseProtocolRoute(run.toolSessionId, proto));
+            String sourceLabel = delivery.presentation() == null ? null : delivery.presentation().sourceLabel();
+            appendInteractionFacts(facts, req.payload(), run.toolSessionId, run.route, run.runId,
+                sourceLabel, run.sendUserAccount);
+        } else if (payload instanceof EventPayload.InteractionResolved resolved) {
+            clearCardsForInteraction(resolved.interactionRef());
+            return CompletableFuture.completedFuture(
+                new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-noop-" + delivery.deliveryId()));
+        } else if (payload instanceof EventPayload.InteractionCancelled cancelled) {
+            clearCardsForInteraction(cancelled.interactionRef());
+            return CompletableFuture.completedFuture(
+                new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-noop-" + delivery.deliveryId()));
+        } else if (payload instanceof EventPayload.InteractionExpired expired) {
+            clearCardsForInteraction(expired.interactionRef());
+            return CompletableFuture.completedFuture(
+                new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-noop-" + delivery.deliveryId()));
         } else if (payload instanceof EventPayload.TaskCompleted completed) {
             if (!run.emittedText && completed.completion() != null
                     && completed.completion().result() != null && !completed.completion().result().isBlank()) {
-                appendTextMessageFacts(facts, completed.completion().result(), quoteId, atUser);
+                appendRunText(facts, run, completed.completion().result());
                 includesText = true;
             }
             endNode = Json.obj().put("outcome", "completed");
         } else if (payload instanceof EventPayload.TaskFailed failed) {
             String errMsg = failed.error() == null ? "任务执行失败" : failed.error().message();
-            appendTextMessageFacts(facts, "任务失败：" + errMsg, quoteId, atUser);
+            appendRunText(facts, run, "任务失败：" + errMsg);
             endNode = Json.obj().put("outcome", "failed")
                 .set("error", Json.obj().put("code", "internal_error").put("message", errMsg));
         } else if (payload instanceof EventPayload.TaskCancelled cancelled) {
@@ -979,10 +1203,13 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
                 Throwable cause = unwrap(err);
                 if (cause instanceof BridgeRuntimeSidecarClient.SidecarRpcException sre
                         && "run_not_found".equals(sre.rpcCode())) {
-                    // Run already closed (e.g. aborted); treat as accepted to avoid endless retries
                     closeRun(run);
+                    if (run.group) return new DeliveryReceipt.Unknown(delivery.deliveryId(),
+                        ChannelErrorCode.OUTCOME_UNKNOWN.error("The original WeLink group run has closed"));
                     return new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-closed-" + run.runId);
                 }
+                if (run.group) return new DeliveryReceipt.Unknown(delivery.deliveryId(),
+                    ChannelErrorCode.OUTCOME_UNKNOWN.error("The original WeLink group delivery was not confirmed"));
                 return new DeliveryReceipt.Failed(delivery.deliveryId(),
                     ChannelError.of(ChannelErrorCode.UNAVAILABLE, cause.getMessage()));
             });
@@ -990,6 +1217,27 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
 
     private CompletionStage<DeliveryReceipt> deliverProactiveOutbound(ChannelDelivery delivery, String toolSessionId,
                                                                       JsonNode proto, DeliveryAttempt attempt) {
+        if (delivery.packet().payload() instanceof EventPayload.TaskProgress
+                || delivery.packet().payload() instanceof EventPayload.TaskStarted
+                || delivery.packet().payload() instanceof EventPayload.TaskWaiting) {
+            return CompletableFuture.completedFuture(
+                new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-out-progress-" + delivery.deliveryId()));
+        }
+        if (delivery.packet().payload() instanceof EventPayload.InteractionResolved resolved) {
+            clearCardsForInteraction(resolved.interactionRef());
+            return CompletableFuture.completedFuture(
+                new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-out-noop-" + delivery.deliveryId()));
+        }
+        if (delivery.packet().payload() instanceof EventPayload.InteractionCancelled cancelled) {
+            clearCardsForInteraction(cancelled.interactionRef());
+            return CompletableFuture.completedFuture(
+                new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-out-noop-" + delivery.deliveryId()));
+        }
+        if (delivery.packet().payload() instanceof EventPayload.InteractionExpired expired) {
+            clearCardsForInteraction(expired.interactionRef());
+            return CompletableFuture.completedFuture(
+                new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-out-noop-" + delivery.deliveryId()));
+        }
         ArrayNode facts = Json.arr();
         ChannelDelivery.CompletionReceipt receipt = delivery.completionReceipt();
         String businessType = proto.path("businessSessionType").asText("direct");
@@ -1000,7 +1248,8 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         if (receipt != null) {
             StringBuilder sb = new StringBuilder();
             sb.append("[").append(receipt.sessionLabel() == null ? "CoWork" : receipt.sessionLabel()).append("] ");
-            sb.append("任务状态：").append(receipt.status());
+            String taskLabel = receipt.taskScopeLabel();
+            sb.append(taskLabel == null ? "任务" : taskLabel).append(receipt.statusLabel());
             if (receipt.result() != null && !receipt.result().isBlank()) {
                 sb.append("\n").append(receipt.result());
             }
@@ -1009,7 +1258,9 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             String text = renderText(ready.message().content());
             if (!text.isBlank()) appendTextMessageFacts(facts, text, quoteId, atUser);
         } else if (delivery.packet().payload() instanceof EventPayload.InteractionRequired req) {
-            appendInteractionFacts(facts, req.payload(), toolSessionId, parseProtocolRoute(toolSessionId, proto));
+            String sourceLabel = delivery.presentation() == null ? null : delivery.presentation().sourceLabel();
+            appendInteractionFacts(facts, req.payload(), toolSessionId, parseProtocolRoute(toolSessionId, proto),
+                null, sourceLabel, proto.path("sendUserAccount").asText(""));
         } else {
             String fallback = PlainTextRenderer.body(delivery);
             if (fallback != null && !fallback.isBlank()) {
@@ -1058,7 +1309,12 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             return CompletableFuture.failedFuture(new ChannelContractException(
                 ChannelErrorCode.UNAVAILABLE, "WeLink adapter is not active"));
         }
-        String tsId = (toolSessionId == null || toolSessionId.isBlank()) ? "ses_" + UUID.randomUUID() : toolSessionId;
+        SessionRoute knownRoute = toolSessionId == null ? null : sessionRoutes.get(toolSessionId);
+        if ("group".equalsIgnoreCase(businessType) || (knownRoute != null && knownRoute.isGroup())) {
+            return CompletableFuture.failedFuture(new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
+                "Proactive WeLink group delivery is unavailable"));
+        }
+        String tsId = knownRoute == null ? "ses_" + UUID.randomUUID() : toolSessionId;
         String runId = "run_" + UUID.randomUUID();
         ArrayNode facts = Json.arr();
         String msgId = nextMsgId();
@@ -1084,7 +1340,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         if (businessId != null && !businessId.isBlank()) {
             req.putObject("businessPush")
                 .put("businessSessionDomain", "im")
-                .put("businessType", "group".equalsIgnoreCase(businessType) ? "group" : "direct")
+                .put("businessType", "direct")
                 .put("businessId", businessId);
         }
         return sidecar.request("outbound.emit", req, 15_000)
@@ -1175,23 +1431,23 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
     }
 
     private boolean isGroupChatEnabled() {
-        JsonNode flag = config.settings().get(BridgeRuntimeAdapterFactory.SETTING_GROUP_CHAT_ENABLED);
-        return flag == null || flag.isNull() || flag.asBoolean(true);
+        return config.settings().path(BridgeRuntimeAdapterFactory.SETTING_GROUP_CHAT_ENABLED).asBoolean(false);
     }
 
     private SessionRoute mergeRoute(String toolSessionId, JsonNode ext) {
-        SessionRoute existing = sessionRoutes.get(toolSessionId);
         SessionRoute parsed = parseSessionRoute(toolSessionId, ext);
-        SessionRoute merged = new SessionRoute(
-            toolSessionId,
-            !parsed.domain().isBlank() ? parsed.domain() : (existing == null ? "im" : existing.domain()),
-            existing != null && ext.path("platformExtParam").path("businessSessionType").asText("").isBlank()
-                && parsed.imGroupId().isBlank() ? existing.sessionType() : parsed.sessionType(),
-            !parsed.sessionId().isBlank() ? parsed.sessionId() : (existing == null ? "" : existing.sessionId()),
-            !parsed.imGroupId().isBlank() ? parsed.imGroupId() : (existing == null ? "" : existing.imGroupId())
-        );
-        sessionRoutes.put(toolSessionId, merged);
-        return merged;
+        return sessionRoutes.compute(toolSessionId, (key, existing) -> {
+            if (existing == null) return parsed;
+            if (!existing.imGroupId().isBlank() && !parsed.imGroupId().isBlank()
+                && !existing.imGroupId().equals(parsed.imGroupId())) {
+                throw new BridgeRuntimeSidecarClient.SidecarRpcException("invalid_input", "WeLink group routing changed");
+            }
+            return new SessionRoute(toolSessionId, parsed.domain(),
+                ext.path("platformExtParam").path("businessSessionType").asText("").isBlank()
+                    && parsed.imGroupId().isBlank() ? existing.sessionType() : parsed.sessionType(),
+                parsed.sessionId().isBlank() ? existing.sessionId() : parsed.sessionId(),
+                parsed.imGroupId().isBlank() ? existing.imGroupId() : parsed.imGroupId());
+        });
     }
 
     private static SessionRoute parseSessionRoute(String toolSessionId, JsonNode ext) {
@@ -1238,36 +1494,47 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         return node;
     }
 
-    private static String buildInboundText(String rawText, boolean isGroup, String sendUserAccount, JsonNode chatHistory) {
-        String trimmed = rawText == null ? "" : rawText.trim();
-        if (trimmed.isEmpty()) return "";
-        // Preserve slash commands verbatim for L2 CommandInterpreter
-        if (trimmed.startsWith("/")) {
-            return trimmed;
+    private static ObjectNode groupDestinationData(String groupId) {
+        return Json.obj().put("businessSessionDomain", "im").put("businessSessionType", "group").put("imGroupId", groupId);
+    }
+
+    private static boolean mentionsAssistant(JsonNode context, JsonNode businessExt) {
+        String assistant = context.path("assistantAccount").asText("");
+        JsonNode mentions = businessExt.path("atList");
+        if (assistant.isBlank() || !mentions.isArray()) return false;
+        for (JsonNode mention : mentions) {
+            if (assistant.equals(mention.textValue())) return true;
         }
-        if (!isGroup) {
-            return trimmed;
+        return false;
+    }
+
+    private void appendRunText(ArrayNode facts, ActiveRun run, String text) {
+        if (!run.group) {
+            appendTextMessageFacts(facts, text, null, null);
+            return;
         }
-        StringBuilder sb = new StringBuilder();
-        if (chatHistory != null && chatHistory.isArray() && !chatHistory.isEmpty()) {
-            int start = Math.max(0, chatHistory.size() - MAX_GROUP_HISTORY_ITEMS);
-            sb.append("[群聊上下文]\n");
-            for (int i = start; i < chatHistory.size(); i++) {
-                JsonNode item = chatHistory.get(i);
-                String name = item.path("senderName").asText("");
-                String acc = item.path("senderAccount").asText("");
-                String content = item.path("content").asText("");
-                if (content.isBlank()) continue;
-                String speaker = !name.isBlank() ? (acc.isBlank() ? name : name + "(" + acc + ")") : acc;
-                sb.append("- ").append(speaker.isBlank() ? "成员" : speaker).append(": ").append(content).append("\n");
+        int limit = Math.max(4, config.settings().path(BridgeRuntimeAdapterFactory.SETTING_GROUP_TEXT_SEGMENT_BYTES)
+            .asInt(BridgeRuntimeAdapterFactory.DEFAULT_GROUP_TEXT_SEGMENT_BYTES));
+        int start = 0;
+        int bytes = 0;
+        for (int index = 0; index < text.length();) {
+            int codePoint = text.codePointAt(index);
+            int width = utf8Width(codePoint);
+            if (bytes > limit - width) {
+                appendTextMessageFacts(facts, text.substring(start, index), run.businessMessageId, run.sendUserAccount);
+                start = index;
+                bytes = 0;
             }
-            sb.append("\n");
+            bytes += width;
+            index += Character.charCount(codePoint);
         }
-        if (sendUserAccount != null && !sendUserAccount.isBlank()) {
-            sb.append("[发言人: ").append(sendUserAccount).append("] ");
-        }
-        sb.append(trimmed);
-        return sb.toString();
+        appendTextMessageFacts(facts, text.substring(start), run.businessMessageId, run.sendUserAccount);
+    }
+
+    private static int utf8Width(int codePoint) {
+        if (codePoint <= 0x7f) return 1;
+        if (codePoint <= 0x7ff) return 2;
+        return codePoint <= 0xffff ? 3 : 4;
     }
 
     private void appendTextMessageFacts(ArrayNode facts, String text, String quoteMessageId, String atUser) {
@@ -1290,14 +1557,17 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
 
     private void appendInteractionFacts(ArrayNode facts,
                                         com.netlivecowork.channel.contract.InteractionRequiredPayload req,
-                                        String toolSessionId, SessionRoute route) {
+                                        String toolSessionId, SessionRoute route, String runId,
+                                        String sourceLabel, String sendUserAccount) {
         InteractionPrompt prompt = req.prompt();
+        String owner = (sendUserAccount == null || sendUserAccount.isBlank()) ? null : sendUserAccount;
         if (prompt instanceof InteractionPrompt.Questions qPrompt) {
             String msgId = nextMsgId();
             String partId = nextPartId();
             String questionId = "que_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
-            pendingQuestions.put(questionId,
-                new PendingInteraction(req.interactionRef(), req.revision(), toolSessionId, route, qPrompt));
+            saveCard(pendingQuestions, questionId,
+                new PendingInteraction(req.interactionRef(), req.revision(), toolSessionId, route, qPrompt, runId,
+                    owner, config.accountBindingEpoch(), accountKey()));
 
             facts.add(Json.obj().put("type", "message.start").put("messageId", msgId));
             ObjectNode ask = Json.obj()
@@ -1322,17 +1592,39 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             facts.add(ask);
             facts.add(Json.obj().put("type", "message.done").put("messageId", msgId));
         } else if (prompt instanceof InteractionPrompt.Approval approval) {
+            boolean allowApprove = approval.allowedResponses() == null
+                || approval.allowedResponses().contains(InteractionPrompt.AllowedResponse.APPROVE);
+            if (!allowApprove) {
+                // INV-38/40: 不允许批准的审批不发带「同意」按钮的 permission.ask，诚实降级为文本提示。
+                StringBuilder sb = new StringBuilder();
+                if (sourceLabel != null && !sourceLabel.isBlank()) {
+                    sb.append("[").append(sourceLabel).append("] ");
+                }
+                sb.append("待审批操作");
+                if (approval.operation() != null && approval.operation().name() != null
+                        && !approval.operation().name().isBlank()) {
+                    sb.append("（").append(approval.operation().name()).append("）");
+                }
+                String body = renderText(approval.content());
+                if (!body.isBlank()) {
+                    sb.append("\n").append(body);
+                }
+                sb.append("\n出于安全策略，该操作仅支持在 CoWork 桌面端批准；如需拒绝，请发送 /reject。");
+                appendTextMessageFacts(facts, sb.toString(), null, null);
+                return;
+            }
             String partId = nextPartId();
             String permissionId = "perm_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
-            pendingPermissions.put(permissionId,
-                new PendingInteraction(req.interactionRef(), req.revision(), toolSessionId, route, approval));
+            saveCard(pendingPermissions, permissionId,
+                new PendingInteraction(req.interactionRef(), req.revision(), toolSessionId, route, approval, runId,
+                    owner, config.accountBindingEpoch(), accountKey()));
             ObjectNode ask = Json.obj()
                 .put("type", "permission.ask")
                 .put("partId", partId)
                 .put("permissionId", permissionId)
                 .put("permType", approval.operation() == null ? "operation" : approval.operation().name())
                 .put("title", renderText(approval.content()));
-            if (approval.operation() != null && approval.operation().arguments() != null
+            if ((route == null || !route.isGroup()) && approval.operation() != null && approval.operation().arguments() != null
                     && approval.operation().arguments().isObject()) {
                 ask.set("metadata", approval.operation().arguments());
             }

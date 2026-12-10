@@ -12,6 +12,68 @@ public final class L2Schema {
 
     private static final String[] DDL = {
         """
+        CREATE TABLE IF NOT EXISTS l2_welink_groups(
+          group_ref TEXT PRIMARY KEY, tenant_ref TEXT NOT NULL, workspace_ref TEXT NOT NULL,
+          entry_ref TEXT NOT NULL, account_epoch BIGINT NOT NULL, platform_group_id TEXT NOT NULL,
+          owner_ref TEXT NOT NULL, owner_account TEXT NOT NULL, session_workspace_ref TEXT,
+          disclosed_audience_revision BIGINT, revision BIGINT NOT NULL)
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS l2_welink_group_audiences(
+          group_ref TEXT PRIMARY KEY, revision BIGINT NOT NULL, accounts TEXT NOT NULL,
+          valid_until BIGINT NOT NULL, conflicted INTEGER NOT NULL DEFAULT 0)
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS l2_welink_group_sessions(
+          target_ref TEXT PRIMARY KEY, group_ref TEXT NOT NULL)
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS l2_welink_group_runs(
+          admission_ref TEXT PRIMARY KEY, entry_ref TEXT NOT NULL, account_epoch BIGINT NOT NULL,
+          run_id TEXT NOT NULL, tool_session_id TEXT NOT NULL, message_id TEXT NOT NULL,
+          sender_account TEXT NOT NULL, operation_ref TEXT UNIQUE, closed INTEGER NOT NULL DEFAULT 0)
+        """,
+        "CREATE INDEX IF NOT EXISTS l2_welink_group_runs_route ON l2_welink_group_runs(entry_ref,account_epoch,run_id,tool_session_id)",
+        """
+        CREATE TABLE IF NOT EXISTS l2_welink_group_session_changes(
+          group_ref TEXT NOT NULL, selection_revision BIGINT NOT NULL, request_id TEXT NOT NULL,
+          group_revision BIGINT NOT NULL, workspace_ref TEXT NOT NULL, target_ref TEXT,
+          PRIMARY KEY(group_ref,selection_revision), UNIQUE(group_ref,request_id))
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS l2_welink_group_members(
+          group_ref TEXT NOT NULL, account TEXT NOT NULL, principal_ref TEXT NOT NULL, revision BIGINT NOT NULL,
+          can_submit INTEGER NOT NULL, can_approve INTEGER NOT NULL, PRIMARY KEY(group_ref, account))
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS l2_welink_group_codes(
+          code_digest TEXT PRIMARY KEY, entry_ref TEXT NOT NULL, account_epoch BIGINT NOT NULL,
+          owner_ref TEXT NOT NULL, owner_account TEXT NOT NULL, expires_at BIGINT NOT NULL)
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS l2_welink_group_invites(
+          digest TEXT PRIMARY KEY, confirmation_digest TEXT UNIQUE, group_ref TEXT NOT NULL,
+          group_revision BIGINT NOT NULL, account TEXT NOT NULL, w3_subject TEXT NOT NULL, principal_ref TEXT NOT NULL,
+          can_submit INTEGER NOT NULL, can_approve INTEGER NOT NULL, expires_at BIGINT NOT NULL)
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS l2_welink_invite_logins(
+          state_digest TEXT PRIMARY KEY, browser_digest TEXT NOT NULL,
+          invite_digest TEXT NOT NULL, expires_at BIGINT NOT NULL)
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_l2_welink_invite_login_expiry ON l2_welink_invite_logins(expires_at)",
+        """
+        CREATE TABLE IF NOT EXISTS l2_welink_group_operations(
+          operation_ref TEXT PRIMARY KEY, group_ref TEXT NOT NULL, group_revision BIGINT NOT NULL,
+          target_ref TEXT NOT NULL, owner_subject TEXT NOT NULL, actor_subject TEXT NOT NULL,
+          account TEXT NOT NULL, principal_ref TEXT NOT NULL, member_revision BIGINT NOT NULL,
+          action TEXT NOT NULL, queue_position BIGINT, wait_until BIGINT NOT NULL,
+          dispatch_started INTEGER NOT NULL DEFAULT 1)
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS l2_welink_group_queues(target_ref TEXT PRIMARY KEY, next_position BIGINT NOT NULL)
+        """,
+        """
         CREATE TABLE IF NOT EXISTS l2_entries(
           tenant_ref TEXT NOT NULL, workspace_ref TEXT NOT NULL, entry_ref TEXT NOT NULL,
           name TEXT NOT NULL, adapter_type TEXT NOT NULL, config_version BIGINT NOT NULL,
@@ -229,12 +291,17 @@ public final class L2Schema {
         db.ddl(INDEXES);
         migrateLegacy(db);
         rotateManagedRelayV2(db);
-        if (db.userVersion() < 3) {
-            db.setUserVersion(3);
+        db.ddl("CREATE INDEX IF NOT EXISTS idx_l2_welink_group_owner ON l2_welink_groups(entry_ref, account_epoch, owner_ref)",
+            "CREATE INDEX IF NOT EXISTS idx_l2_welink_group_code_expiry ON l2_welink_group_codes(expires_at)",
+            "CREATE INDEX IF NOT EXISTS idx_l2_welink_group_invite_member ON l2_welink_group_invites(group_ref, account)",
+            "CREATE INDEX IF NOT EXISTS idx_l2_welink_group_operation_fifo ON l2_welink_group_operations(target_ref,queue_position)");
+        if (db.userVersion() < 4) {
+            db.setUserVersion(4);
         }
     }
 
     private static void ensureColumns(Db db) {
+        ensureColumn(db, "l2_welink_group_operations", "dispatch_started", "INTEGER NOT NULL DEFAULT 1");
         ensureColumn(db, "l2_outbox", "handover", "TEXT");
         ensureColumn(db, "l2_targets", "resource_epoch", "INTEGER NOT NULL DEFAULT 0");
         ensureColumn(db, "l2_targets", "authority_generation", "INTEGER NOT NULL DEFAULT 0");
@@ -260,6 +327,7 @@ public final class L2Schema {
         ensureColumn(db, "l2_session_creations", "group_grant_ref", "TEXT");
         ensureColumn(db, "l2_session_creations", "entry_generation", "INTEGER");
         ensureColumn(db, "l2_session_creations", "next_lookup_at", "BIGINT");
+        ensureColumn(db, "l2_welink_group_members", "w3_subject", "TEXT");
     }
 
     private static void createInbox(Db db) {

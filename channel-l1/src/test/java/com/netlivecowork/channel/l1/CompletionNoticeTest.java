@@ -25,12 +25,14 @@ class CompletionNoticeTest {
         var delivery = new ChannelDelivery("1", "delivery", new EventPacket(packet.version(), packet.packetId(),
             packet.type(), packet.createdAt(), packet.correlation(), packet.context(), packet.producer(),
             packet.source(), packet.occurredAt(), packet.order(), new EventPayload.TaskCompleted(1, List.of(), List.of(),
-                new EventPayload.TaskCompletion("核对本周报表", "完成 3 项检查"))),
+                new EventPayload.TaskCompletion("核对本周报表", "完成 3 项检查", "main"))),
             new ChannelDelivery.Routing("entry", "destination", 1), presentation(), List.of());
         var restored = PacketJson.decDelivery(Json.write(PacketJson.enc(delivery)));
         assertEquals(delivery.completionReceipt(), restored.completionReceipt());
         assertEquals("completed", restored.completionReceipt().status());
+        assertEquals("main", restored.completionReceipt().taskScope());
         assertEquals("项目 A", restored.completionReceipt().workspaceLabel());
+        assertTrue(PlainTextRenderer.deliveryText(restored).contains("任务类型：主任务"));
         assertTrue(PlainTextRenderer.deliveryText(restored).endsWith("用户提问：核对本周报表\n任务状态：已完成\n执行结果：\n完成 3 项检查"));
     }
     @Test void messageReadyIsNotACompletionAndPublicCodecRejectsUnknownPresentationFields() {

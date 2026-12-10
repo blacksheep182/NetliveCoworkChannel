@@ -48,11 +48,13 @@ public final class OutboxService {
     private final DeliveryRepository deliveries;
     private final AdapterDeliveryAccess adapters;
     private final GrantService grants;
+    private final WelinkGroupAccess welinkGroups;
     private DurableInboxService inbox;
     void bindInbox(DurableInboxService inbox) { this.inbox=inbox; }
 
     public OutboxService(L2Settings settings, Clock clock, EntryRepository entries, DirectoryRepository directory,
-                         DeliveryRepository deliveries, AdapterDeliveryAccess adapters, GrantService grants) {
+                         DeliveryRepository deliveries, AdapterDeliveryAccess adapters, GrantService grants,
+                         WelinkGroupAccess welinkGroups) {
         this.settings = settings;
         this.clock = clock;
         this.entries = entries;
@@ -60,6 +62,7 @@ public final class OutboxService {
         this.deliveries = deliveries;
         this.adapters = adapters;
         this.grants = grants;
+        this.welinkGroups = welinkGroups;
     }
 
     public int deliverPending(int limit) {
@@ -173,7 +176,9 @@ public final class OutboxService {
             boolean sharedDest = "SHARED".equals(destination.audience())
                 && entry.settings().path("groupChatEnabled").asBoolean(false);
             disclosure = sharedDest
-                ? grants.beginSharedDelivery(row.deliveryId(), entry.entryRef())
+                ? (!WelinkGroupAccess.ADAPTER.equals(entry.adapterType())
+                    || welinkGroups.canDisclose(entry, destination.protocolData().path("imGroupId").asText("")))
+                    && grants.beginSharedDelivery(row.deliveryId(), entry.entryRef())
                 : (destination.callerRef() != null
                     && grants.beginDelivery(row.deliveryId(), destination.callerRef(), entry.entryRef()));
         } catch (com.netlivecowork.channel.contract.ChannelContractException unavailable) {

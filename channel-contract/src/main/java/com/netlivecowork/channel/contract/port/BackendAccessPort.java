@@ -18,6 +18,12 @@ import java.util.concurrent.CompletionStage;
  */
 public interface BackendAccessPort {
 
+    enum GroupReadiness { READY, BUSY, OFFLINE }
+
+    default CompletionStage<GroupReadiness> groupReadiness(String targetRef, TrustedCall call) {
+        return java.util.concurrent.CompletableFuture.completedFuture(GroupReadiness.OFFLINE);
+    }
+
     /** A null cursor establishes the current head without replaying history. */
     default CompletionStage<com.netlivecowork.channel.contract.CompletionEventPage> readCompletionEvents(
             TrustedCall call, String serviceRef, String targetRef, long resourceEpoch, String cursor) {

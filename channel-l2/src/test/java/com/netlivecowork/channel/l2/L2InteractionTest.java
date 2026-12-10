@@ -2,11 +2,13 @@ package com.netlivecowork.channel.l2;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.netlivecowork.channel.contract.AgentEventPayload;
 import com.netlivecowork.channel.contract.BackendInteraction;
+import com.netlivecowork.channel.contract.ChannelError;
 import com.netlivecowork.channel.contract.ChannelErrorCode;
 import com.netlivecowork.channel.contract.ChannelOperation;
 import com.netlivecowork.channel.contract.ChannelResponse;
@@ -15,6 +17,7 @@ import com.netlivecowork.channel.contract.CommandPacket;
 import com.netlivecowork.channel.contract.CommandType;
 import com.netlivecowork.channel.contract.ContentPart;
 import com.netlivecowork.channel.contract.Correlation;
+import com.netlivecowork.channel.contract.DispatchStatus;
 import com.netlivecowork.channel.contract.EventSource;
 import com.netlivecowork.channel.contract.EventType;
 import com.netlivecowork.channel.contract.IngressRequest;
@@ -159,5 +162,56 @@ class L2InteractionTest {
         assertEquals(0,test.module.intake().pendingInteractions("target-1").size());
         test.module.intake().receiveEvent(required).toCompletableFuture().join();
         assertEquals(0,test.module.intake().pendingInteractions("target-1").size());
+    }
+
+    @Test void interactionStaleRejectionDoesNotResetClaimToPendingButInvalidArgumentDoes() {
+        TestModule test = new TestModule();
+        test.createEntry();
+        test.module.management().syncTargets();
+        IngressResolution resolution = resolve(test, "req-sm11");
+
+        InteractionPrompt approval = new InteractionPrompt.Approval(
+            List.of(new ContentPart.Text("p1", "批准修改文件")),
+            new InteractionPrompt.Approval.Operation("fs:edit_file", Json.obj().put("path", "a.txt"), null),
+            Set.of(InteractionPrompt.AllowedResponse.APPROVE, InteractionPrompt.AllowedResponse.REJECT));
+        VerifiedBackendEvent required = new VerifiedBackendEvent("be-sm11",
+            new EventSource("resource-1", "be-sm11"), null, "target-1", null,
+            EventType.INTERACTION_REQUIRED, Instant.parse("2026-10-27T00:00:02Z"), null,
+            new AgentEventPayload.InteractionRequired(new BackendInteraction("bi-sm11", 1, null, approval)));
+        assertTrue(test.module.intake().receiveEvent(required).toCompletableFuture().join().accepted());
+        String interactionRef = test.module.requests().interactionByBackend("target-1", "bi-sm11").interactionRef();
+
+        // 1. Retryable same-revision rejection (INVALID_ARGUMENT) releases local claim back to PENDING (SM11)
+        test.backend.outcome = cmd -> {
+            ChannelError err = ChannelErrorCode.INVALID_ARGUMENT.error("bad format");
+            ReceiptPacket r = new ReceiptPacket("1", Ids.next("receipt"), test.clock.instant(),
+                new Correlation(cmd.correlation().flowId(), cmd.packetId()), cmd.context(),
+                new Producer(Layer.L3, "l3-backend"), new ReceiptPayload.Rejected(err));
+            return new CommandOutcome(DispatchStatus.NOT_SENT, cmd.context().operationRef(), r, err);
+        };
+        var first = assertInstanceOf(ChannelResponse.Accepted.class,
+            command(test, "req-sm11-1", "/approve " + interactionRef, resolution));
+        assertTrue(test.tickUntil(() -> test.module.requests().inboxByOperation(first.operationRef())
+            .status() == com.netlivecowork.channel.l2.store.RequestRepository.OperationStatus.REJECTED));
+        assertEquals("PENDING", test.module.requests().interaction(interactionRef).status());
+
+        // 2. INTERACTION_STALE rejection must NOT reset local claim back to PENDING (SM11)
+        test.backend.outcome = cmd -> {
+            ChannelError err = ChannelErrorCode.INTERACTION_STALE.error("already resolved on desktop");
+            ReceiptPacket r = new ReceiptPacket("1", Ids.next("receipt"), test.clock.instant(),
+                new Correlation(cmd.correlation().flowId(), cmd.packetId()), cmd.context(),
+                new Producer(Layer.L3, "l3-backend"), new ReceiptPayload.Rejected(err));
+            return new CommandOutcome(DispatchStatus.NOT_SENT, cmd.context().operationRef(), r, err);
+        };
+        var second = assertInstanceOf(ChannelResponse.Accepted.class,
+            command(test, "req-sm11-2", "/approve " + interactionRef, resolution));
+        assertTrue(test.tickUntil(() -> test.module.requests().inboxByOperation(second.operationRef())
+            .status() == com.netlivecowork.channel.l2.store.RequestRepository.OperationStatus.REJECTED));
+        assertNotEquals("PENDING", test.module.requests().interaction(interactionRef).status());
+
+        // Subsequent attempt is rejected locally as INTERACTION_STALE until real terminal event arrives
+        var third = assertInstanceOf(ChannelResponse.Rejected.class,
+            command(test, "req-sm11-3", "/reject " + interactionRef, resolution));
+        assertEquals(ChannelErrorCode.INTERACTION_STALE, third.error().errorCode());
     }
 }

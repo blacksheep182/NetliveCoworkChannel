@@ -18,17 +18,40 @@ final class NavigationService {
         return db.storageKey(tenant + "\u0000" + deployment + "\u0000" + principal);
     }
     List<SessionSummary> read(EntryConfig entry, String caller, String target) {
-        var allowed=dispatcher.creationWorkspaces(entry,caller);
-        String key = workspaceKey(entry.tenantRef(), entry.workspaceRef(), caller);
-        db.tx(c->{db.update("DELETE FROM l2_kv_store WHERE kind='NAV_WS' AND k1=?", key);
-            for(var w:allowed)db.update("INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('NAV_WS',?,?,'',0,NULL,?,NULL)",key,w.sessionWorkspaceRef(),w.label());return null;});
+        List<SessionWorkspace> allowed;
+        ChannelContractException wsError = null;
+        try {
+            List<SessionWorkspace> fetched = dispatcher.creationWorkspaces(entry, caller);
+            allowed = fetched;
+            String key = workspaceKey(entry.tenantRef(), entry.workspaceRef(), caller);
+            db.tx(c->{db.update("DELETE FROM l2_kv_store WHERE kind='NAV_WS' AND k1=?", key);
+                for(var w:fetched)db.update("INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('NAV_WS',?,?,'',0,?,?,NULL)",key,w.sessionWorkspaceRef(),w.location(),w.label());return null;});
+        } catch (ChannelContractException error) {
+            if (target != null) throw error;
+            wsError = error;
+            allowed = List.of();
+        }
         var result=new ArrayList<SessionSummary>();
+        int attemptedTargets = 0;
+        ChannelContractException targetError = null;
         for(var row:directory.targets(entry.tenantRef(),entry.workspaceRef())) {
             if (target!=null&&!target.equals(row.targetRef())) continue;
             if (!grants.canAct(entry.tenantRef(),entry.workspaceRef(),entry.entryRef(),caller,row.targetRef(),"target.read")) continue;
-            var item=dispatcher.readSession(entry,caller,row.targetRef());
-            rememberSource(item);
-            result.add(item);
+            attemptedTargets++;
+            try {
+                var item=dispatcher.readSession(entry,caller,row.targetRef());
+                rememberSource(item);
+                result.add(item);
+            } catch (ChannelContractException error) {
+                if (target != null || (error.code() != ChannelErrorCode.UNAVAILABLE && error.code() != ChannelErrorCode.AUTH_REQUIRED)) {
+                    throw error;
+                }
+                targetError = error;
+            }
+        }
+        if (result.isEmpty() && allowed.isEmpty()) {
+            if (targetError != null && attemptedTargets > 0) throw targetError;
+            if (wsError != null) throw wsError;
         }
         return List.copyOf(result);
     }
@@ -53,7 +76,7 @@ final class NavigationService {
         return result;
     }
     private List<SessionWorkspace> creationWorkspaces(String tenant,String workspace,String entryRef,String caller) {
-        return db.query("SELECT k2,payload FROM l2_kv_store WHERE kind='NAV_WS' AND k1=?",r->new SessionWorkspace(r.getString(1),r.getString(2),true),workspaceKey(tenant,workspace,caller)).stream()
+        return db.query("SELECT k2,payload,meta FROM l2_kv_store WHERE kind='NAV_WS' AND k1=?",r->new SessionWorkspace(r.getString(1),r.getString(2),true,r.getString(3)),workspaceKey(tenant,workspace,caller)).stream()
             .filter(w -> grants.canCreateInWorkspace(entryRef, w.sessionWorkspaceRef())).toList();
     }
     NavigationSelection selection(EntryConfig entry,String scope,String caller,List<SessionSummary> items) {

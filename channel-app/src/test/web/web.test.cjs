@@ -186,14 +186,19 @@ test('completion from another workspace opens its authorized source and preserve
   let ready=false;
   const other={sessionWorkspaceRef:'sws-other',label:'另一个工作空间'},beta={...second,workspace:other};
   const completion={sequence:'1',deliveryId:'done-original',targetRef:first.targetRef,type:'task.completed',text:'任务已完成。',
+    receipt:{taskScope:'child'},
     presentation:{source:{workspaceLabel:workspace.label,sessionLabel:first.label,taskSummary:'生成分析报告'},notification:{kind:'task_completed'}},
     packet:{type:'task.completed',payload:{resultMessageRefs:['result-final']}}};
+  const progress={sequence:'2',deliveryId:'progress',targetRef:first.targetRef,type:'task.progress',text:'过程文本',
+    presentation:{notification:{kind:'task_completed'}}};
   const f=await setup({workspaces:[workspace,other],sessions:[first,beta],snapshot:ref=>ref===second.targetRef?{...snapshot(ref),workspace:other}:snapshot(ref),
-    poll:()=>({status:'page',consumerRef:'consumer-real',nextCursor:'stable-cursor',messages:ready?[completion]:[]})});
+    poll:()=>({status:'page',consumerRef:'consumer-real',nextCursor:'stable-cursor',messages:ready?[completion,progress]:[]})});
   try {
     await f.page.locator('#workspace').selectOption('sws-other');await f.page.waitForFunction(()=>!document.querySelector('#workspace').disabled);
     await f.choose('target-2');await f.page.locator('#text').fill('Beta 未发送草稿');ready=true;
     await f.page.getByRole('button',{name:'查看原会话'}).waitFor();assert.equal(await f.page.locator('#current').innerText(),second.label);
+    assert.match(await f.page.locator('#task-notifications').innerText(),/子任务已完成/);
+    assert.equal(await f.page.locator('#task-notifications article').count(),1);
     assert.equal(await f.page.locator('#text').inputValue(),'Beta 未发送草稿');
     if(process.env.CHANNEL_V229_SCREENSHOT)await f.page.screenshot({path:process.env.CHANNEL_V229_SCREENSHOT});
     await f.page.getByRole('button',{name:'查看原会话'}).click();

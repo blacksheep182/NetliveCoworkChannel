@@ -10,6 +10,7 @@ import com.netlivecowork.channel.contract.ChannelResponse;
 import com.netlivecowork.channel.contract.ContentPart;
 import com.netlivecowork.channel.contract.IngressRequest;
 import com.netlivecowork.channel.contract.VerifiedIngress;
+import com.netlivecowork.channel.contract.WeLinkGroupAudience;
 import com.netlivecowork.channel.contract.adapter.AuthSession;
 import com.netlivecowork.channel.contract.adapter.EntryConfig;
 import com.netlivecowork.channel.contract.json.Json;
@@ -27,7 +28,98 @@ import org.junit.jupiter.api.io.TempDir;
 
 final class WelinkManagedEntryAndGroupChatTest {
 
-    @Test void groupNavigationAndUnboundMessagesDirectTheSenderToPrivateChat() {
+    @Test void groupQueueKeepsTheOriginalTargetAndDispatchesOneVerifiedActorAtATime() throws Exception {
+        var t = new TestModule();
+        try (var db = t.db; var module = t.module) {
+            var entry = new EntryConfig(TestModule.TENANT, TestModule.WORKSPACE, "welink-fifo", "WeLink", "bridgeruntime",
+                1, 1, 1, true, Json.obj().put("groupChatEnabled", true), Map.of(), null, "default");
+            module.entries().save(entry, "assistant");
+            var directory = module.directory();
+            var groups = new WelinkGroupAccess(db, t.clock, directory);
+            directory.bindIdentity(entry.entryRef(), 1, "USER", "A", "owner");
+            groups.connect(entry, "room", "A", groups.challenge(entry, "owner", "A").path("code").asText());
+            String groupRef = groups.list(entry, "owner").path("groups").get(0).path("groupRef").asText();
+            groups.observeAudience(entry, new WeLinkGroupAudience("room", 1, Set.of("A", "B", "C"), t.clock.instant().plusSeconds(500)));
+            groups.confirmDisclosure(entry, groupRef, "owner", "folder", 1, 1);
+            var invitation = groups.invite(entry, groupRef, "owner", "B", "b-w3", "member-b", true, false);
+            groups.confirmMember(entry, "room", "B", groups.redeem(invitation.path("invitation").asText(), "b-w3").path("confirmationCode").asText());
+            assertThrows(ChannelContractException.class, () -> groups.requireActor(entry, "room", "C", "viewer", WelinkGroupAccess.Action.SUBMIT));
+            var original = groups.beginSessionChange(entry, groupRef, "owner", "initial", 0);
+            assertThrows(ChannelContractException.class, () -> groups.beginSessionChange(entry, groupRef, "owner", "competitor", 0));
+            groups.finishSessionChange(entry, groupRef, "owner", "initial", original, created(t, "old"));
+            assertEquals("old", groups.beginSessionChange(entry, groupRef, "owner", "initial", 0).result());
+
+            var admission = new AdmissionService(t.clock, TestModule.settings(), module.entries(), directory, module.requests(), module.submit());
+            t.backend.groupAvailability = com.netlivecowork.channel.contract.port.BackendAccessPort.GroupReadiness.OFFLINE;
+            assertEquals(ChannelErrorCode.UNAVAILABLE,
+                assertInstanceOf(ChannelResponse.Rejected.class, groupMessage(admission, entry, "A", "offline")).error().errorCode());
+            t.backend.groupAvailability = com.netlivecowork.channel.contract.port.BackendAccessPort.GroupReadiness.BUSY;
+            var first = assertInstanceOf(ChannelResponse.Accepted.class, groupMessage(admission, entry, "A", "one"));
+            var second = assertInstanceOf(ChannelResponse.Accepted.class, groupMessage(admission, entry, "B", "two"));
+            var third = assertInstanceOf(ChannelResponse.Accepted.class, groupMessage(admission, entry, "A", "three"));
+            assertEquals(second.operationRef(),
+                assertInstanceOf(ChannelResponse.Accepted.class, groupMessage(admission, entry, "B", "two")).operationRef());
+            assertEquals(ChannelErrorCode.RATE_LIMITED,
+                assertInstanceOf(ChannelResponse.Rejected.class, groupMessage(admission, entry, "B", "overflow")).error().errorCode());
+
+            var next = groups.beginSessionChange(entry, groupRef, "owner", "replace", 1);
+            groups.finishSessionChange(entry, groupRef, "owner", "replace", next, created(t, "new"));
+            assertTrue(groups.isGroupSession("old"));
+            assertEquals("new", groups.list(entry, "owner").path("groups").get(0).path("currentTargetRef").asText());
+
+            t.backend.groupAvailability = com.netlivecowork.channel.contract.port.BackendAccessPort.GroupReadiness.READY;
+            t.clock.advanceMillis(2000);
+            module.tick();
+            awaitCalls(t, 1);
+            assertEquals(first.operationRef(), t.backend.commands.getFirst().context().operationRef());
+            assertEquals("old", t.backend.commands.getFirst().context().targetRef());
+            assertEquals("A", t.backend.calls.getFirst().group().subject());
+            assertFalse(module.requests().claimDispatch(second.operationRef()));
+            finishTask(t, first);
+            module.tick();
+            awaitCalls(t, 2);
+            assertEquals(second.operationRef(), t.backend.commands.get(1).context().operationRef());
+            assertEquals("b-w3", t.backend.calls.get(1).group().subject());
+            assertFalse(module.requests().claimDispatch(third.operationRef()));
+            finishTask(t, second);
+            module.tick();
+            awaitCalls(t, 3);
+            assertEquals(third.operationRef(), t.backend.commands.get(2).context().operationRef());
+        }
+    }
+
+    private static com.netlivecowork.channel.contract.SessionCreation.Created created(TestModule t, String target) {
+        return new com.netlivecowork.channel.contract.SessionCreation.Created(
+            new com.netlivecowork.channel.contract.SessionSummary(target, "Group", null, true, null,
+                new com.netlivecowork.channel.contract.SessionWorkspace("folder", "Folder")),
+            new com.netlivecowork.channel.contract.TargetOwnership(target, "owner", target, 1, 1, t.clock.instant().plusSeconds(500)));
+    }
+
+    private static ChannelResponse groupMessage(AdmissionService admission, EntryConfig entry, String account, String id) {
+        var resolved = admission.resolve(entry, new VerifiedIngress(id, "assistant",
+            new VerifiedIngress.Subject(VerifiedIngress.SubjectKind.USER, account),
+            new VerifiedIngress.ExternalScope("welink-group", "room"),
+            new VerifiedIngress.ExternalReplyTarget(VerifiedIngress.Audience.SHARED, "group:room", Json.obj().put("imGroupId", "room")),
+            null, null));
+        return admission.submit(entry, resolved.admissionRef(), new IngressRequest("1", id, resolved.identity(), resolved.routing(),
+            new ChannelOperation.InputSubmit(null, ChannelOperation.Interpretation.LITERAL, List.of(new ContentPart.Text("text", id)), null)));
+    }
+
+    private static void awaitCalls(TestModule t, int count) throws InterruptedException {
+        for (int attempts = 0; attempts < 100 && t.backend.calls.size() < count; attempts++) Thread.sleep(20);
+        assertEquals(count, t.backend.calls.size());
+    }
+
+    private static void finishTask(TestModule t, ChannelResponse.Accepted operation) throws InterruptedException {
+        var repo = t.module.requests();
+        for (int attempts = 0; attempts < 100 && !"DISPATCHED".equals(repo.inboxByOperation(operation.operationRef()).status().name()); attempts++)
+            Thread.sleep(20);
+        var inbox = repo.inboxByOperation(operation.operationRef());
+        var task = repo.ensureTask(TestModule.TENANT, TestModule.WORKSPACE, "old", inbox.flowId(), operation.operationRef(), "task-" + operation.requestId());
+        repo.updateTaskStatus(task.taskRef(), com.netlivecowork.channel.contract.TaskStatus.COMPLETED, 1);
+    }
+
+    @Test void groupNavigationIsPrivateAndUnconfiguredGroupsCannotSubmitMessages() {
         var t = new TestModule();
         try (var db=t.db; var module=t.module) {
             var entry=new EntryConfig(TestModule.TENANT,TestModule.WORKSPACE,"entry-w","WeLink","bridgeruntime",
@@ -38,10 +130,11 @@ final class WelinkManagedEntryAndGroupChatTest {
             var resolved=admissions.resolve(entry,new VerifiedIngress("group-test","assistant",
                 new VerifiedIngress.Subject(VerifiedIngress.SubjectKind.USER,"sender"),
                 new VerifiedIngress.ExternalScope("welink-group","group"),
-                new VerifiedIngress.ExternalReplyTarget(VerifiedIngress.Audience.SHARED,"group",Json.obj()),null,null));
+                new VerifiedIngress.ExternalReplyTarget(VerifiedIngress.Audience.SHARED,"group:group",
+                    Json.obj().put("imGroupId", "group")),null,null));
             int index=0;
             var operations=new ArrayList<ChannelOperation>(List.of(new ChannelOperation.SessionList(null,null),new ChannelOperation.WorkspaceList()));
-            for (var text:List.of("/list","/workspaces","/use 1","/status","hello"))
+            for (var text:List.of("/list","/workspaces","/use 1","/status"))
                 operations.add(new ChannelOperation.InputSubmit(null,ChannelOperation.Interpretation.COMMAND_AWARE,
                     List.of(new ContentPart.Text("p1",text)),null));
             for (var op:operations) {
@@ -50,6 +143,129 @@ final class WelinkManagedEntryAndGroupChatTest {
                 assertEquals(ChannelErrorCode.PERMISSION_DENIED,denied.error().errorCode());
                 assertTrue(denied.error().message().contains("私聊"),denied.error().message());
             }
+            var message = new IngressRequest("1", "group-message", resolved.identity(), resolved.routing(),
+                new ChannelOperation.InputSubmit(null, ChannelOperation.Interpretation.LITERAL,
+                    List.of(new ContentPart.Text("p1", "hello")), null));
+            var denied = assertInstanceOf(ChannelResponse.Rejected.class, admissions.submit(entry, resolved.admissionRef(), message));
+            assertEquals(ChannelErrorCode.PERMISSION_DENIED, denied.error().errorCode());
+            assertNull(module.requests().inboxByDedupe(SubmitService.requestKey(entry, "caller", "group-message")));
+        }
+    }
+
+    @Test void onlyOneConcurrentGroupConnectionCanConsumeACode(@TempDir Path dir) throws Exception {
+        try (var db = Db.file(dir.resolve("welink-code.db"));
+             var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            L2Schema.apply(db);
+            var clock = Clock.systemUTC();
+            var directory = new DirectoryRepository(db, clock);
+            var groups = new WelinkGroupAccess(db, clock, directory);
+            var entry = new EntryConfig("tenant", "deployment", "entry-w", "WeLink", "bridgeruntime",
+                1, 1, 1, true, Json.obj().put("groupChatEnabled", true), Map.of(), null, "default");
+            directory.bindIdentity(entry.entryRef(), 1, "USER", "owner-account", "holder");
+            String code = groups.challenge(entry, "holder", "owner-account").path("code").asText();
+            var start = new java.util.concurrent.CountDownLatch(1);
+            List<java.util.concurrent.Future<Boolean>> attempts = new ArrayList<>();
+            for (String groupId : List.of("first-room", "second-room")) {
+                attempts.add(pool.submit(() -> {
+                    start.await();
+                    try {
+                        groups.connect(entry, groupId, "owner-account", code);
+                        return true;
+                    } catch (ChannelContractException rejected) {
+                        assertEquals(ChannelErrorCode.PERMISSION_DENIED, rejected.code());
+                        return false;
+                    }
+                }));
+            }
+            start.countDown();
+            assertNotEquals(attempts.get(0).get(), attempts.get(1).get());
+            assertEquals(1, groups.list(entry, "holder").path("groups").size());
+        }
+    }
+
+    @Test void welinkGroupChallengeAndRosterAreBoundToTheOwnerEntryAndAudienceVersion(@TempDir Path dir) {
+        try (var db = Db.file(dir.resolve("welink-group.db"))) {
+            L2Schema.apply(db);
+            var clock = Clock.systemUTC();
+            var directory = new DirectoryRepository(db, clock);
+            var groups = new WelinkGroupAccess(db, clock, directory);
+            var entry = new EntryConfig("tenant", "deployment", "entry-w", "WeLink", "bridgeruntime",
+                1, 1, 1, true, Json.obj().put("groupChatEnabled", true), Map.of(), null, "default");
+            var anotherEpoch = new EntryConfig("tenant", "deployment", "entry-w", "WeLink", "bridgeruntime",
+                1, 1, 2, true, entry.settings(), Map.of(), null, "default");
+            new com.netlivecowork.channel.l2.store.EntryRepository(db, clock).save(entry, null);
+            directory.bindIdentity(entry.entryRef(), 1, "USER", "owner-account", "holder");
+
+            String expiredCode = groups.challenge(entry, "holder", "owner-account").path("code").asText();
+            var expiredClock = Clock.fixed(clock.instant().plusSeconds(301), java.time.ZoneOffset.UTC);
+            var afterExpiry = new WelinkGroupAccess(db, expiredClock, directory);
+            assertThrows(ChannelContractException.class,
+                () -> afterExpiry.connect(entry, "expired-room", "owner-account", expiredCode));
+
+            String code = groups.challenge(entry, "holder", "owner-account").path("code").asText();
+            assertThrows(ChannelContractException.class, () -> groups.connect(entry, "room", "other-account", code));
+            assertThrows(ChannelContractException.class, () -> groups.connect(anotherEpoch, "room", "owner-account", code));
+            groups.connect(entry, "room", "owner-account", code);
+            assertThrows(ChannelContractException.class, () -> groups.connect(entry, "room", "owner-account", code));
+            assertFalse(groups.canDisclose(entry, "room"));
+
+            var item = groups.list(entry, "holder").path("groups").get(0);
+            String groupRef = item.path("groupRef").asText();
+            long initialRevision = item.path("revision").asLong();
+            assertThrows(ChannelContractException.class, () ->
+                groups.confirmDisclosure(entry, groupRef, "holder", "folder", initialRevision, 1));
+
+            var validUntil = clock.instant().plusSeconds(60);
+            groups.observeAudience(entry, new WeLinkGroupAudience("room", 1, Set.of("owner-account", "colleague"), validUntil));
+            groups.confirmDisclosure(entry, groupRef, "holder", "folder", initialRevision, 1);
+            assertTrue(groups.canDisclose(entry, "room"));
+            assertFalse(groups.canDisclose(anotherEpoch, "room"));
+            assertFalse(groups.canDisclose(new EntryConfig("other-tenant", "deployment", "entry-w", "WeLink", "bridgeruntime",
+                1, 1, 1, true, entry.settings(), Map.of(), null, "default"), "room"));
+            assertDoesNotThrow(() -> groups.requireActor(entry, "room", "owner-account", "holder", WelinkGroupAccess.Action.SUBMIT));
+            assertThrows(ChannelContractException.class, () ->
+                groups.requireActor(entry, "room", "colleague", "member", WelinkGroupAccess.Action.SUBMIT));
+
+            String invitation = groups.invite(entry, groupRef, "holder", "colleague", "colleague-w3", "member", true, false)
+                .path("invitation").asText();
+            groups.startBrowserLogin(invitation, "first-state", "first-browser");
+            assertThrows(ChannelContractException.class, () -> afterExpiry.consumeBrowserLogin("first-state", "first-browser"));
+            assertThrows(ChannelContractException.class, () -> groups.consumeBrowserLogin("first-state", "wrong-browser"));
+            groups.startBrowserLogin(invitation, "new-state", "first-browser");
+            String digest = groups.consumeBrowserLogin("new-state", "first-browser");
+            assertThrows(ChannelContractException.class, () -> groups.consumeBrowserLogin("new-state", "first-browser"));
+            assertThrows(ChannelContractException.class, () -> groups.redeem(invitation, "wrong-w3"));
+            String memberCode = groups.redeemDigest(digest, "colleague-w3").path("confirmationCode").asText();
+            assertThrows(ChannelContractException.class, () -> groups.redeem(invitation, "colleague-w3"));
+            assertThrows(ChannelContractException.class, () -> groups.confirmMember(entry, "room", "new-viewer", memberCode));
+            assertThrows(ChannelContractException.class, () -> groups.confirmMember(entry, "other-room", "colleague", memberCode));
+            groups.confirmMember(entry, "room", "colleague", memberCode);
+            assertThrows(ChannelContractException.class, () -> groups.confirmMember(entry, "room", "colleague", memberCode));
+            assertEquals("member", directory.identity(entry.entryRef(), 1, "USER", "colleague").callerRef());
+            assertDoesNotThrow(() -> groups.requireActor(entry, "room", "colleague", "member", WelinkGroupAccess.Action.ANSWER));
+            assertThrows(ChannelContractException.class, () ->
+                groups.requireActor(entry, "room", "colleague", "member", WelinkGroupAccess.Action.APPROVE));
+            groups.revokeMember(entry, groupRef, "holder", "colleague");
+            assertThrows(ChannelContractException.class, () ->
+                groups.requireActor(entry, "room", "colleague", "member", WelinkGroupAccess.Action.ANSWER));
+            assertDoesNotThrow(() -> groups.requireActor(entry, "room", "owner-account", "holder", WelinkGroupAccess.Action.APPROVE));
+
+            groups.observeAudience(entry, new WeLinkGroupAudience("room", 1, Set.of("owner-account", "new-viewer"), validUntil));
+            assertFalse(groups.canDisclose(entry, "room"));
+            groups.observeAudience(entry, new WeLinkGroupAudience("room", 1, Set.of("owner-account", "colleague"), validUntil.plusSeconds(10)));
+            assertFalse(groups.canDisclose(entry, "room"));
+            groups.observeAudience(entry, new WeLinkGroupAudience("room", 2, Set.of("owner-account", "new-viewer"), validUntil));
+            assertFalse(groups.canDisclose(entry, "room"));
+            groups.confirmDisclosure(entry, groupRef, "holder", "folder", initialRevision + 1, 2);
+            assertTrue(groups.canDisclose(entry, "room"));
+            assertThrows(ChannelContractException.class, () ->
+                groups.requireActor(entry, "room", "colleague", "member", WelinkGroupAccess.Action.ANSWER));
+
+            var laterClock = Clock.fixed(validUntil.plusSeconds(1), java.time.ZoneOffset.UTC);
+            L2Schema.apply(db);
+            assertFalse(new WelinkGroupAccess(db, laterClock, directory).canDisclose(entry, "room"));
+            groups.revokeDisclosure(entry, groupRef, "holder", initialRevision + 2);
+            assertFalse(groups.canDisclose(entry, "room"));
         }
     }
 

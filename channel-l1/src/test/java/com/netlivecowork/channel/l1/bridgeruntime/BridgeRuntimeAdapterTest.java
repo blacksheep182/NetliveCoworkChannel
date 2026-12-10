@@ -3,6 +3,7 @@ package com.netlivecowork.channel.l1.bridgeruntime;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.netlivecowork.channel.contract.*;
 import com.netlivecowork.channel.contract.adapter.*;
@@ -134,10 +135,20 @@ final class BridgeRuntimeAdapterTest {
             }
         };
 
+        var storedState = new ConcurrentHashMap<String, ProtocolStateEntry>();
         ProtocolStateStore state = new ProtocolStateStore() {
-            @Override public CompletionStage<ProtocolStateEntry> get(String key) { return CompletableFuture.completedFuture(null); }
-            @Override public CompletionStage<Long> put(String key, Long expectedRevision, JsonNode value) { return CompletableFuture.completedFuture(1L); }
-            @Override public CompletionStage<Void> remove(String key, long expectedRevision) { return CompletableFuture.completedFuture(null); }
+            @Override public CompletionStage<ProtocolStateEntry> get(String key) {
+                return CompletableFuture.completedFuture(storedState.get(key));
+            }
+            @Override public CompletionStage<Long> put(String key, Long expectedRevision, JsonNode value) {
+                var entry = storedState.compute(key, (ignored, previous) ->
+                    new ProtocolStateEntry(previous == null ? 1 : previous.revision() + 1, value.deepCopy()));
+                return CompletableFuture.completedFuture(entry.revision());
+            }
+            @Override public CompletionStage<Void> remove(String key, long expectedRevision) {
+                storedState.remove(key);
+                return CompletableFuture.completedFuture(null);
+            }
         };
 
         DestinationResolver destinations = (ref, rev) -> CompletableFuture.completedFuture(resolvedDest.get());
@@ -217,10 +228,209 @@ final class BridgeRuntimeAdapterTest {
         assertTrue(transport.calls.stream().noneMatch(call -> "run.push".equals(call.getKey())));
     }
 
+    @Test
+    void privateProactiveDeliveryOmitsProgressAndLabelsChildCompletion() {
+        var transport = new FakeTransport();
+        var destination = new ResolvedDestination("dest-1", 1L, Json.obj().put("sendUserAccount", "alice"));
+        var host = stubHost(new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(),
+            new AtomicReference<>(destination));
+        var config = new AdapterInstanceConfig("t", "w", "welink-1", 1, 1L, 1L, "welink:welink-1",
+            Json.obj(), List.of());
+        var instance = new BridgeRuntimeAdapterInstance(config, host, ignored -> transport);
+        instance.activate().toCompletableFuture().join();
+        var reply = reply(null, "task-child", true);
+        var packet = reply.packet();
+        var progress = new EventPacket("1", "ev-progress", EventType.TASK_PROGRESS, packet.createdAt(),
+            packet.correlation(), packet.context(), packet.producer(), packet.source(), packet.occurredAt(), null,
+            new EventPayload.TaskProgress(1, "intermediate reasoning", null));
+        var completion = new EventPacket("1", packet.packetId(), EventType.TASK_COMPLETED, packet.createdAt(),
+            packet.correlation(), packet.context(), packet.producer(), packet.source(), packet.occurredAt(), null,
+            new EventPayload.TaskCompleted(2, List.of(), List.of(), new EventPayload.TaskCompletion(null, "结果", "child")));
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(new ChannelDelivery("1", "progress",
+            progress, reply.routing(), reply.presentation(), List.of()), new DeliveryAttempt(1000)).toCompletableFuture().join());
+        assertTrue(transport.calls.stream().noneMatch(call -> "outbound.emit".equals(call.getKey())));
+
+        var presentation = new ChannelDelivery.Presentation("CoWork", null, new ChannelDelivery.Notification(
+            "task_completed", "session_subscription", new ChannelDelivery.Navigation("open_source_session")));
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(new ChannelDelivery("1", "child-completion",
+            completion, reply.routing(), presentation, List.of()), new DeliveryAttempt(1000)).toCompletableFuture().join());
+        var pushed = transport.calls.stream().filter(call -> "outbound.emit".equals(call.getKey())).toList();
+        assertEquals(1, pushed.size());
+        assertTrue(pushed.getFirst().getValue().path("facts").toString().contains("子任务已完成"));
+        assertFalse(pushed.getFirst().getValue().path("facts").toString().contains("intermediate reasoning"));
+    }
+
     private static ObjectNode runInput(String runId) {
         var input = Json.obj().put("runId", runId).put("toolSessionId", "session").put("text", runId);
         input.putObject("context").put("sendUserAccount", "alice");
         return input;
+    }
+
+    private static ObjectNode groupInput(String runId, String groupId, String messageId) {
+        var input = runInput(runId).put("toolSessionId", "session-" + groupId).put("text", "current text");
+        ((ObjectNode) input.path("context")).put("assistantAccount", "bot-account");
+        ObjectNode ext = input.putObject("extParameters");
+        ext.putObject("platformExtParam").put("businessSessionDomain", "im").put("businessSessionType", "group");
+        ext.putObject("businessExtParam").put("imGroupId", groupId).put("businessMessageId", messageId)
+            .putArray("atList").add("bot-account");
+        return input;
+    }
+
+    @Test
+    void groupMessagesNeedAnExplicitEnablementWithoutChangingDirectChat() {
+        assertFalse(new BridgeRuntimeAdapterFactory().describe().configurationSchema().path("properties")
+            .path("groupChatEnabled").path("default").asBoolean());
+        var ingress = new AtomicReference<VerifiedIngress>();
+        var request = new AtomicReference<IngressRequest>();
+        var config = new AdapterInstanceConfig("t", "w", "welink-1", 1, 1L, 1L, "welink:welink-1",
+            Json.obj(), List.of());
+        var instance = new BridgeRuntimeAdapterInstance(config,
+            stubHost(ingress, request, new AtomicReference<>(), new AtomicReference<>()), ignored -> new FakeTransport());
+        instance.activate().toCompletableFuture().join();
+
+        JsonNode declined = instance.handleProviderRequest("provider.runMessage", groupInput("g", "g1", "m1"));
+        assertTrue(declined.has("immediateEnd"));
+        assertNull(ingress.get());
+
+        instance.handleProviderRequest("provider.runMessage", runInput("direct"));
+        assertEquals(VerifiedIngress.Audience.PERSONAL, ingress.get().externalReplyTarget().audience());
+        assertEquals("wl-direct", request.get().requestId());
+        assertEquals(ChannelOperation.Interpretation.COMMAND_AWARE,
+            ((ChannelOperation.InputSubmit) request.get().operation()).interpretation());
+    }
+
+    @Test
+    void groupMessagesRequirePlatformMentionAndUseGroupScopedMessageKeys() {
+        var ingress = new AtomicReference<VerifiedIngress>();
+        var request = new AtomicReference<IngressRequest>();
+        var config = new AdapterInstanceConfig("t", "w", "welink-1", 1, 1L, 1L, "welink:welink-1",
+            Json.obj().put("groupChatEnabled", true), List.of());
+        var instance = new BridgeRuntimeAdapterInstance(config,
+            stubHost(ingress, request, new AtomicReference<>(), new AtomicReference<>(), req ->
+                CompletableFuture.completedFuture(new ChannelResponse.Accepted(req.requestId(), req.requestId(), null))),
+            ignored -> new FakeTransport());
+        instance.activate().toCompletableFuture().join();
+
+        var unmentioned = groupInput("no-at", "g1", "m1").put("text", "@bot-account guessed mention");
+        ((ObjectNode) unmentioned.path("extParameters").path("businessExtParam")).remove("atList");
+        var mentionedSomeoneElse = groupInput("other-at", "g1", "m2");
+        ((ArrayNode) mentionedSomeoneElse.path("extParameters").path("businessExtParam").path("atList"))
+            .removeAll().add("different-account");
+        var missingGroup = groupInput("no-group", "g1", "m3");
+        ((ObjectNode) missingGroup.path("extParameters").path("businessExtParam")).remove("imGroupId");
+        var missingMessage = groupInput("no-message", "g1", "");
+        for (ObjectNode invalid : List.of(unmentioned, mentionedSomeoneElse, missingGroup, missingMessage)) {
+            assertFalse(instance.handleProviderRequest("provider.runMessage", invalid).has("facts"));
+            assertNull(ingress.get());
+        }
+
+        instance.handleProviderRequest("provider.runMessage", groupInput("first", "g1", "m1"));
+        String firstKey = request.get().requestId();
+        assertEquals(firstKey, ingress.get().sourceEventKey());
+
+        JsonNode replay = instance.handleProviderRequest("provider.runMessage", groupInput("replay", "g1", "m1"));
+        assertEquals(firstKey, request.get().requestId());
+        assertTrue(replay.has("immediateEnd"));
+
+        instance.handleProviderRequest("provider.runMessage", groupInput("another", "g2", "m1"));
+        assertNotEquals(firstKey, request.get().requestId());
+    }
+
+    @Test
+    void longGroupReplyKeepsItsRunAndQuoteAcrossUtf8Segments() {
+        var transport = new FakeTransport();
+        var config = new AdapterInstanceConfig("t", "w", "welink-1", 1, 1L, 1L, "welink:welink-1",
+            Json.obj().put("groupChatEnabled", true).put("groupTextSegmentBytes", 8), List.of());
+        var instance = new BridgeRuntimeAdapterInstance(config,
+            stubHost(new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>()),
+            ignored -> transport);
+        instance.activate().toCompletableFuture().join();
+        instance.handleProviderRequest("provider.runMessage", groupInput("group-reply", "g1", "m-original"));
+
+        String originalText = "一行\n🙂再一行\nsecond line";
+        var envelope = reply("op-1", "task-1", false);
+        var reply = envelope.packet();
+        var event = new EventPacket(reply.version(), reply.packetId(), reply.type(), reply.createdAt(),
+            reply.correlation(), reply.context(), reply.producer(), reply.source(), reply.occurredAt(), reply.order(),
+            new EventPayload.MessageReady(new ChannelMessage("long", List.of(new ContentPart.Text("p", originalText)), null)));
+        var delivery = new ChannelDelivery("1", envelope.deliveryId(), event, envelope.routing(), envelope.presentation(), List.of());
+        assertInstanceOf(DeliveryReceipt.Accepted.class,
+            instance.deliver(delivery, new DeliveryAttempt(1000)).toCompletableFuture().join());
+
+        ObjectNode push = transport.calls.getLast().getValue();
+        assertEquals("group-reply", push.path("runId").asText());
+        JsonNode facts = push.path("facts");
+        assertTrue(facts.size() > 3);
+        var combined = new StringBuilder();
+        Set<String> messages = new HashSet<>();
+        Set<String> parts = new HashSet<>();
+        for (int index = 0; index < facts.size(); index += 3) {
+            var begin = facts.get(index);
+            var text = facts.get(index + 1);
+            var end = facts.get(index + 2);
+            assertEquals("message.start", begin.path("type").asText());
+            assertEquals("text.done", text.path("type").asText());
+            assertEquals("message.done", end.path("type").asText());
+            assertEquals(begin.path("messageId"), text.path("messageId"));
+            assertEquals(begin.path("messageId"), end.path("messageId"));
+            assertTrue(messages.add(text.path("messageId").asText()));
+            assertTrue(parts.add(text.path("partId").asText()));
+            var business = text.path("extParameters").path("businessExtParam");
+            assertEquals("m-original", business.path("quoteMessageId").asText());
+            assertEquals("alice", business.path("atList").get(0).asText());
+            String segment = text.path("content").asText();
+            assertTrue(segment.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 8);
+            assertFalse(Character.isHighSurrogate(segment.charAt(segment.length() - 1)));
+            combined.append(segment);
+        }
+        assertEquals(originalText, combined.toString());
+    }
+
+    @Test
+    void subsequentGroupInputDoesNotChangeTheDestinationOrTheOriginalReply() {
+        var transport = new FakeTransport();
+        var ingress = new AtomicReference<VerifiedIngress>();
+        var request = new AtomicReference<IngressRequest>();
+        var config = new AdapterInstanceConfig("t", "w", "welink-1", 1, 1L, 1L, "welink:welink-1",
+            Json.obj().put("groupChatEnabled", true), List.of());
+        var instance = new BridgeRuntimeAdapterInstance(config,
+            stubHost(ingress, request, new AtomicReference<>(), new AtomicReference<>(), req ->
+                CompletableFuture.completedFuture(new ChannelResponse.Accepted(req.requestId(), req.requestId(), "task"))),
+            ignored -> transport);
+        instance.activate().toCompletableFuture().join();
+
+        instance.handleProviderRequest("provider.runMessage", groupInput("first", "g1", "original"));
+        String firstOperation = request.get().requestId();
+        var originalDestination = ingress.get().externalReplyTarget().protocolData();
+        var laterInput = groupInput("next", "g1", "new").put("toolSessionId", "session-later");
+        ((ObjectNode) laterInput.path("context")).put("sendUserAccount", "bob");
+        instance.handleProviderRequest("provider.runMessage", laterInput);
+        assertEquals(originalDestination, ingress.get().externalReplyTarget().protocolData());
+
+        var accepted = instance.deliver(reply(firstOperation, "task", false), new DeliveryAttempt(1000)).toCompletableFuture().join();
+        assertInstanceOf(DeliveryReceipt.Accepted.class, accepted);
+        var push = transport.calls.getLast().getValue();
+        assertEquals("first", push.path("runId").asText());
+        var business = push.path("facts").get(1).path("extParameters").path("businessExtParam");
+        assertEquals("original", business.path("quoteMessageId").asText());
+        assertEquals("alice", business.path("atList").get(0).asText());
+
+        var terminal = reply(firstOperation, "task", true);
+        transport.nextPushResponse.set(CompletableFuture.failedFuture(
+            new BridgeRuntimeSidecarClient.SidecarRpcException("run_not_found", "original run closed")));
+        var unknown = assertInstanceOf(DeliveryReceipt.Unknown.class,
+            instance.deliver(terminal, new DeliveryAttempt(1000)).toCompletableFuture().join());
+        assertEquals(terminal.deliveryId(), unknown.deliveryId());
+        assertEquals("first", transport.calls.getLast().getValue().path("runId").asText());
+        int sentCalls = transport.calls.size();
+        assertInstanceOf(DeliveryReceipt.Unknown.class,
+            instance.deliver(terminal, new DeliveryAttempt(1000)).toCompletableFuture().join());
+        assertEquals(sentCalls, transport.calls.size());
+        assertInstanceOf(DeliveryReceipt.Unknown.class,
+            instance.deliver(reply("unknown-operation", "task", false), new DeliveryAttempt(1000)).toCompletableFuture().join());
+        assertThrows(CompletionException.class, () -> instance.emitProactiveText("session-g1", "direct", "alice",
+            "no group push", List.of(), null).toCompletableFuture().join());
+        assertTrue(transport.calls.stream().noneMatch(call -> "outbound.emit".equals(call.getKey())));
     }
 
     private static ChannelDelivery reply(String operation, String task, boolean terminal) {
@@ -280,7 +490,7 @@ final class BridgeRuntimeAdapterTest {
     }
 
     @Test
-    void groupChatInjectsHistoryAndRepliesWithQuoteAndAtList() {
+    void groupChatUsesCurrentTextAndRepliesWithOriginalQuoteAndMention() {
         AtomicReference<VerifiedIngress> ingressRef = new AtomicReference<>();
         AtomicReference<IngressRequest> reqRef = new AtomicReference<>();
         AtomicReference<String> secretRef = new AtomicReference<>();
@@ -293,8 +503,14 @@ final class BridgeRuntimeAdapterTest {
                 .put("groupChatEnabled", true).put("ownerSubject", "host-welink"),
             List.of()
         );
-        BridgeRuntimeAdapterInstance instance = new BridgeRuntimeAdapterInstance(cfg,
-            stubHost(ingressRef, reqRef, secretRef, destRef),
+        var decisionResult = new AtomicReference<Function<IngressRequest, ChannelResponse>>(request ->
+            new ChannelResponse.Completed(request.requestId(), new OperationResult.InteractionRespond(
+                ((ChannelOperation.InteractionRespond) request.operation()).payload().interactionRef())));
+        AdapterHost host = stubHost(ingressRef, reqRef, secretRef, destRef, request ->
+            CompletableFuture.completedFuture(request.operation() instanceof ChannelOperation.InteractionRespond
+                ? decisionResult.get().apply(request)
+                : new ChannelResponse.Accepted(request.requestId(), "op-1", "task-1")));
+        BridgeRuntimeAdapterInstance instance = new BridgeRuntimeAdapterInstance(cfg, host,
             inst -> { transport.owner = inst; return transport; });
         instance.activate().toCompletableFuture().join();
 
@@ -313,7 +529,8 @@ final class BridgeRuntimeAdapterTest {
             .put("runId", "run-grp-1")
             .put("toolSessionId", toolSessionId)
             .put("text", "请帮我总结");
-        runInput.set("context", Json.obj().put("sendUserAccount", "w3_bob").put("suppressReply", false));
+        runInput.set("context", Json.obj().put("sendUserAccount", "w3_bob")
+            .put("assistantAccount", "bot-account").put("suppressReply", false));
         ObjectNode extParams = Json.obj();
         extParams.set("platformExtParam", Json.obj()
             .put("businessSessionDomain", "im")
@@ -322,6 +539,7 @@ final class BridgeRuntimeAdapterTest {
         ObjectNode bizExt = Json.obj()
             .put("imGroupId", "grp-99")
             .put("businessMessageId", "msg-orig-77");
+        bizExt.putArray("atList").add("bot-account");
         bizExt.set("chatHistory", Json.arr().add(Json.obj()
             .put("senderAccount", "w3_alice")
             .put("senderName", "Alice")
@@ -333,7 +551,6 @@ final class BridgeRuntimeAdapterTest {
 
         instance.handleProviderRequest("provider.runMessage", runInput);
 
-        // Verify SHARED audience and injected group chat history
         assertNotNull(ingressRef.get());
         assertEquals("w3_bob", ingressRef.get().externalSubject().key());
         assertEquals(VerifiedIngress.Audience.SHARED, ingressRef.get().externalReplyTarget().audience());
@@ -341,9 +558,8 @@ final class BridgeRuntimeAdapterTest {
         assertEquals("grp-99", ingressRef.get().externalScope().key());
         var submitOp = (ChannelOperation.InputSubmit) reqRef.get().operation();
         String submittedText = ((ContentPart.Text) submitOp.content().getFirst()).text();
-        assertTrue(submittedText.contains("[群聊上下文]"));
-        assertTrue(submittedText.contains("Alice(w3_alice): 部署已完成"));
-        assertTrue(submittedText.contains("[发言人: w3_bob] 请帮我总结"));
+        assertEquals("请帮我总结", submittedText);
+        assertEquals(ChannelOperation.Interpretation.LITERAL, submitOp.interpretation());
 
         // Deliver MessageReady + TaskCompleted back to WeLink
         Instant now = Instant.now();
@@ -378,14 +594,61 @@ final class BridgeRuntimeAdapterTest {
             .map(e->e.getValue().path("facts").findValue("permissionId")).filter(Objects::nonNull).findFirst().orElseThrow().textValue();
         var response=Json.obj().put("permissionId",id).put("reply","once");
         assertThrows(BridgeRuntimeSidecarClient.SidecarRpcException.class,()->instance.handleProviderRequest("provider.replyPermission",response));
-        response.putObject("context").put("sendUserAccount","w3_reviewer");
-        assertTrue(instance.handleProviderRequest("provider.replyPermission",response).path("applied").asBoolean());
+        response.putObject("context").put("sendUserAccount","w3_reviewer").put("imGroupId", "wrong-room");
+        assertThrows(BridgeRuntimeSidecarClient.SidecarRpcException.class,()->instance.handleProviderRequest("provider.replyPermission",response));
+        response.putObject("context").put("sendUserAccount","w3_reviewer").put("imGroupId", "grp-99");
+        response.put("reply", "always");
+        assertThrows(BridgeRuntimeSidecarClient.SidecarRpcException.class,()->instance.handleProviderRequest("provider.replyPermission",response));
+        response.put("reply", "once");
+        var restarted = new BridgeRuntimeAdapterInstance(cfg, host, ignored -> new FakeTransport());
+        restarted.activate().toCompletableFuture().join();
+        var confirmedDecision = decisionResult.get();
+        decisionResult.set(request -> new ChannelResponse.Completed(request.requestId(),
+            new OperationResult.InteractionRespond("different-interaction")));
+        assertThrows(BridgeRuntimeSidecarClient.SidecarRpcException.class,
+            () -> restarted.handleProviderRequest("provider.replyPermission", response));
+        decisionResult.set(confirmedDecision);
+        assertTrue(restarted.handleProviderRequest("provider.replyPermission", response).path("applied").asBoolean());
         assertEquals("w3_reviewer",ingressRef.get().externalSubject().key());
+        decisionResult.set(request -> ChannelResponse.rejected(request.requestId(),
+            ChannelErrorCode.BINDING_CONFLICT, "Interaction revision changed"));
+        response.put("reply", "reject");
+        assertThrows(BridgeRuntimeSidecarClient.SidecarRpcException.class,
+            () -> restarted.handleProviderRequest("provider.replyPermission", response));
+        decisionResult.set(confirmedDecision);
+
+        var choice = new QuestionItem.Input.ChoiceInput(true, true, List.of(
+            QuestionItem.ChoiceOption.of("o-1", "SQLite"),
+            new QuestionItem.ChoiceOption("o-2", "Postgres", "Shared database", true)));
+        var question = new QuestionItem("q-1", List.of(new ContentPart.Text("text", "Which database?")), true, choice);
+        var questions = new InteractionPrompt.Questions(List.of(), List.of(question), null);
+        var questionCard = new EventPacket("1", "ev-questions", EventType.INTERACTION_REQUIRED, now,
+            msgPkt.correlation(), msgPkt.context(), msgPkt.producer(), new EventSource("be", "be-questions"), now, null,
+            new EventPayload.InteractionRequired(new InteractionRequiredPayload("itx-questions", 3, null, questions)));
+        var questionDelivery = new ChannelDelivery("1", "del-questions", questionCard, msgDel.routing(),
+            msgDel.presentation(), List.of());
+        assertInstanceOf(DeliveryReceipt.Accepted.class,
+            instance.deliver(questionDelivery, new DeliveryAttempt(5000)).toCompletableFuture().join());
+        JsonNode ask = transport.calls.getLast().getValue().path("facts").get(1);
+        assertEquals("question.ask", ask.path("type").asText());
+        JsonNode shown = ask.path("questions").get(0);
+        assertTrue(shown.path("multiSelect").asBoolean());
+        assertEquals("Shared database", shown.path("options").get(1).path("description").asText());
+        var answer = Json.obj().put("questionId", ask.path("questionId").asText());
+        answer.putArray("answers").addArray().add("Postgres");
+        answer.putObject("context").put("sendUserAccount", "w3_reviewer").put("imGroupId", "grp-99");
+        assertTrue(restarted.handleProviderRequest("provider.replyQuestion", answer).path("applied").asBoolean());
+        var decision = ((ChannelOperation.InteractionRespond) reqRef.get().operation()).payload();
+        assertEquals("itx-questions", decision.interactionRef());
+        assertEquals(3, decision.expectedRevision());
+        var selected = (QuestionAnswer.ChoiceAnswer) ((InteractionResponse.Answer) decision.response()).answers().getFirst();
+        assertEquals(List.of("o-2"), selected.optionIds());
     }
 
     @Test
     void privateMenuAdvertisesListAndGroupMenuOmitsPersonalNavigation() {
-        var cfg=new AdapterInstanceConfig("t","w","e",1,1L,1L,"assistant",Json.obj(),List.of());
+        var cfg=new AdapterInstanceConfig("t","w","e",1,1L,1L,"assistant",
+            Json.obj().put("groupChatEnabled", true),List.of());
         var ingress=new AtomicReference<VerifiedIngress>();
         var instance=new BridgeRuntimeAdapterInstance(cfg,stubHost(ingress,new AtomicReference<>(),
             new AtomicReference<>(),new AtomicReference<>()), ignored -> new FakeTransport());
@@ -397,10 +660,9 @@ final class BridgeRuntimeAdapterTest {
         var group=Json.obj();
         group.putObject("extParameters").putObject("platformExtParam").put("businessSessionType","group").put("businessSessionId","group-1");
         assertTrue(instance.handleProviderRequest("provider.listSlashCommands",group).path("slashCommands").isEmpty());
-        // Subsequent messages need not repeat the route supplied at session creation.
         var session=instance.handleProviderRequest("provider.createSession",group);
-        var message=Json.obj().put("toolSessionId",session.path("toolSessionId").asText()).put("runId","run-1").put("text","/list");
-        message.putObject("context").put("sendUserAccount","sender");
+        var message=groupInput("run-1", "group-1", "m1")
+            .put("toolSessionId",session.path("toolSessionId").asText()).put("text","/list");
         instance.handleProviderRequest("provider.runMessage",message);
         assertEquals(VerifiedIngress.Audience.SHARED,ingress.get().externalReplyTarget().audience());
         assertEquals("group-1",ingress.get().externalScope().key());
@@ -456,5 +718,201 @@ final class BridgeRuntimeAdapterTest {
         assertTrue(transport.calls.stream().noneMatch(e -> "auth.qrcode.run".equals(e.getKey())));
         assertTrue(transport.calls.stream().anyMatch(e -> "runtime.start".equals(e.getKey())
             && "ak-first".equals(e.getValue().path("ak").asText())));
+    }
+
+    @Test
+    void directQuestionReplyKeepsStableDestinationAndStreamsResumedReplyIntoOriginalRun() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        AtomicReference<VerifiedIngress> ingressRef = new AtomicReference<>();
+        AtomicReference<IngressRequest> reqRef = new AtomicReference<>();
+        AtomicReference<ResolvedDestination> destRef = new AtomicReference<>();
+        AtomicReference<String> nextOp = new AtomicReference<>("op-initial");
+
+        AdapterInstanceConfig cfg = new AdapterInstanceConfig("t", "w", "welink-dm", 1, 1L, 1L, "welink:dm",
+            Json.obj().put("env", "prod").put("channel", "NetLIVE Cowork"), List.of());
+        AdapterHost host = stubHost(ingressRef, reqRef, new AtomicReference<>(Json.write(Json.obj()
+            .put("ak", "ak-1").put("sk", "sk-1"))), destRef,
+            request -> CompletableFuture.completedFuture(new ChannelResponse.Accepted(
+                request.requestId(), nextOp.get(), "task-dm-1")));
+        BridgeRuntimeAdapterInstance instance = new BridgeRuntimeAdapterInstance(cfg, host, ignored -> transport);
+        transport.owner = instance;
+        instance.activate().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        ObjectNode msg = Json.obj()
+            .put("runId", "run-dm-1")
+            .put("toolSessionId", "ses-dm-1")
+            .put("text", "请帮我决定部署方案");
+        msg.putObject("context").put("sendUserAccount", "n00972691");
+        ObjectNode ext = msg.putObject("extParameters");
+        ext.putObject("platformExtParam")
+            .put("businessSessionDomain", "im")
+            .put("businessSessionType", "direct")
+            .put("businessSessionId", "n00972691");
+        ext.putObject("businessExtParam").put("businessMessageId", "wl-msg-1001");
+
+        instance.handleProviderRequest("provider.runMessage", msg);
+        JsonNode initialProto = ingressRef.get().externalReplyTarget().protocolData().deepCopy();
+        assertTrue(initialProto.path("businessMessageId").isMissingNode(),
+            "Direct chat destination protocolData must not include per-message businessMessageId");
+
+        Instant now = Instant.now();
+        var choice = new QuestionItem.Input.ChoiceInput(false, true, List.of(
+            QuestionItem.ChoiceOption.of("o-1", "方案 A"),
+            QuestionItem.ChoiceOption.of("o-2", "方案 B")));
+        var prompt = new InteractionPrompt.Questions(List.of(), List.of(
+            new QuestionItem("q-1", List.of(new ContentPart.Text("t", "选哪个方案？")), true, choice)), null);
+        var askPacket = new EventPacket("1", "ev-ask", EventType.INTERACTION_REQUIRED, now,
+            Correlation.of("flow-dm-1"), new PacketContext("t", "w", "tgt-1", "op-initial", "task-dm-1"),
+            new Producer(Layer.L2, "l2"), new EventSource("be", "be-ask"), now, null,
+            new EventPayload.InteractionRequired(new InteractionRequiredPayload("itx-dm-1", 5, null, prompt)));
+        var routing = new ChannelDelivery.Routing("welink-dm", "dest-1", 1L);
+        var presentation = new ChannelDelivery.Presentation("CoWork");
+
+        var askReceipt = assertInstanceOf(DeliveryReceipt.Accepted.class,
+            instance.deliver(new ChannelDelivery("1", "del-ask", askPacket, routing, presentation, List.of()),
+                new DeliveryAttempt(5000)).toCompletableFuture().join());
+        assertTrue(askReceipt.receiptRef().startsWith("wl-run-run-dm-1-"));
+        String questionId = transport.calls.getLast().getValue().path("facts").get(1).path("questionId").asText();
+
+        nextOp.set("op-answer");
+        ObjectNode replyReq = Json.obj().put("questionId", questionId);
+        replyReq.putArray("answers").addArray().add("方案 B");
+        replyReq.putObject("context").put("sendUserAccount", "n00972691");
+        assertTrue(instance.handleProviderRequest("provider.replyQuestion", replyReq).path("applied").asBoolean());
+        assertEquals(initialProto, ingressRef.get().externalReplyTarget().protocolData(),
+            "Card reply must keep the exact same destination protocolData so destination_revision does not bump");
+
+        transport.calls.clear();
+        var resumedMsg = new EventPacket("1", "ev-resumed", EventType.MESSAGE_READY, now,
+            Correlation.of("flow-dm-1"), new PacketContext("t", "w", "tgt-1", "op-answer", "task-dm-1"),
+            new Producer(Layer.L2, "l2"), new EventSource("be", "be-resumed"), now, null,
+            new EventPayload.MessageReady(new ChannelMessage("msg-resumed",
+                List.of(new ContentPart.Text("p1", "已按方案 B 完成。")), null)));
+        var resumedReceipt = assertInstanceOf(DeliveryReceipt.Accepted.class,
+            instance.deliver(new ChannelDelivery("1", "del-resumed", resumedMsg, routing, presentation, List.of()),
+                new DeliveryAttempt(5000)).toCompletableFuture().join());
+        assertTrue(resumedReceipt.receiptRef().startsWith("wl-run-run-dm-1-"),
+            "Resumed message for op-answer must stream into original active run");
+
+        var donePkt = new EventPacket("1", "ev-done", EventType.TASK_COMPLETED, now,
+            Correlation.of("flow-dm-1"), new PacketContext("t", "w", "tgt-1", "op-answer", "task-dm-1"),
+            new Producer(Layer.L2, "l2"), new EventSource("be", "be-done"), now, null,
+            new EventPayload.TaskCompleted(2, List.of("msg-resumed"), List.of()));
+        var doneReceipt = assertInstanceOf(DeliveryReceipt.Accepted.class,
+            instance.deliver(new ChannelDelivery("1", "del-done", donePkt, routing, presentation, List.of()),
+                new DeliveryAttempt(5000)).toCompletableFuture().join());
+        assertTrue(doneReceipt.receiptRef().startsWith("wl-run-run-dm-1-"));
+        assertTrue(transport.calls.stream().noneMatch(call -> "outbound.emit".equals(call.getKey())));
+    }
+
+    @Test
+    void rejectOnlyApprovalDowngradesToHonestTextWithSourceLabelInsteadOfPermissionCard() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        AtomicReference<VerifiedIngress> ingressRef = new AtomicReference<>();
+        AtomicReference<IngressRequest> reqRef = new AtomicReference<>();
+        AtomicReference<ResolvedDestination> destRef = new AtomicReference<>();
+
+        AdapterInstanceConfig cfg = new AdapterInstanceConfig("t", "w", "welink-bash", 1, 1L, 1L, "welink:bash",
+            Json.obj().put("env", "prod").put("channel", "NetLIVE Cowork"), List.of());
+        AdapterHost host = stubHost(ingressRef, reqRef, new AtomicReference<>(Json.write(Json.obj()
+            .put("ak", "ak-1").put("sk", "sk-1"))), destRef,
+            request -> CompletableFuture.completedFuture(new ChannelResponse.Accepted(
+                request.requestId(), "op-bash", "task-bash")));
+        BridgeRuntimeAdapterInstance instance = new BridgeRuntimeAdapterInstance(cfg, host, ignored -> transport);
+        transport.owner = instance;
+        instance.activate().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        ObjectNode msg = Json.obj().put("runId", "run-bash").put("toolSessionId", "ses-bash").put("text", "删掉旧日志");
+        msg.putObject("context").put("sendUserAccount", "n00972691");
+        msg.putObject("extParameters").putObject("platformExtParam")
+            .put("businessSessionDomain", "im").put("businessSessionType", "direct").put("businessSessionId", "n00972691");
+        instance.handleProviderRequest("provider.runMessage", msg);
+
+        Instant now = Instant.now();
+        var approval = new InteractionPrompt.Approval(
+            List.of(new ContentPart.Text("t", "命令执行包含以下需谨慎的操作：\n- rm：删除文件或目录，删除后通常无法恢复")),
+            new InteractionPrompt.Approval.Operation("fs:bash_exec", Json.obj(), null),
+            java.util.Set.of(InteractionPrompt.AllowedResponse.REJECT));
+        var askPacket = new EventPacket("1", "ev-bash-ask", EventType.INTERACTION_REQUIRED, now,
+            Correlation.of("flow-bash"), new PacketContext("t", "w", "tgt-1", "op-bash", "task-bash"),
+            new Producer(Layer.L2, "l2"), new EventSource("be", "be-bash-ask"), now, null,
+            new EventPayload.InteractionRequired(new InteractionRequiredPayload("itx-bash", 3, null, approval)));
+        var routing = new ChannelDelivery.Routing("welink-bash", "dest-1", 1L);
+        var presentation = new ChannelDelivery.Presentation("生产运维会话");
+
+        instance.deliver(new ChannelDelivery("1", "del-bash", askPacket, routing, presentation, List.of()),
+            new DeliveryAttempt(5000)).toCompletableFuture().join();
+
+        JsonNode facts = transport.calls.getLast().getValue().path("facts");
+        for (JsonNode fact : facts) {
+            assertNotEquals("permission.ask", fact.path("type").asText(),
+                "Reject-only approval must never emit permission.ask card with Approve button");
+        }
+        String text = facts.get(1).path("content").asText();
+        assertTrue(text.contains("[生产运维会话]"), text);
+        assertTrue(text.contains("fs:bash_exec"), text);
+        assertTrue(text.contains("删除文件或目录"), text);
+        assertTrue(text.contains("/reject"), text);
+    }
+
+    @Test
+    void directCardPersistsAcrossRestartAndEnforcesSenderAndAccountBindingEpoch() throws Exception {
+        AtomicReference<VerifiedIngress> ingressRef = new AtomicReference<>();
+        AtomicReference<IngressRequest> reqRef = new AtomicReference<>();
+        AtomicReference<ResolvedDestination> destRef = new AtomicReference<>();
+        AdapterHost sharedHost = stubHost(ingressRef, reqRef, new AtomicReference<>(Json.write(Json.obj()
+            .put("ak", "ak-1").put("sk", "sk-1"))), destRef,
+            request -> CompletableFuture.completedFuture(new ChannelResponse.Accepted(
+                request.requestId(), "op-restored", "task-1")));
+
+        AdapterInstanceConfig cfgEpoch1 = new AdapterInstanceConfig("t", "w", "welink-dm", 1, 1L, 1L, "welink:dm",
+            Json.obj().put("env", "prod").put("channel", "NetLIVE Cowork"), List.of());
+        FakeTransport transport1 = new FakeTransport();
+        BridgeRuntimeAdapterInstance instance1 = new BridgeRuntimeAdapterInstance(cfgEpoch1, sharedHost, ignored -> transport1);
+        transport1.owner = instance1;
+        instance1.activate().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        ObjectNode msg = Json.obj().put("runId", "run-1").put("toolSessionId", "ses-1").put("text", "选择");
+        msg.putObject("context").put("sendUserAccount", "alice");
+        msg.putObject("extParameters").putObject("platformExtParam")
+            .put("businessSessionDomain", "im").put("businessSessionType", "direct").put("businessSessionId", "alice");
+        instance1.handleProviderRequest("provider.runMessage", msg);
+
+        Instant now = Instant.now();
+        var choice = new QuestionItem.Input.ChoiceInput(false, false, List.of(
+            QuestionItem.ChoiceOption.of("o-1", "选项1")));
+        var prompt = new InteractionPrompt.Questions(List.of(), List.of(
+            new QuestionItem("q-1", List.of(new ContentPart.Text("t", "选哪一个？")), true, choice)), null);
+        var askPacket = new EventPacket("1", "ev-ask", EventType.INTERACTION_REQUIRED, now,
+            Correlation.of("flow-1"), new PacketContext("t", "w", "tgt-1", "op-restored", "task-1"),
+            new Producer(Layer.L2, "l2"), new EventSource("be", "be-ask"), now, null,
+            new EventPayload.InteractionRequired(new InteractionRequiredPayload("itx-persist", 2, null, prompt)));
+        instance1.deliver(new ChannelDelivery("1", "del-1", askPacket,
+            new ChannelDelivery.Routing("welink-dm", "dest-1", 1L), new ChannelDelivery.Presentation("CoWork"), List.of()),
+            new DeliveryAttempt(5000)).toCompletableFuture().join();
+        String questionId = transport1.calls.getLast().getValue().path("facts").get(1).path("questionId").asText();
+
+        // New instance with changed accountBindingEpoch must reject restored card
+        AdapterInstanceConfig cfgEpoch2 = new AdapterInstanceConfig("t", "w", "welink-dm", 1, 1L, 2L, "welink:dm",
+            Json.obj().put("env", "prod").put("channel", "NetLIVE Cowork"), List.of());
+        BridgeRuntimeAdapterInstance wrongEpoch = new BridgeRuntimeAdapterInstance(cfgEpoch2, sharedHost, ignored -> new FakeTransport());
+        wrongEpoch.activate().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        ObjectNode reply = Json.obj().put("questionId", questionId);
+        reply.putArray("answers").addArray().add("选项1");
+        reply.putObject("context").put("sendUserAccount", "alice");
+        assertThrows(BridgeRuntimeSidecarClient.SidecarRpcException.class,
+            () -> wrongEpoch.handleProviderRequest("provider.replyQuestion", reply));
+
+        // Fresh restarted instance with same epoch rejects different sender, accepts original sender
+        BridgeRuntimeAdapterInstance restarted = new BridgeRuntimeAdapterInstance(cfgEpoch1, sharedHost, ignored -> new FakeTransport());
+        restarted.activate().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        ObjectNode wrongSender = Json.obj().put("questionId", questionId);
+        wrongSender.putArray("answers").addArray().add("选项1");
+        wrongSender.putObject("context").put("sendUserAccount", "bob");
+        assertThrows(BridgeRuntimeSidecarClient.SidecarRpcException.class,
+            () -> restarted.handleProviderRequest("provider.replyQuestion", wrongSender));
+
+        assertTrue(restarted.handleProviderRequest("provider.replyQuestion", reply).path("applied").asBoolean());
+        assertNull(sharedHost.protocolState().get("welink-card-" + questionId).toCompletableFuture().join());
     }
 }

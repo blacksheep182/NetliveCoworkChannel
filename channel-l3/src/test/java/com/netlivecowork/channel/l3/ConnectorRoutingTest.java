@@ -14,6 +14,117 @@ import java.util.concurrent.atomic.*;
 import org.junit.jupiter.api.Test;
 
 class ConnectorRoutingTest {
+    private static final class HintWire extends Wire {
+        final BlockingQueue<com.fasterxml.jackson.databind.JsonNode> frames = new LinkedBlockingQueue<>();
+        @Override public void send(String text) { frames.add(Json.read(text)); }
+        com.fasterxml.jackson.databind.JsonNode next(String type) throws InterruptedException {
+            var frame = frames.poll(3, TimeUnit.SECONDS);
+            assertNotNull(frame, type);
+            assertEquals(type, frame.path("type").asText());
+            return frame;
+        }
+        void ready(ConnectorHub.Connection connection) throws Exception {
+            assertTrue(next("welcome").path("sessionEventHints").asBoolean());
+            connection.receive(Json.write(Json.obj().put("type", "session_events_ready")
+                .put("generation", connection.generation()).put("serviceRef", TestFixtures.SERVICE)));
+        }
+        void hint(ConnectorHub.Connection connection, String sessionId) throws IOException {
+            connection.receive(Json.write(Json.obj().put("type", "session_events_hint")
+                .put("generation", connection.generation()).put("sessionId", sessionId)));
+        }
+        void reply(ConnectorHub.Connection connection, com.fasterxml.jackson.databind.JsonNode request,
+                   String after, String tail, boolean approval) throws IOException {
+            assertEquals("GET", request.path("method").asText());
+            assertEquals("/api/v1/channel/v1/sessions/session-1/events?after=" + after.replace(":", "%3A")
+                + "&limit=100", request.path("path").asText());
+            var page = Json.obj().put("session_id", TestFixtures.SESSION).put("resource_epoch", 1)
+                .put("next_cursor", tail).put("has_more", false);
+            var events = page.putArray("events");
+            if (approval) {
+                var card = events.addObject().put("type", "interaction.required").put("version", "1")
+                    .put("eventId", "evt-approval").put("occurredAt", TestFixtures.NOW.toString()).put("cursor", tail);
+                card.putObject("resource").put("sessionId", TestFixtures.SESSION);
+                card.putObject("correlation").put("requestKey", "original-key");
+                card.set("payload", Json.read("""
+                    {"interaction":{"backendInteractionId":"hitl-1","revision":3,"prompt":{
+                    "kind":"approval","content":[{"partId":"p","type":"text","text":"Write file","format":"plain"}],
+                    "operation":{"name":"fs:write_file","arguments":{"path":"file.txt"}},"allowedResponses":["approve","reject"]}}}
+                    """));
+            }
+            var response = Json.obj().put("type", "response").put("generation", connection.generation())
+                .put("id", request.path("id").asText()).put("status", 200).put("body", Json.write(page));
+            response.putObject("headers");
+            connection.receive(Json.write(response));
+        }
+    }
+
+    @Test void completionHintsAreAdvertisedOnlyWhenHandled() throws Exception {
+        try (Db db = Db.memory(); L3Module m = module(db)) {
+            connector(m);
+            var token = credential(m).token();
+            var old = new HintWire();
+            m.connectors().open(token, old);
+            assertFalse(old.next("welcome").path("completionHints").asBoolean());
+
+            var completed = new LinkedBlockingQueue<String>();
+            m.connectors().setHintListener((device, session) -> completed.add(session));
+            var wire = new HintWire();
+            var live = m.connectors().open(token, wire);
+            assertTrue(wire.next("welcome").path("completionHints").asBoolean());
+            live.receive(Json.write(Json.obj().put("type", "completion_hint")
+                .put("generation", live.generation()).put("sessionId", TestFixtures.SESSION)));
+            assertEquals(TestFixtures.SESSION, completed.poll(3, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test void sessionHintsPullWithoutSubscriptionAndReconnectResumesTheCursor() throws Exception {
+        var intake = new TestFixtures.RecordingIntake();
+        var time = new AtomicLong(System.currentTimeMillis());
+        var clock = new Clock() {
+            public Instant instant() { return Instant.ofEpochMilli(time.get()); }
+            public ZoneId getZone() { return ZoneOffset.UTC; }
+            public Clock withZone(ZoneId zone) { return Clock.fixed(instant(), zone); }
+        };
+        try (Db db = Db.memory(); var m = new L3Module(db, clock, TestFixtures.settings(), intake,
+                ref -> "secret", TestFixtures.identities(), PROTECTION)) {
+            connector(m);
+            m.lite().setProtocolMode(TestFixtures.SERVICE, L3LiteClient.MODE_LITE_V2);
+            db.update("""
+                INSERT INTO backend_session_creations(request_key,service_ref,workspace_id,workspace_ref,
+                    digest,resource_epoch,protocol_mode,target_ref,operation_ref) VALUES(?,?,'ws','ws','digest',1,?,?,?)
+                """, "original-key", TestFixtures.SERVICE, L3LiteClient.MODE_LITE_V2, TestFixtures.TARGET, "original-op");
+            var token = credential(m).token();
+            var wire = new HintWire();
+            var connection = m.connectors().open(token, wire);
+            wire.ready(connection);
+            wire.reply(connection, wire.next("request"), "d:0", "d:0", false);
+
+            wire.hint(connection, "another-session");
+            assertNull(wire.frames.poll(100, TimeUnit.MILLISECONDS));
+            wire.hint(connection, TestFixtures.SESSION);
+            var first = wire.next("request");
+            wire.hint(connection, TestFixtures.SESSION);
+            assertNull(wire.frames.poll(100, TimeUnit.MILLISECONDS), "Second read raced the first read");
+            wire.reply(connection, first, "d:0", "d:3", true);
+            wire.reply(connection, wire.next("request"), "d:3", "d:3", false);
+            assertEquals(List.of("original-op"), intake.received().stream().map(VerifiedBackendEvent::operationRef).toList());
+
+            m.forwardOnce(0);
+            wire.reply(connection, wire.next("request"), "d:3", "d:3", false);
+            time.addAndGet(2_000);
+            m.forwardOnce(0);
+            assertNull(wire.frames.poll(150, TimeUnit.MILLISECONDS), "Negotiated peer was polled at the old cadence");
+            time.addAndGet(30_000);
+            m.forwardOnce(0);
+            wire.reply(connection, wire.next("request"), "d:3", "d:6", false);
+            for (int i = 0; i < 100 && !"d:6".equals(m.cursors().load(TestFixtures.SERVICE, TestFixtures.SESSION, 1).committedCursor()); i++)
+                Thread.sleep(10);
+            connection.disconnected();
+            var next = m.connectors().open(token, wire);
+            wire.ready(next);
+            wire.reply(next, wire.next("request"), "d:6", "d:6", false);
+        }
+    }
     private static final DeviceSecrets PROTECTION=new DeviceSecrets(){
         public String seal(String v){return Base64.getEncoder().encodeToString(v.getBytes(java.nio.charset.StandardCharsets.UTF_8));}
         public String open(String v){return new String(Base64.getDecoder().decode(v),java.nio.charset.StandardCharsets.UTF_8);}

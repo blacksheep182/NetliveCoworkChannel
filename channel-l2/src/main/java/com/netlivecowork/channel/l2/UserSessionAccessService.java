@@ -92,9 +92,10 @@ final class UserSessionAccessService {
             if(!grants.canConfigureTarget(call.tenantRef(),call.workspaceRef(),call.principalRef(),row.targetRef())) continue;
             var candidate=owned.get(row.targetRef());
             items.add(new SessionAccess.Item(row.targetRef(),row.label(),candidate==null?"已获准的会话":candidate.workspaceLabel(),
-                candidate==null?row.availability().name().toLowerCase():candidate.status(),state!=null && state.targets().contains(row.targetRef())));
+                candidate==null?row.availability().name().toLowerCase():candidate.status(),state!=null && state.targets().contains(row.targetRef()),
+                candidate==null?null:candidate.workspaceRef(),candidate==null?"local":candidate.location()));
         }
-        return new SessionAccess.View(state==null ? 0 : state.revision(),call.principalRef(),items);
+        return new SessionAccess.View(state==null ? 0 : state.revision(),call.principalRef(),items,v.catalog().degradedSources());
     }
     SessionAccess.Saved save(TrustedCall call,SessionAccess.Save request,Runnable guard) {
         return save(call,request,guard,null);

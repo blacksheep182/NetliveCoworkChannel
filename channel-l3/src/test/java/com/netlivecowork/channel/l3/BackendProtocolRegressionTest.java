@@ -110,6 +110,19 @@ class BackendProtocolRegressionTest {
         assertFalse(BackendProtocol.definiteRejection(new PythonBackendClient.Reply(409,Json.write(response),null),row.requestKey()));
     }
 
+    @Test void interactionNotActionableIsDefiniteRejectionNotUnknown() {
+        var error = Json.obj().put("code", "INTERACTION_NOT_ACTIONABLE")
+            .put("message", "approval is reject-only").put("retryable", false);
+        var response = Json.obj().put("request_key", row.requestKey());
+        response.set("error", error);
+        assertTrue(BackendProtocol.definiteRejection(
+            new PythonBackendClient.Reply(409, Json.write(response), null), row.requestKey()));
+        var mapped = BackendProtocol.rejectionError(error);
+        assertEquals(ChannelErrorCode.UNSUPPORTED_CAPABILITY, mapped.errorCode());
+        assertFalse(mapped.retryable());
+        assertTrue(mapped.message().contains("/reject"));
+    }
+
     @Test void unknownLookupNeverBecomesPermissionToResend() {
         var response = Json.obj().put("request_key",row.requestKey()).put("status","unknown").put("reason","NOT_FOUND");
         assertEquals(DispatchStatus.OUTCOME_UNKNOWN,protocol.lookupResult(response,row,TestFixtures.call(),dispatches).status());

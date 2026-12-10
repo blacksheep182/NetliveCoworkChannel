@@ -31,6 +31,11 @@ final class ManagedEntryService {
         void register(String entryRef, String permissionRef, String kind, String relayDigest);
     }
 
+    @FunctionalInterface
+    interface ScopedEntryRegistrar {
+        void register(String storedServiceRef, String entryRef, String permissionRef, String kind, String relayDigest);
+    }
+
     /** WeLink（bridgeruntime）入口的扫码授权与连接端口；由装配层适配 ManagementService/AuthPort。 */
     interface WelinkAuth {
         /** 当前部署是否支持 WeLink 入口（已注册 bridgeruntime 适配器）。 */
@@ -49,7 +54,7 @@ final class ManagedEntryService {
 
     private record WelinkRow(String entryRef, String authRef, boolean connected) {}
 
-    record EntryRecord(String entryRef, String permissionRef, String relayToken) {}
+    record EntryRecord(String serviceRef, String entryRef, String permissionRef, String relayToken) {}
 
     private final Db db;
     private final Clock clock;
@@ -97,14 +102,22 @@ final class ManagedEntryService {
         }
     }
 
-    private EntryRecord findRecord(String serviceRef, String owner, String kind) {
-        String payload = db.queryOne("""
-            SELECT payload FROM l2_kv_store
+    EntryRecord findRecord(String serviceRef, String owner, String kind) {
+        var row = db.queryOne("""
+            SELECT k1, payload FROM l2_kv_store
             WHERE kind='MANAGED_ENTRY' AND k1=? AND k2=? AND k3=?
-            """, rs -> rs.getString(1), serviceRef, owner, kind);
-        if (payload == null) return null;
-        JsonNode n = Json.read(payload);
-        return new EntryRecord(Json.text(n, "entryRef"), Json.text(n, "permissionRef"), Json.text(n, "relayToken"));
+            """, rs -> List.of(rs.getString(1), rs.getString(2)), serviceRef, owner, kind);
+        if (row == null) {
+            // User-scoped lookup: reuse the same user's managed entry across devices/services.
+            row = db.queryOne("""
+                SELECT k1, payload FROM l2_kv_store
+                WHERE kind='MANAGED_ENTRY' AND k2=? AND k3=?
+                ORDER BY k1 LIMIT 1
+                """, rs -> List.of(rs.getString(1), rs.getString(2)), owner, kind);
+        }
+        if (row == null) return null;
+        JsonNode n = Json.read(row.get(1));
+        return new EntryRecord(row.get(0), Json.text(n, "entryRef"), Json.text(n, "permissionRef"), Json.text(n, "relayToken"));
     }
 
     private EntryRecord ensureRecord(String serviceRef, String owner, String kind) {
@@ -113,7 +126,7 @@ final class ManagedEntryService {
             EntryRecord existing = findRecord(serviceRef, owner, kind);
             if (existing != null) return existing;
             String prefix = WELINK_KIND.equals(kind) ? "welink-" : "web-";
-            EntryRecord created = new EntryRecord(prefix + randomHex32(), "ep-" + randomHex32(),
+            EntryRecord created = new EntryRecord(serviceRef, prefix + randomHex32(), "ep-" + randomHex32(),
                 Digests.sha256(randomHex32() + ":" + randomHex32()));
             ObjectNode payload = Json.obj()
                 .put("entryRef", created.entryRef())
@@ -129,7 +142,7 @@ final class ManagedEntryService {
         });
     }
 
-    private void ensurePermissionRow(EntryRecord rec, String serviceRef, String owner, boolean enable) {
+    private void ensurePermissionRow(EntryRecord rec, String owner, boolean enable) {
         String now = clock.instant().toString();
         db.tx(c -> {
             Long exists = db.queryOne("SELECT enabled FROM l2_entry_permissions WHERE permission_ref=?",
@@ -139,7 +152,7 @@ final class ManagedEntryService {
                     INSERT INTO l2_entry_permissions(permission_ref, service_ref, owner_principal_ref, generation, revision,
                       targets_json, workspaces_json, denials_json, channel_generations_json, enabled, updated_at)
                     VALUES(?, ?, ?, 1, 0, '{}', '[]', '{}', '{}', ?, ?)
-                    """, rec.permissionRef(), serviceRef, owner, enable ? 1L : 0L, now);
+                    """, rec.permissionRef(), rec.serviceRef(), owner, enable ? 1L : 0L, now);
             } else if (enable && exists == 0L) {
                 db.update("UPDATE l2_entry_permissions SET enabled=1, updated_at=? WHERE permission_ref=?",
                     now, rec.permissionRef());
@@ -160,13 +173,13 @@ final class ManagedEntryService {
         String now = clock.instant().toString();
         Long connected = db.queryOne("""
             SELECT COUNT(*) FROM l2_kv_store
-            WHERE kind='ENTRY_BROWSER' AND k1=? AND k2=? AND meta=? AND (expires_at IS NULL OR expires_at > ?)
-            """, rs -> rs.getLong(1), serviceRef, kind, rec.permissionRef(), now);
+            WHERE kind='ENTRY_BROWSER' AND k2=? AND meta=? AND (expires_at IS NULL OR expires_at > ?)
+            """, rs -> rs.getLong(1), kind, rec.permissionRef(), now);
         if (connected != null && connected > 0) return "connected";
         Long pending = db.queryOne("""
             SELECT COUNT(*) FROM l2_kv_store
-            WHERE kind='ENTRY_TICKET' AND k1=? AND k2=? AND meta=? AND (expires_at IS NULL OR expires_at > ?)
-            """, rs -> rs.getLong(1), serviceRef, kind, rec.permissionRef(), now);
+            WHERE kind='ENTRY_TICKET' AND k2=? AND meta=? AND (expires_at IS NULL OR expires_at > ?)
+            """, rs -> rs.getLong(1), kind, rec.permissionRef(), now);
         return (pending != null && pending > 0) ? "pending" : "disconnected";
     }
 
@@ -192,6 +205,13 @@ final class ManagedEntryService {
             SELECT payload FROM l2_kv_store
             WHERE kind='ENTRY_WELINK_AUTH' AND k1=? AND k2=? AND k3=?
             """, rs -> rs.getString(1), serviceRef, owner, WELINK_KIND);
+        if (payload == null) {
+            payload = db.queryOne("""
+                SELECT payload FROM l2_kv_store
+                WHERE kind='ENTRY_WELINK_AUTH' AND k2=? AND k3=?
+                ORDER BY num_val DESC, k1 LIMIT 1
+                """, rs -> rs.getString(1), owner, WELINK_KIND);
+        }
         if (payload == null) return null;
         JsonNode n = Json.read(payload);
         String entryRef = Json.text(n, "entryRef");
@@ -224,13 +244,13 @@ final class ManagedEntryService {
     private String welinkState(String serviceRef, String owner) {
         EntryRecord rec = findRecord(serviceRef, owner, WELINK_KIND);
         if (rec == null || !isEnabled(rec.permissionRef())) return "disconnected";
-        WelinkRow row = welinkRow(serviceRef, owner);
+        WelinkRow row = welinkRow(rec.serviceRef(), owner);
         if (row == null) return "disconnected";
         try {
             AuthSession session = welink.status(row.entryRef(), row.authRef());
             String st = welinkStateOf(session);
             if ("connected".equals(st) && !row.connected()) {
-                saveWelinkRow(serviceRef, owner, row.entryRef(), row.authRef(), true);
+                saveWelinkRow(rec.serviceRef(), owner, row.entryRef(), row.authRef(), true);
             }
             return st;
         } catch (RuntimeException e) {
@@ -266,18 +286,18 @@ final class ManagedEntryService {
     }
 
     /** 连接 WeLink 入口：零配置按用户自动创建专属 bridgeruntime 入口并启动扫码授权。 */
-    private ObjectNode connectWelink(String serviceRef, String owner, EntryRegistrar registrar) {
+    private ObjectNode connectWelink(String serviceRef, String owner, ScopedEntryRegistrar registrar) {
         if (welink == null || !welink.available()) {
             throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,
                 WELINK_UNAVAILABLE);
         }
         EntryRecord rec = ensureRecord(serviceRef, owner, WELINK_KIND);
-        ensurePermissionRow(rec, serviceRef, owner, true);
+        ensurePermissionRow(rec, owner, true);
         String relayDigest = Digests.sha256(rec.relayToken());
-        registrar.register(rec.entryRef(), rec.permissionRef(), WELINK_KIND, relayDigest);
+        registrar.register(rec.serviceRef(), rec.entryRef(), rec.permissionRef(), WELINK_KIND, relayDigest);
         AuthSession session = welink.begin(rec.entryRef());
         boolean completed = session.status() == AuthSession.Status.COMPLETED;
-        saveWelinkRow(serviceRef, owner, rec.entryRef(), session.authRef(), completed);
+        saveWelinkRow(rec.serviceRef(), owner, rec.entryRef(), session.authRef(), completed);
         ObjectNode out = welinkAuthJson(session);
         out.put("entryRef", rec.entryRef());
         out.put("permissionRef", rec.permissionRef());
@@ -287,14 +307,14 @@ final class ManagedEntryService {
     /** 当前用户的 WeLink 入口授权状态；无授权会话时返回 disconnected。 */
     ObjectNode welinkAuth(String serviceRef, String owner) {
         EntryRecord rec = findRecord(serviceRef, owner, WELINK_KIND);
-        WelinkRow row = welinkRow(serviceRef, owner);
+        WelinkRow row = welinkRow(rec != null ? rec.serviceRef() : serviceRef, owner);
         if (rec == null || row == null || !isEnabled(rec.permissionRef())) {
             return Json.obj().put("state", "disconnected");
         }
         try {
             AuthSession session = welink.status(row.entryRef(), row.authRef());
             if (session.status() == AuthSession.Status.COMPLETED && !row.connected()) {
-                saveWelinkRow(serviceRef, owner, row.entryRef(), row.authRef(), true);
+                saveWelinkRow(rec.serviceRef(), owner, row.entryRef(), row.authRef(), true);
             }
             ObjectNode out = welinkAuthJson(session);
             out.put("entryRef", row.entryRef());
@@ -314,7 +334,7 @@ final class ManagedEntryService {
 
     private ObjectNode disconnectWelink(String serviceRef, String owner) {
         EntryRecord rec = findRecord(serviceRef, owner, WELINK_KIND);
-        WelinkRow row = welinkRow(serviceRef, owner);
+        WelinkRow row = welinkRow(rec != null ? rec.serviceRef() : serviceRef, owner);
         if (row != null) {
             if (welink != null) {
                 try {
@@ -328,8 +348,8 @@ final class ManagedEntryService {
                     // best effort disconnect
                 }
             }
-            db.update("DELETE FROM l2_kv_store WHERE kind='ENTRY_WELINK_AUTH' AND k1=? AND k2=? AND k3=?",
-                serviceRef, owner, WELINK_KIND);
+            db.update("DELETE FROM l2_kv_store WHERE kind='ENTRY_WELINK_AUTH' AND k2=? AND k3=?",
+                owner, WELINK_KIND);
         }
         if (rec != null) {
             permissions.disconnectLocalPermission(rec.permissionRef());
@@ -350,7 +370,7 @@ final class ManagedEntryService {
 
     ObjectNode selection(String serviceRef, String owner, String kind) {
         EntryRecord rec = ensureRecord(serviceRef, owner, kind);
-        ensurePermissionRow(rec, serviceRef, owner, false);
+        ensurePermissionRow(rec, owner, false);
         return db.queryOne("""
             SELECT p.revision, p.targets_json, p.workspaces_json, p.channel_generations_json, m.num_val
             FROM l2_entry_permissions p JOIN l2_kv_store m ON m.kind='MANAGED_ENTRY'
@@ -375,7 +395,7 @@ final class ManagedEntryService {
     ObjectNode saveSelection(String serviceRef, String owner, String kind, String requestId, long expectedRevision,
                              List<String> sessionIds, List<String> workspaceRefs, Map<String, Long> channelGenerations) {
         EntryRecord rec = ensureRecord(serviceRef, owner, kind);
-        ensurePermissionRow(rec, serviceRef, owner, false);
+        ensurePermissionRow(rec, owner, false);
         List<String> sortedSessions = sessionIds.stream().sorted().toList();
         List<String> sortedWorkspaces = workspaceRefs.stream().sorted().toList();
         ObjectNode digestObj = Json.obj().put("expectedRevision", expectedRevision);
@@ -399,9 +419,9 @@ final class ManagedEntryService {
             if (currentRev == null || currentRev != expectedRevision) {
                 throw new ChannelContractException(ChannelErrorCode.GRANT_REVISION_CONFLICT, "Reload this entry before saving");
             }
-            permissions.saveLocalPermission(rec.permissionRef(), serviceRef, owner, sortedSessions, sortedWorkspaces, channelGenerations);
+            permissions.saveLocalPermission(rec.permissionRef(), rec.serviceRef(), owner, sortedSessions, sortedWorkspaces, channelGenerations);
             db.update("UPDATE l2_kv_store SET num_val=? WHERE kind='MANAGED_ENTRY' AND k1=? AND k2=? AND k3=?",
-                ENTRY_SCOPED_CREATION, serviceRef, owner, kind);
+                ENTRY_SCOPED_CREATION, rec.serviceRef(), owner, kind);
             Long nextRev = db.queryOne("SELECT revision FROM l2_entry_permissions WHERE permission_ref=?",
                 rs -> rs.getLong(1), rec.permissionRef());
             ObjectNode saved = Json.obj().put("requestId", requestId).put("revision", nextRev == null ? expectedRevision + 1 : nextRev);
@@ -428,11 +448,16 @@ final class ManagedEntryService {
     }
 
     ObjectNode connect(String serviceRef, String owner, String kind, EntryRegistrar registrar) {
+        return connectScoped(serviceRef, owner, kind, (storedServiceRef, entryRef, permissionRef, entryKind, relayDigest) ->
+            registrar.register(entryRef, permissionRef, entryKind, relayDigest));
+    }
+
+    ObjectNode connectScoped(String serviceRef, String owner, String kind, ScopedEntryRegistrar registrar) {
         if (WELINK_KIND.equals(kind)) return connectWelink(serviceRef, owner, registrar);
         EntryRecord rec = ensureRecord(serviceRef, owner, kind);
-        ensurePermissionRow(rec, serviceRef, owner, true);
+        ensurePermissionRow(rec, owner, true);
         String relayDigest = Digests.sha256(rec.relayToken());
-        registrar.register(rec.entryRef(), rec.permissionRef(), kind, relayDigest);
+        registrar.register(rec.serviceRef(), rec.entryRef(), rec.permissionRef(), kind, relayDigest);
         String ticket = randomToken43();
         String expiresAt = clock.instant().plusSeconds(TICKET_TTL_SECONDS).toString();
         ObjectNode payload = Json.obj()
@@ -441,12 +466,12 @@ final class ManagedEntryService {
             .put("permissionRef", rec.permissionRef())
             .put("relayToken", rec.relayToken());
         db.tx(c -> {
-            db.update("DELETE FROM l2_kv_store WHERE kind='ENTRY_TICKET' AND k1=? AND k2=? AND meta=?",
-                serviceRef, kind, rec.permissionRef());
+            db.update("DELETE FROM l2_kv_store WHERE kind='ENTRY_TICKET' AND k2=? AND meta=?",
+                kind, rec.permissionRef());
             db.update("""
                 INSERT INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
                 VALUES('ENTRY_TICKET', ?, ?, ?, 0, ?, ?, ?)
-                """, serviceRef, kind, Digests.sha256(ticket), rec.permissionRef(), Json.write(payload), expiresAt);
+                """, rec.serviceRef(), kind, Digests.sha256(ticket), rec.permissionRef(), Json.write(payload), expiresAt);
             return null;
         });
         return Json.obj()
@@ -462,8 +487,8 @@ final class ManagedEntryService {
         if (rec != null) {
             permissions.disconnectLocalPermission(rec.permissionRef());
             db.tx(c -> {
-                db.update("DELETE FROM l2_kv_store WHERE kind IN ('ENTRY_TICKET','ENTRY_BROWSER') AND k1=? AND k2=? AND meta=?",
-                    serviceRef, kind, rec.permissionRef());
+                db.update("DELETE FROM l2_kv_store WHERE kind IN ('ENTRY_TICKET','ENTRY_BROWSER') AND k2=? AND meta=?",
+                    kind, rec.permissionRef());
                 return null;
             });
         }
@@ -478,15 +503,24 @@ final class ManagedEntryService {
         String browserToken = randomToken43();
         String browserExpires = clock.instant().plusSeconds(BROWSER_TTL_SECONDS).toString();
         return db.tx(c -> {
-            String payload = db.queryOne("""
-                SELECT payload FROM l2_kv_store
+            var row = db.queryOne("""
+                SELECT k1, payload FROM l2_kv_store
                 WHERE kind='ENTRY_TICKET' AND k1=? AND k2=? AND k3=? AND (expires_at IS NULL OR expires_at > ?)
-                """, rs -> rs.getString(1), serviceRef, kind, ticketHash, now);
-            if (payload == null) {
+                """, rs -> List.of(rs.getString(1), rs.getString(2)), serviceRef, kind, ticketHash, now);
+            if (row == null) {
+                row = db.queryOne("""
+                    SELECT k1, payload FROM l2_kv_store
+                    WHERE kind='ENTRY_TICKET' AND k2=? AND k3=? AND (expires_at IS NULL OR expires_at > ?)
+                    LIMIT 1
+                    """, rs -> List.of(rs.getString(1), rs.getString(2)), kind, ticketHash, now);
+            }
+            if (row == null) {
                 throw new ChannelContractException(ChannelErrorCode.AUTH_REQUIRED, "Open this entry again in CoWork");
             }
+            String storedService = row.get(0);
+            String payload = row.get(1);
             db.update("DELETE FROM l2_kv_store WHERE kind='ENTRY_TICKET' AND k1=? AND k2=? AND k3=?",
-                serviceRef, kind, ticketHash);
+                storedService, kind, ticketHash);
             JsonNode info = Json.read(payload);
             String permissionRef = Json.text(info, "permissionRef");
             if (!isEnabled(permissionRef)) {
@@ -495,7 +529,7 @@ final class ManagedEntryService {
             db.update("""
                 INSERT INTO l2_kv_store(kind, k1, k2, k3, num_val, meta, payload, expires_at)
                 VALUES('ENTRY_BROWSER', ?, ?, ?, 0, ?, ?, ?)
-                """, serviceRef, kind, Digests.sha256(browserToken), permissionRef, payload, browserExpires);
+                """, storedService, kind, Digests.sha256(browserToken), permissionRef, payload, browserExpires);
             return Json.obj()
                 .put("entryRef", Json.text(info, "entryRef"))
                 .put("browserToken", browserToken);
@@ -577,6 +611,13 @@ final class ManagedEntryService {
             SELECT payload FROM l2_kv_store
             WHERE kind='ENTRY_BROWSER' AND k1=? AND k2=? AND k3=? AND (expires_at IS NULL OR expires_at > ?)
             """, rs -> rs.getString(1), serviceRef, kind, Digests.sha256(browserToken), now);
+        if (payload == null) {
+            payload = db.queryOne("""
+                SELECT payload FROM l2_kv_store
+                WHERE kind='ENTRY_BROWSER' AND k2=? AND k3=? AND (expires_at IS NULL OR expires_at > ?)
+                LIMIT 1
+                """, rs -> rs.getString(1), kind, Digests.sha256(browserToken), now);
+        }
         if (payload == null) {
             throw new ChannelContractException(ChannelErrorCode.AUTH_REQUIRED, "Open this entry again in CoWork");
         }
