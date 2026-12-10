@@ -903,7 +903,7 @@ final class BridgeRuntimeAdapterTest {
         assertThrows(BridgeRuntimeSidecarClient.SidecarRpcException.class,
             () -> wrongEpoch.handleProviderRequest("provider.replyQuestion", reply));
 
-        // Fresh restarted instance with same epoch rejects different sender, accepts original sender
+        // Fresh restarted instance with same epoch rejects different sender, accepts SDK reply without context
         BridgeRuntimeAdapterInstance restarted = new BridgeRuntimeAdapterInstance(cfgEpoch1, sharedHost, ignored -> new FakeTransport());
         restarted.activate().toCompletableFuture().get(5, TimeUnit.SECONDS);
         ObjectNode wrongSender = Json.obj().put("questionId", questionId);
@@ -912,7 +912,11 @@ final class BridgeRuntimeAdapterTest {
         assertThrows(BridgeRuntimeSidecarClient.SidecarRpcException.class,
             () -> restarted.handleProviderRequest("provider.replyQuestion", wrongSender));
 
-        assertTrue(restarted.handleProviderRequest("provider.replyQuestion", reply).path("applied").asBoolean());
+        // Real @wecode/bridge-runtime-sdk replyQuestion payload has only traceId, questionId, answers (no context)
+        ObjectNode sdkReplyWithoutContext = Json.obj().put("traceId", "tr-1").put("questionId", questionId);
+        sdkReplyWithoutContext.putArray("answers").addArray().add("选项1");
+        assertTrue(restarted.handleProviderRequest("provider.replyQuestion", sdkReplyWithoutContext).path("applied").asBoolean());
+        assertEquals("alice", ingressRef.get().externalSubject().key());
         assertNull(sharedHost.protocolState().get("welink-card-" + questionId).toCompletableFuture().join());
     }
 }

@@ -825,15 +825,25 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
 
     private void submitInteractionResponse(PendingInteraction pending, InteractionResponse response, JsonNode data,
                                            Map<String,PendingInteraction> cards, String cardId) {
-        String sender = data.path("context").path("sendUserAccount").textValue();
+        SessionRoute route = pending.route();
+        boolean isGroup = route != null && route.isGroup();
+        String contextSender = data.path("context").path("sendUserAccount").textValue();
+        String sender;
+        if (contextSender != null && !contextSender.isBlank()) {
+            sender = contextSender;
+        } else if (!isGroup && pending.sendUserAccount() != null && !pending.sendUserAccount().isBlank()) {
+            // @wecode/bridge-runtime-sdk replyQuestion/replyPermission inputs omit context.sendUserAccount;
+            // direct-chat cards are bound to the verified sender captured when the card was issued.
+            sender = pending.sendUserAccount();
+        } else {
+            sender = contextSender;
+        }
         requireSender(sender);
         if (pending.accountBindingEpoch() != config.accountBindingEpoch()
             || !accountKey().equals(pending.externalAccountKey())) {
             throw new BridgeRuntimeSidecarClient.SidecarRpcException("permission_denied",
                 "WeLink account binding changed since this card was issued");
         }
-        SessionRoute route = pending.route();
-        boolean isGroup = route != null && route.isGroup();
         if (isGroup && !route.imGroupId().equals(data.path("context").path("imGroupId").textValue()))
             throw new BridgeRuntimeSidecarClient.SidecarRpcException("permission_denied", "Verified card group is required");
         if (!isGroup && pending.sendUserAccount() != null && !pending.sendUserAccount().isBlank()

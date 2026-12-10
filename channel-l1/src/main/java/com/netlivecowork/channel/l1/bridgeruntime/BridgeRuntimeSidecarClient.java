@@ -215,9 +215,11 @@ public final class BridgeRuntimeSidecarClient implements AutoCloseable {
                     } catch (Throwable t) {
                         res.put("ok", false);
                         String errCode = t instanceof SidecarRpcException sre ? sre.rpcCode() : "internal_error";
+                        String errMsg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+                        log.warn("Sidecar provider request {} failed [{}]: {}", method, errCode, errMsg);
                         res.set("err", Json.obj()
                             .put("code", errCode)
-                            .put("message", t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage()));
+                            .put("message", errMsg));
                     }
                     try {
                         writeLine(Json.write(res));
