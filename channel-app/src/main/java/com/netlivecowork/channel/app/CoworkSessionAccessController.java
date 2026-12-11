@@ -121,6 +121,8 @@ final class CoworkSessionAccessController {
                     .put("workspaceLabel",item.workspaceLabel()).put("state",item.status())
                     .put("selected",item.selected()).put("location",item.location());
                 if (item.workspaceRef() != null) node.put("workspaceRef", item.workspaceRef());
+                var reg = runtime.l3().registry().target(item.targetRef());
+                if (reg != null && reg.sessionId() != null) node.put("sessionId", reg.sessionId());
                 items.add(node);
             }
             addDegradedSources(result, view.degradedSources());
