@@ -190,8 +190,13 @@ final class ManagedEntryService {
         items.add(Json.obj().put("kind", "console").put("label", "Web Console").put("available", true)
             .put("state", stateOf(serviceRef, owner, "console")));
         boolean welinkReady = welink != null && welink.available();
+        String wlState = welinkReady ? welinkState(serviceRef, owner) : "disconnected";
         ObjectNode welinkItem = items.addObject().put("kind", "welink").put("label", "WeLink").put("available", welinkReady)
-            .put("state", welinkReady ? welinkState(serviceRef, owner) : "disconnected");
+            .put("state", wlState);
+        if (welinkReady && "connected".equals(wlState)) {
+            EntryRecord wlRec = findRecord(serviceRef, owner, WELINK_KIND);
+            if (wlRec != null) welinkItem.put("entryRef", wlRec.entryRef());
+        }
         if (!welinkReady) welinkItem.put("unavailableReason", WELINK_UNAVAILABLE);
         items.add(Json.obj().put("kind", "h5").put("label", "H5").put("available", false)
             .put("state", "disconnected"));
@@ -366,6 +371,31 @@ final class ManagedEntryService {
                 "Open and connect the " + label + " entry before enabling reminders");
         }
         return findRecord(serviceRef, owner, kind);
+    }
+
+    /** 一步配置：把全局勾选的会话与对应工作空间新建权限同步到所有可用入口（Web Chat / Web Console / WeLink）。 */
+    List<String> syncAllEntriesSelection(String serviceRef, String owner, String requestId,
+                                         List<String> sessionIds, List<String> workspaceRefs,
+                                         Map<String, Long> channelGenerations) {
+        List<String> synced = new ArrayList<>();
+        List<String> kinds = new ArrayList<>(List.of("chat", "console"));
+        if ((welink != null && welink.available()) || findRecord(serviceRef, owner, WELINK_KIND) != null) {
+            kinds.add(WELINK_KIND);
+        }
+        for (String kind : kinds) {
+            ObjectNode current = selection(serviceRef, owner, kind);
+            long rev = current.path("revision").asLong(0);
+            String syncReqId = "onesync-" + Digests.sha256(requestId + "\0" + kind).substring(0, 24);
+            try {
+                saveSelection(serviceRef, owner, kind, syncReqId, rev, sessionIds, workspaceRefs, channelGenerations);
+            } catch (ChannelContractException conflict) {
+                if (conflict.code() != ChannelErrorCode.GRANT_REVISION_CONFLICT) throw conflict;
+                long retryRev = selection(serviceRef, owner, kind).path("revision").asLong(0);
+                saveSelection(serviceRef, owner, kind, syncReqId + "-r", retryRev, sessionIds, workspaceRefs, channelGenerations);
+            }
+            synced.add(kind);
+        }
+        return synced;
     }
 
     ObjectNode selection(String serviceRef, String owner, String kind) {
