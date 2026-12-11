@@ -50,6 +50,16 @@ final class ManagedEntryService {
         void disconnect(String entryRef);
 
         boolean isEntryConnected(String entryRef);
+
+        /** 是否保留了已授权的 WeLink 本地凭据（可用于断开后免扫码重连）。 */
+        default boolean hasCredentials(String entryRef) {
+            return false;
+        }
+
+        /** 注销登录：停止连接并清除本地持久化的 WeLink 凭据（下次连接需重新扫码）。 */
+        default void logout(String entryRef) {
+            disconnect(entryRef);
+        }
     }
 
     private record WelinkRow(String entryRef, String authRef, boolean connected) {}
@@ -191,11 +201,13 @@ final class ManagedEntryService {
             .put("state", stateOf(serviceRef, owner, "console")));
         boolean welinkReady = welink != null && welink.available();
         String wlState = welinkReady ? welinkState(serviceRef, owner) : "disconnected";
+        EntryRecord wlRec = welinkReady ? findRecord(serviceRef, owner, WELINK_KIND) : null;
+        boolean wlHasCredentials = welinkReady && wlRec != null && welink.hasCredentials(wlRec.entryRef());
         ObjectNode welinkItem = items.addObject().put("kind", "welink").put("label", "WeLink").put("available", welinkReady)
-            .put("state", wlState);
-        if (welinkReady && "connected".equals(wlState)) {
-            EntryRecord wlRec = findRecord(serviceRef, owner, WELINK_KIND);
-            if (wlRec != null) welinkItem.put("entryRef", wlRec.entryRef());
+            .put("state", wlState)
+            .put("hasCredentials", wlHasCredentials);
+        if (welinkReady && "connected".equals(wlState) && wlRec != null) {
+            welinkItem.put("entryRef", wlRec.entryRef());
         }
         if (!welinkReady) welinkItem.put("unavailableReason", WELINK_UNAVAILABLE);
         items.add(Json.obj().put("kind", "h5").put("label", "H5").put("available", false)
@@ -337,9 +349,10 @@ final class ManagedEntryService {
         }
     }
 
-    private ObjectNode disconnectWelink(String serviceRef, String owner) {
+    private ObjectNode disconnectWelink(String serviceRef, String owner, boolean clearCredentials) {
         EntryRecord rec = findRecord(serviceRef, owner, WELINK_KIND);
         WelinkRow row = welinkRow(rec != null ? rec.serviceRef() : serviceRef, owner);
+        String targetEntryRef = row != null ? row.entryRef() : (rec != null ? rec.entryRef() : null);
         if (row != null) {
             if (welink != null) {
                 try {
@@ -356,10 +369,19 @@ final class ManagedEntryService {
             db.update("DELETE FROM l2_kv_store WHERE kind='ENTRY_WELINK_AUTH' AND k2=? AND k3=?",
                 owner, WELINK_KIND);
         }
+        if (clearCredentials && welink != null && targetEntryRef != null) {
+            try {
+                welink.logout(targetEntryRef);
+            } catch (RuntimeException ignored) {
+                // best effort logout
+            }
+        }
         if (rec != null) {
             permissions.disconnectLocalPermission(rec.permissionRef());
         }
-        return Json.obj().put("state", "disconnected");
+        boolean hasCredentials = !clearCredentials && welink != null && targetEntryRef != null
+            && welink.hasCredentials(targetEntryRef);
+        return Json.obj().put("state", "disconnected").put("hasCredentials", hasCredentials);
     }
 
     EntryRecord connectedEntry(String serviceRef, String owner, String kind) {
@@ -511,7 +533,11 @@ final class ManagedEntryService {
     }
 
     ObjectNode disconnect(String serviceRef, String owner, String kind) {
-        if (WELINK_KIND.equals(kind)) return disconnectWelink(serviceRef, owner);
+        return disconnect(serviceRef, owner, kind, false);
+    }
+
+    ObjectNode disconnect(String serviceRef, String owner, String kind, boolean clearCredentials) {
+        if (WELINK_KIND.equals(kind)) return disconnectWelink(serviceRef, owner, clearCredentials);
         requireBrowserKind(kind);
         EntryRecord rec = findRecord(serviceRef, owner, kind);
         if (rec != null) {

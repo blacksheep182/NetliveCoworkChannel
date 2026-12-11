@@ -293,6 +293,10 @@ public final class EntryRepository {
             """, secretRef, entryRef, purpose, revision, keyId, cipher);
     }
 
+    public void deleteSecretByPurpose(String entryRef, String purpose) {
+        db.update("DELETE FROM l2_kv_store WHERE kind='SECRET' AND k2=? AND k3=?", entryRef, purpose);
+    }
+
     public List<EntryConfig> enabledEntries() {
         List<EntryConfig> entries = new ArrayList<>();
         for (EntryConfig config : all()) {

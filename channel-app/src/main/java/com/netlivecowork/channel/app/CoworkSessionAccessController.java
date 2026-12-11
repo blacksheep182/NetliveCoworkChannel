@@ -610,13 +610,26 @@ final class CoworkSessionAccessController {
         });
     }
 
+    ResponseEntity<ObjectNode> disconnectManagedEntry(String serviceRef, String kind, String authorization, String proof) {
+        return disconnectManagedEntry(serviceRef, kind, authorization, proof, null);
+    }
+
     @PostMapping("/managed-entries/{kind}/disconnect")
     ResponseEntity<ObjectNode> disconnectManagedEntry(@PathVariable String serviceRef, @PathVariable String kind,
             @RequestHeader(value="Authorization",required=false) String authorization,
-            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof) {
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof,
+            @RequestBody(required=false) JsonNode body) {
         return respond(() -> {
+            boolean clearCredentials = false;
+            if (body != null && !body.isNull() && !body.isEmpty()) {
+                Json.onlyFields(body, "clearCredentials");
+                if (body.has("clearCredentials") && !body.path("clearCredentials").isBoolean()) {
+                    throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "clearCredentials must be a boolean");
+                }
+                clearCredentials = body.path("clearCredentials").asBoolean(false);
+            }
             var manager = runtime.coworkManager(serviceRef, authorization, proof);
-            return runtime.l2().disconnectManagedEntry(manager, serviceRef, kind);
+            return runtime.l2().disconnectManagedEntry(manager, serviceRef, kind, clearCredentials);
         });
     }
 

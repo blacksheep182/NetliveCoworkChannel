@@ -111,6 +111,23 @@ public final class L2Module implements AutoCloseable {
                 EntryConfig cfg = managementHolder[0].findEntry(entryRef);
                 return cfg != null && cfg.enabled();
             }
+            @Override public boolean hasCredentials(String entryRef) {
+                EntryRepository.SecretRow row = entries.secretByPurpose(entryRef, "welink_credentials");
+                if (row == null) return false;
+                if (secretBox == null) return true;
+                try {
+                    var node = Json.read(secretBox.decrypt(row.cipher(), row.keyId()));
+                    return !node.path("ak").asText("").isBlank() && !node.path("sk").asText("").isBlank();
+                } catch (RuntimeException e) {
+                    return false;
+                }
+            }
+            @Override public void logout(String entryRef) {
+                if (managementHolder[0] != null) {
+                    managementHolder[0].stopManagedEntry(entryRef);
+                }
+                entries.deleteSecretByPurpose(entryRef, "welink_credentials");
+            }
         });
         this.hosts = new HostFacilities(clock, admission,
             (entryRef, event) -> managerHolder[0].handleEvent(entryRef, event), entries, directory, deliveries,
@@ -646,8 +663,14 @@ public final class L2Module implements AutoCloseable {
 
     public com.fasterxml.jackson.databind.node.ObjectNode disconnectManagedEntry(
             com.netlivecowork.channel.contract.SessionAccess.Manager manager, String serviceRef, String kind) {
+        return disconnectManagedEntry(manager, serviceRef, kind, false);
+    }
+
+    public com.fasterxml.jackson.databind.node.ObjectNode disconnectManagedEntry(
+            com.netlivecowork.channel.contract.SessionAccess.Manager manager, String serviceRef, String kind,
+            boolean clearCredentials) {
         requireManager(manager);
-        return managedEntries.disconnect(serviceRef, manager.principalRef(), kind);
+        return managedEntries.disconnect(serviceRef, manager.principalRef(), kind, clearCredentials);
     }
 
     public com.fasterxml.jackson.databind.node.ObjectNode redeemManagedBrowser(String serviceRef, String kind, String ticket) {
