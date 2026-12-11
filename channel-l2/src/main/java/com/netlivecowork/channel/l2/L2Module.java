@@ -76,6 +76,7 @@ public final class L2Module implements AutoCloseable {
         this.submit = new SubmitService(db, clock, settings, directory, requests, deliveries, interpreter,
             dispatcher, grants, catalog, welinkGroups);
         this.admission = new AdmissionService(clock, settings, entries, directory, requests, submit);
+        this.admission.bindWelinkGroups(welinkGroups);
 
         HostFacilities[] hostHolder = new HostFacilities[1];
         ConnectionManager[] managerHolder = new ConnectionManager[1];
@@ -245,8 +246,30 @@ public final class L2Module implements AutoCloseable {
             existing = management.createEntry(new EntryConfig(settings.tenantRef(), settings.workspaceRef(), entryRef,
                 "WeLink", "bridgeruntime", 1, 1, 1, true,
                 entrySettings, java.util.Map.of(), null, reference.stored()), "welink:" + entryRef);
-        } else if (!existing.enabled()) {
-            existing = management.setEntryEnabled(entryRef, true, existing.revision());
+        } else {
+            ObjectNode merged = (existing.settings() != null && existing.settings().isObject())
+                ? ((ObjectNode) existing.settings()).deepCopy() : Json.obj();
+            boolean changed = false;
+            if (!merged.path("groupChatEnabled").asBoolean(false)
+                    && welinkDefaultSettings.path("groupChatEnabled").asBoolean(false)) {
+                merged.put("groupChatEnabled", true);
+                changed = true;
+            }
+            String defaultRunPolicy = welinkDefaultSettings.path("requestRunPolicy").asText("");
+            if (!defaultRunPolicy.isBlank()
+                    && !"forwardToProvider".equals(merged.path("requestRunPolicy").asText(""))
+                    && "forwardToProvider".equals(defaultRunPolicy)) {
+                merged.put("requestRunPolicy", defaultRunPolicy);
+                changed = true;
+            }
+            if (changed) {
+                existing = management.updateEntry(new EntryConfig(existing.tenantRef(), existing.workspaceRef(),
+                    existing.entryRef(), existing.name(), existing.adapterType(), existing.configVersion(),
+                    existing.revision(), existing.accountBindingEpoch(), true, merged, existing.credentials(),
+                    existing.connectionPolicy(), existing.channelPolicyRef()), existing.revision(), null);
+            } else if (!existing.enabled()) {
+                existing = management.setEntryEnabled(entryRef, true, existing.revision());
+            }
         }
         var identity = directory.identity(entryRef, existing.accountBindingEpoch(), "USER", "host-welink");
         if (!existing.channelPolicyRef().equals(reference.stored())
@@ -295,12 +318,43 @@ public final class L2Module implements AutoCloseable {
 
     public ObjectNode welinkGroupAccess(SessionAccess.Manager manager, String service) {
         requireManager(manager);
-        if (managedEntries.findRecord(service, manager.principalRef(), "welink") == null) {
-            var empty = Json.obj();
+        var managed = managedEntries.findRecord(service, manager.principalRef(), "welink");
+        if (managed == null) {
+            var empty = Json.obj().put("groupChatEnabled", welinkDefaultSettings.path("groupChatEnabled").asBoolean(false))
+                .put("welinkConnected", false);
             empty.putArray("groups");
             return empty;
         }
-        return welinkGroups.list(groupManagementEntry(manager, service, null), manager.principalRef());
+        var entry = groupManagementEntry(manager, service, null);
+        var result = welinkGroups.list(entry, manager.principalRef());
+        result.put("welinkConnected", entry.enabled());
+        return result;
+    }
+
+    public ObjectNode registerWelinkGroup(SessionAccess.Manager manager, String service, String entryRef,
+                                          String groupId, String displayName) {
+        var entry = groupManagementEntry(manager, service, entryRef);
+        managedEntries.connectedEntry(service, manager.principalRef(), "welink");
+        var result = welinkGroups.registerGroup(entry, manager.principalRef(), manager.subject(), groupId, displayName);
+        result.put("welinkConnected", entry.enabled());
+        return result;
+    }
+
+    public ObjectNode removeWelinkGroup(SessionAccess.Manager manager, String service, String groupRef, long revision) {
+        var entry = groupManagementEntry(manager, service, null);
+        welinkGroups.removeGroup(entry, groupRef, manager.principalRef(), revision);
+        var result = welinkGroups.list(entry, manager.principalRef());
+        result.put("welinkConnected", entry.enabled());
+        return result;
+    }
+
+    public record WelinkGroupPushTarget(String entryRef, String groupId) {}
+
+    public WelinkGroupPushTarget welinkGroupForPush(SessionAccess.Manager manager, String service, String groupRef) {
+        var entry = groupManagementEntry(manager, service, null);
+        managedEntries.connectedEntry(service, manager.principalRef(), "welink");
+        String groupId = welinkGroups.activeGroupIdForPush(entry, groupRef, manager.principalRef());
+        return new WelinkGroupPushTarget(entry.entryRef(), groupId);
     }
 
     public ObjectNode welinkGroupWorkspaces(SessionAccess.Manager manager, String service, String entryRef) {
@@ -308,33 +362,57 @@ public final class L2Module implements AutoCloseable {
         var result = Json.obj();
         var items = result.putArray("workspaces");
         for (var workspace : hostEntryWorkspaces(manager, service)) {
-            if (workspace.canCreate()) items.addObject().put("workspaceRef", workspace.sessionWorkspaceRef()).put("label", workspace.label());
+            if (workspace.canCreate()) {
+                items.addObject().put("workspaceRef", workspace.sessionWorkspaceRef())
+                    .put("label", workspace.label())
+                    .put("location", workspace.location());
+            }
         }
         return result;
     }
 
     public ObjectNode confirmWelinkGroupDisclosure(SessionAccess.Manager manager, String service, String groupRef,
                                                   String workspace, long revision, long audienceRevision) {
+        return confirmWelinkGroupDisclosure(manager, service, groupRef, workspace, revision,
+            Long.valueOf(audienceRevision), null, null);
+    }
+
+    public ObjectNode confirmWelinkGroupDisclosure(SessionAccess.Manager manager, String service, String groupRef,
+                                                  String workspace, long revision, Long audienceRevision,
+                                                  String memberPolicy, String displayName) {
         var entry = groupManagementEntry(manager, service, null);
         if (hostEntryWorkspaces(manager, service).stream()
             .noneMatch(w -> w.canCreate() && w.sessionWorkspaceRef().equals(workspace))) {
             throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "The workspace is unavailable to this holder");
         }
         requireManager(manager);
-        welinkGroups.confirmDisclosure(entry, groupRef, manager.principalRef(), workspace, revision, audienceRevision);
-        return welinkGroups.list(entry, manager.principalRef());
+        welinkGroups.confirmDisclosure(entry, groupRef, manager.principalRef(), workspace, revision,
+            audienceRevision, memberPolicy, displayName);
+        var result = welinkGroups.list(entry, manager.principalRef());
+        result.put("welinkConnected", entry.enabled());
+        return result;
     }
 
     public ObjectNode revokeWelinkGroupDisclosure(SessionAccess.Manager manager, String service, String ref, long revision) {
         var entry = groupManagementEntry(manager, service, null);
         welinkGroups.revokeDisclosure(entry, ref, manager.principalRef(), revision);
-        return welinkGroups.list(entry, manager.principalRef());
+        var result = welinkGroups.list(entry, manager.principalRef());
+        result.put("welinkConnected", entry.enabled());
+        return result;
     }
 
     public ObjectNode inviteWelinkMember(SessionAccess.Manager manager, String service, String groupRef,
                                          String account, String subject, String principal, boolean submit, boolean approve) {
         var entry = groupManagementEntry(manager, service, null);
         return welinkGroups.invite(entry, groupRef, manager.principalRef(), account, subject, principal, submit, approve);
+    }
+
+    public ObjectNode addWelinkMember(SessionAccess.Manager manager, String service, String groupRef,
+                                      String account, String subject, String principal, boolean submit, boolean approve) {
+        var entry = groupManagementEntry(manager, service, null);
+        var result = welinkGroups.addMember(entry, groupRef, manager.principalRef(), account, subject, principal, submit, approve);
+        result.put("welinkConnected", entry.enabled());
+        return result;
     }
 
     public ObjectNode redeemWelinkInvitation(String invitation, String verifiedSubject) {

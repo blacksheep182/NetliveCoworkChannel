@@ -617,6 +617,9 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         String businessMessageId = bizExt.path("businessMessageId").asText("");
         boolean isGroup = route.isGroup();
         String groupId = bizExt.path("imGroupId").asText("");
+        if (isGroup && groupId.isBlank()) {
+            groupId = route.sessionId();
+        }
         if (isGroup && (!"im".equals(route.domain()) || groupId.isBlank() || businessMessageId.isBlank()
             || !mentionsAssistant(ctx, bizExt))) {
             return immediateCompleted(null, null, null);
@@ -638,24 +641,29 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             return immediateCompleted(null, null, null);
         }
 
-        if (isGroup && effectiveText.startsWith("/group-bind ")) {
+        String groupCommandText = isGroup ? stripLeadingMentions(effectiveText) : effectiveText;
+        if (isGroup && groupCommandText.startsWith("/group-bind ")) {
             try {
                 host.ingress().connectWeLinkGroup(groupId, sendUserAccount,
-                    effectiveText.substring("/group-bind ".length()).strip()).toCompletableFuture().join();
+                    groupCommandText.substring("/group-bind ".length()).strip()).toCompletableFuture().join();
                 return immediateText("已验证目标群，请返回 CoWork 桌面端确认。", businessMessageId, sendUserAccount, true);
             } catch (RuntimeException ignored) {
                 return immediateText("未能验证群连接码，请在 CoWork 桌面端检查后重试。", businessMessageId, sendUserAccount, true);
             }
         }
-        if (isGroup && effectiveText.startsWith("/group-join ")) {
+        if (isGroup && groupCommandText.startsWith("/group-join ")) {
             try {
                 host.ingress().confirmWeLinkGroupMember(groupId, sendUserAccount,
-                    effectiveText.substring("/group-join ".length()).strip()).toCompletableFuture().join();
+                    groupCommandText.substring("/group-join ".length()).strip()).toCompletableFuture().join();
                 return immediateText("已确认群成员身份。", businessMessageId, sendUserAccount, true);
             } catch (RuntimeException ignored) {
                 return immediateText("未能确认群成员身份，请检查邀请与本人账号。", businessMessageId, sendUserAccount, true);
             }
         }
+
+        String submittedText = (isGroup && config.settings().path(BridgeRuntimeAdapterFactory.SETTING_GROUP_INCLUDE_CHAT_HISTORY).asBoolean(false))
+            ? enrichGroupPromptWithHistory(effectiveText, bizExt.path("chatHistory"))
+            : effectiveText;
 
         String requestId = isGroup ? "wl-group-" + Digests.sha256(groupId + "\u0000" + businessMessageId) : "wl-" + runId;
         ObjectNode protocolData = isGroup ? groupDestinationData(groupId)
@@ -701,7 +709,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
                 new ChannelOperation.InputSubmit(
                     null,
                     isGroup ? ChannelOperation.Interpretation.LITERAL : ChannelOperation.Interpretation.COMMAND_AWARE,
-                    List.of(new ContentPart.Text("p1", effectiveText)),
+                    List.of(new ContentPart.Text("p1", submittedText)),
                     null
                 )
             );
@@ -1357,6 +1365,56 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             .thenApply(r -> (JsonNode) Json.obj().put("toolSessionId", tsId).put("runId", runId));
     }
 
+    /** 仅在 L2 已校验群聊授权与披露状态后，按 bridge-runtime-sdk §5.13 emitOutboundRun(businessPush) 发送群主动推送。 */
+    public CompletionStage<JsonNode> emitGroupProactiveText(String groupId, String text,
+                                                            List<String> atList, String quoteMessageId) {
+        if (!active || stopped) {
+            return CompletableFuture.failedFuture(new ChannelContractException(
+                ChannelErrorCode.UNAVAILABLE, "WeLink adapter is not active"));
+        }
+        if (!isGroupChatEnabled()) {
+            return CompletableFuture.failedFuture(new ChannelContractException(
+                ChannelErrorCode.PERMISSION_DENIED, "WeLink group chat is disabled for this entry"));
+        }
+        if (groupId == null || groupId.isBlank() || text == null || text.isBlank()) {
+            return CompletableFuture.failedFuture(new ChannelContractException(
+                ChannelErrorCode.INVALID_ARGUMENT, "groupId and content are required"));
+        }
+        String tsId = sessionRoutes.values().stream()
+            .filter(r -> r.isGroup() && groupId.equals(r.effectiveBusinessId("")))
+            .map(SessionRoute::toolSessionId)
+            .findFirst()
+            .orElse("ses_" + UUID.randomUUID());
+        String runId = "run_" + UUID.randomUUID();
+        ArrayNode facts = Json.arr();
+        String msgId = nextMsgId();
+        String partId = nextPartId();
+        facts.add(Json.obj().put("type", "message.start").put("messageId", msgId));
+        ObjectNode textDone = Json.obj()
+            .put("type", "text.done")
+            .put("messageId", msgId)
+            .put("partId", partId)
+            .put("content", text);
+        ObjectNode bizExt = buildUpstreamBizExt(quoteMessageId, atList);
+        if (bizExt != null) {
+            textDone.putObject("extParameters").set("businessExtParam", bizExt);
+        }
+        facts.add(textDone);
+        facts.add(Json.obj().put("type", "message.done").put("messageId", msgId));
+
+        ObjectNode req = Json.obj()
+            .put("toolSessionId", tsId)
+            .put("runId", runId)
+            .put("trigger", "system");
+        req.set("facts", facts);
+        req.putObject("businessPush")
+            .put("businessSessionDomain", "im")
+            .put("businessType", "group")
+            .put("businessId", groupId);
+        return sidecar.request("outbound.emit", req, 15_000)
+            .thenApply(r -> (JsonNode) Json.obj().put("toolSessionId", tsId).put("runId", runId));
+    }
+
     // ---------------------------------------------------------------- Helpers
 
     private CompletableFuture<Void> startSidecarRuntime(Credentials creds, long timeoutMs) {
@@ -1508,14 +1566,52 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         return Json.obj().put("businessSessionDomain", "im").put("businessSessionType", "group").put("imGroupId", groupId);
     }
 
-    private static boolean mentionsAssistant(JsonNode context, JsonNode businessExt) {
+    private boolean mentionsAssistant(JsonNode context, JsonNode businessExt) {
         String assistant = context.path("assistantAccount").asText("");
+        if (assistant.isBlank() && cachedCredentials != null && cachedCredentials.assistantAccount() != null) {
+            assistant = cachedCredentials.assistantAccount();
+        }
         JsonNode mentions = businessExt.path("atList");
         if (assistant.isBlank() || !mentions.isArray()) return false;
         for (JsonNode mention : mentions) {
             if (assistant.equals(mention.textValue())) return true;
         }
         return false;
+    }
+
+    private static String stripLeadingMentions(String text) {
+        String cur = text == null ? "" : text.replace('\u2005', ' ').trim();
+        while (cur.startsWith("@")) {
+            int space = cur.indexOf(' ');
+            if (space < 0) return "";
+            cur = cur.substring(space + 1).trim();
+        }
+        return cur;
+    }
+
+    private static String enrichGroupPromptWithHistory(String userText, JsonNode chatHistory) {
+        if (chatHistory == null || !chatHistory.isArray() || chatHistory.isEmpty()) {
+            return userText;
+        }
+        int total = chatHistory.size();
+        int start = Math.max(0, total - 10);
+        StringBuilder history = new StringBuilder();
+        int count = 0;
+        for (int i = start; i < total; i++) {
+            JsonNode item = chatHistory.get(i);
+            String content = item.path("content").asText("").trim();
+            if (content.isEmpty()) continue;
+            String sender = item.path("senderName").asText("").trim();
+            if (sender.isEmpty()) sender = item.path("senderAccount").asText("").trim();
+            if (sender.isEmpty()) sender = "成员";
+            if (content.length() > 300) content = content.substring(0, 300) + "...";
+            String line = "- " + sender + ": " + content + "\n";
+            if (history.length() + line.length() > 2000) break;
+            history.append(line);
+            count++;
+        }
+        if (count == 0) return userText;
+        return "[群聊最近上下文]\n" + history + "\n[当前消息]\n" + userText;
     }
 
     private void appendRunText(ArrayNode facts, ActiveRun run, String text) {

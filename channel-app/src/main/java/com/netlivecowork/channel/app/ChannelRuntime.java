@@ -349,9 +349,9 @@ public final class ChannelRuntime implements AutoCloseable {
             .put(BridgeRuntimeAdapterFactory.SETTING_ENV, envOrDefault("CHANNEL_WELINK_ENV", "prod"))
             .put(BridgeRuntimeAdapterFactory.SETTING_CHANNEL, envOrDefault("CHANNEL_WELINK_CHANNEL", "netlivecowork"))
             .put(BridgeRuntimeAdapterFactory.SETTING_TOOL_VERSION, envOrDefault("CHANNEL_WELINK_TOOL_VERSION", "1.0.0"))
-            .put(BridgeRuntimeAdapterFactory.SETTING_REQUEST_RUN_POLICY, envOrDefault("CHANNEL_WELINK_RUN_POLICY", "reject"))
+            .put(BridgeRuntimeAdapterFactory.SETTING_REQUEST_RUN_POLICY, envOrDefault("CHANNEL_WELINK_RUN_POLICY", "forwardToProvider"))
             .put(BridgeRuntimeAdapterFactory.SETTING_GROUP_CHAT_ENABLED,
-                Boolean.parseBoolean(envOrDefault("CHANNEL_WELINK_GROUP_CHAT_ENABLED", "false")));
+                Boolean.parseBoolean(envOrDefault("CHANNEL_WELINK_GROUP_CHAT_ENABLED", "true")));
         String gatewayUrl = System.getenv("CHANNEL_WELINK_GATEWAY_URL");
         if (gatewayUrl != null && !gatewayUrl.isBlank()) {
             defaults.put(BridgeRuntimeAdapterFactory.SETTING_GATEWAY_URL, gatewayUrl.trim());

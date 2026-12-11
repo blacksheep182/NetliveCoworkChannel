@@ -416,4 +416,77 @@ final class WelinkManagedEntryAndGroupChatTest {
         }
         return null;
     }
+
+    @Test void ownerConfirmedOpenGroupAllowsAnyWeLinkMemberWithoutRosterAndDirectMemberManagementWorks(@TempDir Path dir) {
+        try (var db = Db.file(dir.resolve("welink-open-group.db"))) {
+            L2Schema.apply(db);
+            var clock = Clock.systemUTC();
+            var entries = new EntryRepository(db, clock);
+            var directory = new DirectoryRepository(db, clock);
+            var groups = new WelinkGroupAccess(db, clock, directory);
+            var admission = new AdmissionService(clock, TestModule.settings(), entries, directory, null, null);
+            admission.bindWelinkGroups(groups);
+            var entry = new EntryConfig(TestModule.TENANT, TestModule.WORKSPACE, "entry-open", "WeLink", "bridgeruntime",
+                1, 1, 1, true, Json.obj().put("groupChatEnabled", true), Map.of(), null, "default");
+            entries.save(entry, "assistant");
+            directory.bindIdentity(entry.entryRef(), 1, "USER", "alice", "user-alice");
+
+            // 1. Direct group registration (without /group-bind code) + owner-confirmed OPEN disclosure (audienceRevision=0)
+            var listed = groups.registerGroup(entry, "user-alice", "alice", "im-room-1", "研发协作群");
+            var item = listed.path("groups").get(0);
+            String groupRef = item.path("groupRef").asText();
+            assertEquals("im-room-1", item.path("groupId").asText());
+            assertEquals("研发协作群", item.path("displayName").asText());
+            assertFalse(item.path("disclosureActive").asBoolean());
+
+            groups.confirmDisclosure(entry, groupRef, "user-alice", "sws-local-1", 1, 0L, "OPEN", "核心研发群");
+            assertTrue(groups.canDisclose(entry, "im-room-1"));
+            assertTrue(groups.isOpenGroup(entry, "im-room-1"));
+            var active = groups.list(entry, "user-alice").path("groups").get(0);
+            assertTrue(active.path("ownerConfirmed").asBoolean());
+            assertTrue(active.path("disclosureActive").asBoolean());
+            assertEquals("OPEN", active.path("memberPolicy").asText());
+            assertEquals("核心研发群", active.path("displayName").asText());
+
+            // 2. Unseen group member auto-binds on OPEN group scope, while DM still strictly rejects unbound senders
+            var dmInput = new VerifiedIngress("dm-1", "assistant",
+                new VerifiedIngress.Subject(VerifiedIngress.SubjectKind.USER, "dave"),
+                new VerifiedIngress.ExternalScope("welink-direct", "ses-1"),
+                new VerifiedIngress.ExternalReplyTarget(VerifiedIngress.Audience.PERSONAL, "direct:ses-1", Json.obj()),
+                null, null);
+            assertEquals(ChannelErrorCode.IDENTITY_UNBOUND,
+                assertThrows(ChannelContractException.class, () -> admission.resolve(entry, dmInput)).code());
+
+            var grpInput = new VerifiedIngress("grp-1", "assistant",
+                new VerifiedIngress.Subject(VerifiedIngress.SubjectKind.USER, "dave"),
+                new VerifiedIngress.ExternalScope("welink-group", "im-room-1"),
+                new VerifiedIngress.ExternalReplyTarget(VerifiedIngress.Audience.SHARED, "group:im-room-1",
+                    Json.obj().put("imGroupId", "im-room-1")),
+                null, null);
+            var resolved = admission.resolve(entry, grpInput);
+            assertEquals("user-dave", resolved.identity().callerRef());
+
+            // 3. OPEN group allows SUBMIT & ANSWER for any group member, while APPROVE stays owner/authorized-only
+            assertDoesNotThrow(() -> groups.requireActor(entry, "im-room-1", "dave", "user-dave", WelinkGroupAccess.Action.SUBMIT));
+            assertDoesNotThrow(() -> groups.requireActor(entry, "im-room-1", "dave", "user-dave", WelinkGroupAccess.Action.ANSWER));
+            assertThrows(ChannelContractException.class, () ->
+                groups.requireActor(entry, "im-room-1", "dave", "user-dave", WelinkGroupAccess.Action.APPROVE));
+            assertDoesNotThrow(() -> groups.requireActor(entry, "im-room-1", "alice", "user-alice", WelinkGroupAccess.Action.APPROVE));
+
+            // 4. Direct member add grants approval/whitelist permission without OAuth redirect
+            groups.addMember(entry, groupRef, "user-alice", "dave", "dave", "user-dave", true, true);
+            assertDoesNotThrow(() -> groups.requireActor(entry, "im-room-1", "dave", "user-dave", WelinkGroupAccess.Action.APPROVE));
+
+            // 5. Switching to OWNER_ONLY blocks non-owner members immediately
+            groups.confirmDisclosure(entry, groupRef, "user-alice", "sws-local-1", 2, 0L, "OWNER_ONLY", null);
+            assertThrows(ChannelContractException.class, () ->
+                groups.requireActor(entry, "im-room-1", "dave", "user-dave", WelinkGroupAccess.Action.SUBMIT));
+            assertDoesNotThrow(() -> groups.requireActor(entry, "im-room-1", "alice", "user-alice", WelinkGroupAccess.Action.SUBMIT));
+
+            // 6. Active push target resolves groupId and removeGroup cleans up
+            assertEquals("im-room-1", groups.activeGroupIdForPush(entry, groupRef, "user-alice"));
+            groups.removeGroup(entry, groupRef, "user-alice", 3);
+            assertEquals(0, groups.list(entry, "user-alice").path("groups").size());
+        }
+    }
 }

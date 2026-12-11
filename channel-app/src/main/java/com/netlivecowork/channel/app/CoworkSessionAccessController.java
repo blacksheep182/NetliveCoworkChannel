@@ -404,15 +404,38 @@ final class CoworkSessionAccessController {
         return respond(() -> runtime.l2().welinkGroupWorkspaces(runtime.coworkManager(serviceRef, authorization, proof), serviceRef, entryRef));
     }
 
+    @PostMapping("/group-access/groups")
+    ResponseEntity<ObjectNode> registerWelinkGroup(@PathVariable String serviceRef,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof, @RequestBody JsonNode body) {
+        return respond(() -> {
+            Json.onlyFields(body, "entryRef", "groupId", "displayName");
+            return runtime.l2().registerWelinkGroup(runtime.coworkManager(serviceRef, authorization, proof), serviceRef,
+                Json.optText(body, "entryRef"), Json.text(body, "groupId"), Json.optText(body, "displayName"));
+        });
+    }
+
+    @DeleteMapping("/group-access/groups/{groupRef}")
+    ResponseEntity<ObjectNode> removeWelinkGroup(@PathVariable String serviceRef, @PathVariable String groupRef,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof, @RequestBody JsonNode body) {
+        return respond(() -> {
+            Json.onlyFields(body, "expectedRevision");
+            return runtime.l2().removeWelinkGroup(runtime.coworkManager(serviceRef, authorization, proof), serviceRef,
+                groupRef, Json.reqLong(body, "expectedRevision"));
+        });
+    }
+
     @PostMapping("/group-access/grants")
     ResponseEntity<ObjectNode> confirmWelinkGroupDisclosure(@PathVariable String serviceRef,
             @RequestHeader(value="Authorization",required=false) String authorization,
             @RequestHeader(value="X-Cowork-Delegation",required=false) String proof, @RequestBody JsonNode body) {
         return respond(() -> {
-            Json.onlyFields(body, "groupRef", "workspaceRef", "expectedRevision", "audienceRevision");
+            Json.onlyFields(body, "groupRef", "workspaceRef", "expectedRevision", "audienceRevision", "memberPolicy", "displayName");
+            Long audienceRevision = body.hasNonNull("audienceRevision") ? Json.reqLong(body, "audienceRevision") : 0L;
             return runtime.l2().confirmWelinkGroupDisclosure(runtime.coworkManager(serviceRef, authorization, proof), serviceRef,
                 Json.text(body, "groupRef"), Json.text(body, "workspaceRef"), Json.reqLong(body, "expectedRevision"),
-                Json.reqLong(body, "audienceRevision"));
+                audienceRevision, Json.optText(body, "memberPolicy"), Json.optText(body, "displayName"));
         });
     }
 
@@ -424,6 +447,54 @@ final class CoworkSessionAccessController {
             Json.onlyFields(body, "expectedRevision");
             return runtime.l2().revokeWelinkGroupDisclosure(runtime.coworkManager(serviceRef, authorization, proof), serviceRef,
                 groupRef, Json.reqLong(body, "expectedRevision"));
+        });
+    }
+
+    @PostMapping("/group-access/groups/{groupRef}/members")
+    ResponseEntity<ObjectNode> addWelinkMember(@PathVariable String serviceRef, @PathVariable String groupRef,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof, @RequestBody JsonNode body) {
+        return respond(() -> {
+            Json.onlyFields(body, "account", "subject", "canSubmit", "canApprove");
+            var manager = runtime.coworkManager(serviceRef, authorization, proof);
+            String account = Json.text(body, "account");
+            String subject = Json.optText(body, "subject");
+            String resolvedSubject = (subject == null || subject.isBlank()) ? account : subject;
+            boolean canSubmit = !body.has("canSubmit") || body.path("canSubmit").asBoolean(true);
+            boolean canApprove = body.path("canApprove").asBoolean(false);
+            return runtime.l2().addWelinkMember(manager, serviceRef, groupRef, account, resolvedSubject,
+                runtime.groupInvitationPrincipal(serviceRef, resolvedSubject), canSubmit, canApprove);
+        });
+    }
+
+    @PostMapping("/group-access/groups/{groupRef}/push")
+    ResponseEntity<ObjectNode> pushWelinkGroupMessage(@PathVariable String serviceRef, @PathVariable String groupRef,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof, @RequestBody JsonNode body) {
+        return respond(() -> {
+            Json.onlyFields(body, "content", "atList", "quoteMessageId");
+            var manager = runtime.coworkManager(serviceRef, authorization, proof);
+            var target = runtime.l2().welinkGroupForPush(manager, serviceRef, groupRef);
+            var instance = runtime.l2().connections().instance(target.entryRef());
+            if (!(instance instanceof com.netlivecowork.channel.l1.bridgeruntime.BridgeRuntimeAdapterInstance welink)) {
+                throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "WeLink adapter instance is not active");
+            }
+            String content = Json.text(body, "content");
+            String quoteMessageId = Json.optText(body, "quoteMessageId");
+            List<String> atList = new ArrayList<>();
+            if (body.path("atList").isArray()) {
+                body.path("atList").forEach(n -> {
+                    if (n.isTextual() && !n.asText().isBlank()) atList.add(n.asText());
+                });
+            }
+            JsonNode result = welink.emitGroupProactiveText(target.groupId(), content, atList, quoteMessageId)
+                .toCompletableFuture().join();
+            return Json.obj()
+                .put("status", "accepted")
+                .put("entryRef", target.entryRef())
+                .put("groupId", target.groupId())
+                .put("toolSessionId", result.path("toolSessionId").asText(""))
+                .put("runId", result.path("runId").asText(""));
         });
     }
 

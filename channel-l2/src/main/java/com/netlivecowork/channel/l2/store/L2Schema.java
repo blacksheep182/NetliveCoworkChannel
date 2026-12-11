@@ -270,7 +270,11 @@ public final class L2Schema {
         "CREATE INDEX IF NOT EXISTS idx_l2_admissions_expires ON l2_admissions(expires_at)",
         "CREATE INDEX IF NOT EXISTS idx_l2_reply_rel_flow ON l2_reply_relations(flow_id, operation_ref)",
         "CREATE INDEX IF NOT EXISTS idx_l2_kv_expires ON l2_kv_store(expires_at)",
-        "CREATE INDEX IF NOT EXISTS l2_inbox_mail ON l2_delivery_inbox(mailbox,seq)"
+        "CREATE INDEX IF NOT EXISTS l2_inbox_mail ON l2_delivery_inbox(mailbox,seq)",
+        "CREATE INDEX IF NOT EXISTS idx_l2_welink_group_owner ON l2_welink_groups(entry_ref, account_epoch, owner_ref)",
+        "CREATE INDEX IF NOT EXISTS idx_l2_welink_group_code_expiry ON l2_welink_group_codes(expires_at)",
+        "CREATE INDEX IF NOT EXISTS idx_l2_welink_group_invite_member ON l2_welink_group_invites(group_ref, account)",
+        "CREATE INDEX IF NOT EXISTS idx_l2_welink_group_operation_fifo ON l2_welink_group_operations(target_ref, queue_position)"
     };
 
     public static void apply(Db db) {
@@ -291,16 +295,14 @@ public final class L2Schema {
         db.ddl(INDEXES);
         migrateLegacy(db);
         rotateManagedRelayV2(db);
-        db.ddl("CREATE INDEX IF NOT EXISTS idx_l2_welink_group_owner ON l2_welink_groups(entry_ref, account_epoch, owner_ref)",
-            "CREATE INDEX IF NOT EXISTS idx_l2_welink_group_code_expiry ON l2_welink_group_codes(expires_at)",
-            "CREATE INDEX IF NOT EXISTS idx_l2_welink_group_invite_member ON l2_welink_group_invites(group_ref, account)",
-            "CREATE INDEX IF NOT EXISTS idx_l2_welink_group_operation_fifo ON l2_welink_group_operations(target_ref,queue_position)");
         if (db.userVersion() < 4) {
             db.setUserVersion(4);
         }
     }
 
     private static void ensureColumns(Db db) {
+        ensureColumn(db, "l2_welink_groups", "member_policy", "TEXT NOT NULL DEFAULT 'WHITELIST'");
+        ensureColumn(db, "l2_welink_groups", "display_name", "TEXT");
         ensureColumn(db, "l2_welink_group_operations", "dispatch_started", "INTEGER NOT NULL DEFAULT 1");
         ensureColumn(db, "l2_outbox", "handover", "TEXT");
         ensureColumn(db, "l2_targets", "resource_epoch", "INTEGER NOT NULL DEFAULT 0");
