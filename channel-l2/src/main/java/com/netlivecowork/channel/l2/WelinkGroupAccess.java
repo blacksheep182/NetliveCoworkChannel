@@ -107,32 +107,124 @@ final class WelinkGroupAccess {
         });
     }
 
+    enum MemberPolicy {
+        OWNER_ONLY, OPEN, WHITELIST;
+
+        static MemberPolicy parse(String raw, MemberPolicy fallback) {
+            if (raw == null || raw.isBlank()) return fallback;
+            return switch (raw.trim().toUpperCase(java.util.Locale.ROOT)) {
+                case "OWNER_ONLY" -> OWNER_ONLY;
+                case "OPEN", "ALL_MEMBERS" -> OPEN;
+                case "WHITELIST" -> WHITELIST;
+                default -> throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                    "Unsupported WeLink group memberPolicy: " + raw);
+            };
+        }
+    }
+
+    ObjectNode registerGroup(EntryConfig entry, String owner, String account, String groupId, String displayName) {
+        requireEnabled(entry);
+        requireIdentity(entry, account, owner);
+        if (!validAccount(groupId)) {
+            throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Invalid WeLink groupId");
+        }
+        String cleanName = sanitizeDisplayName(displayName);
+        String ref = groupRef(entry, groupId.trim());
+        db.tx(c -> {
+            db.update("""
+                INSERT INTO l2_welink_groups(group_ref,tenant_ref,workspace_ref,entry_ref,account_epoch,platform_group_id,
+                  owner_ref,owner_account,revision,member_policy,display_name)
+                VALUES(?,?,?,?,?,?,?,?,1,'OPEN',?) ON CONFLICT(group_ref) DO NOTHING
+                """, ref, entry.tenantRef(), entry.workspaceRef(), entry.entryRef(), entry.accountBindingEpoch(),
+                groupId.trim(), owner, account, cleanName);
+            if (!account.equals(requireOwner(entry, ref, owner))) {
+                throw denied("The WeLink group is bound to a different owner account");
+            }
+            if (cleanName != null) {
+                db.update("UPDATE l2_welink_groups SET display_name=? WHERE group_ref=?", cleanName, ref);
+            }
+            return null;
+        });
+        return list(entry, owner);
+    }
+
+    void removeGroup(EntryConfig entry, String ref, String owner, long revision) {
+        String platformGroup = db.queryOne("""
+            SELECT platform_group_id FROM l2_welink_groups
+            WHERE group_ref=? AND entry_ref=? AND account_epoch=? AND owner_ref=?
+            """, rs -> rs.getString(1), ref, entry.entryRef(), entry.accountBindingEpoch(), owner);
+        if (platformGroup == null) throw denied("The WeLink group is unavailable to this holder");
+        db.tx(c -> {
+            int deleted = db.update("DELETE FROM l2_welink_groups WHERE group_ref=? AND revision=?", ref, revision);
+            if (deleted != 1) {
+                throw new ChannelContractException(ChannelErrorCode.GRANT_REVISION_CONFLICT, "The WeLink group configuration changed");
+            }
+            db.update("DELETE FROM l2_welink_group_audiences WHERE group_ref=?", ref);
+            db.update("DELETE FROM l2_welink_group_invites WHERE group_ref=?", ref);
+            db.update("DELETE FROM l2_welink_group_members WHERE group_ref=?", ref);
+            db.update("DELETE FROM l2_welink_group_session_changes WHERE group_ref=?", ref);
+            return null;
+        });
+    }
+
+    String activeGroupIdForPush(EntryConfig entry, String ref, String owner) {
+        requireEnabled(entry);
+        requireOwner(entry, ref, owner);
+        String platformGroup = db.queryOne("""
+            SELECT platform_group_id FROM l2_welink_groups WHERE group_ref=? AND entry_ref=? AND account_epoch=? AND owner_ref=?
+            """, rs -> rs.getString(1), ref, entry.entryRef(), entry.accountBindingEpoch(), owner);
+        if (platformGroup == null || !canDisclose(entry, platformGroup)) {
+            throw denied("WeLink group disclosure is not active");
+        }
+        return platformGroup;
+    }
+
+    boolean isOpenGroup(EntryConfig entry, String groupId) {
+        var access = disclosure(entry, groupId);
+        return access != null && access.memberPolicy() == MemberPolicy.OPEN;
+    }
+
     ObjectNode list(EntryConfig entry, String owner) {
-        ObjectNode result = Json.obj().put("entryRef", entry.entryRef());
+        ObjectNode result = Json.obj().put("entryRef", entry.entryRef())
+            .put("groupChatEnabled", enabled(entry));
         var items = result.putArray("groups");
         db.query("""
             SELECT g.group_ref,g.platform_group_id,g.session_workspace_ref,g.revision,g.disclosed_audience_revision,
-              a.revision AS audience_revision,a.accounts,a.valid_until,a.conflicted
+              g.member_policy,g.display_name,a.revision AS audience_revision,a.accounts,a.valid_until,a.conflicted
             FROM l2_welink_groups g LEFT JOIN l2_welink_group_audiences a ON a.group_ref=g.group_ref
             WHERE g.entry_ref=? AND g.account_epoch=? AND g.owner_ref=? ORDER BY g.platform_group_id
             """, rs -> {
                 var item = Json.obj().put("groupRef", rs.getString("group_ref"))
                     .put("groupId", rs.getString("platform_group_id")).put("revision", rs.getLong("revision"))
-                    .put("workspaceRef", rs.getString("session_workspace_ref"));
+                    .put("workspaceRef", rs.getString("session_workspace_ref"))
+                    .put("memberPolicy", MemberPolicy.parse(rs.getString("member_policy"), MemberPolicy.WHITELIST).name());
+                String displayName = rs.getString("display_name");
+                if (displayName != null && !displayName.isBlank()) {
+                    item.put("displayName", displayName);
+                }
                 var binding = directory.binding(entry.tenantRef(), entry.workspaceRef(),
                     AdmissionService.externalScopeRef(entry, SCOPE, rs.getString("platform_group_id"), ""));
                 item.put("selectionRevision", binding == null ? 0 : binding.revision());
                 if (binding != null) item.put("currentTargetRef", binding.targetRef());
                 var members = item.putArray("members");
                 db.query("""
-                    SELECT account,revision,can_submit,can_approve FROM l2_welink_group_members WHERE group_ref=? ORDER BY account
-                    """, member -> Json.obj().put("account", member.getString(1)).put("revision", member.getLong(2))
-                        .put("canSubmit", member.getBoolean(3)).put("canApprove", member.getBoolean(4)),
-                    rs.getString("group_ref")).forEach(members::add);
+                    SELECT account,revision,can_submit,can_approve,w3_subject FROM l2_welink_group_members WHERE group_ref=? ORDER BY account
+                    """, member -> {
+                        var node = Json.obj().put("account", member.getString(1)).put("revision", member.getLong(2))
+                            .put("canSubmit", member.getBoolean(3)).put("canApprove", member.getBoolean(4));
+                        String w3 = member.getString(5);
+                        if (w3 != null && !w3.isBlank()) node.put("w3Subject", w3);
+                        return node;
+                    }, rs.getString("group_ref")).forEach(members::add);
                 long observed = rs.getLong("audience_revision");
                 boolean current = observed > 0 && !rs.getBoolean("conflicted") && rs.getLong("valid_until") > clock.millis();
+                Object disclosedObj = rs.getObject("disclosed_audience_revision");
+                long disclosedRev = disclosedObj == null ? -1L : rs.getLong("disclosed_audience_revision");
+                boolean ownerConfirmed = disclosedObj != null && disclosedRev == 0L
+                    && rs.getString("session_workspace_ref") != null;
                 item.put("audienceVerified", current);
-                item.put("disclosureActive", enabled(entry) && current && observed == rs.getLong("disclosed_audience_revision"));
+                item.put("ownerConfirmed", ownerConfirmed);
+                item.put("disclosureActive", enabled(entry) && (ownerConfirmed || (current && observed == disclosedRev)));
                 if (current) {
                     item.put("audienceRevision", observed);
                     item.set("accounts", Json.read(rs.getString("accounts")));
@@ -143,18 +235,47 @@ final class WelinkGroupAccess {
     }
 
     void confirmDisclosure(EntryConfig entry, String ref, String owner, String workspace, long revision, long audienceRevision) {
+        confirmDisclosure(entry, ref, owner, workspace, revision, audienceRevision, null, null);
+    }
+
+    void confirmDisclosure(EntryConfig entry, String ref, String owner, String workspace, long revision,
+                           Long audienceRevision, String memberPolicy, String displayName) {
         requireEnabled(entry);
+        long targetAudienceRev = audienceRevision == null ? 0L : audienceRevision;
+        if (targetAudienceRev < 0) {
+            throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Invalid audienceRevision");
+        }
+        String cleanName = sanitizeDisplayName(displayName);
         db.tx(c -> {
             String ownerAccount = requireOwner(entry, ref, owner);
             requireIdentity(entry, ownerAccount, owner);
-            Audience audience = currentAudience(ref);
-            if (audience == null || audience.revision() != audienceRevision || !audience.contains(ownerAccount)) {
-                throw denied("The WeLink group audience is unavailable or changed");
+            String existingPolicyRaw = db.queryOne("SELECT member_policy FROM l2_welink_groups WHERE group_ref=?",
+                rs -> rs.getString(1), ref);
+            MemberPolicy defaultPolicy = targetAudienceRev == 0L
+                ? MemberPolicy.parse(existingPolicyRaw, MemberPolicy.OPEN)
+                : MemberPolicy.parse(existingPolicyRaw, MemberPolicy.WHITELIST);
+            MemberPolicy resolvedPolicy = MemberPolicy.parse(memberPolicy, defaultPolicy);
+            if (targetAudienceRev > 0L) {
+                Audience audience = currentAudience(ref);
+                if (audience == null || audience.revision() != targetAudienceRev || !audience.contains(ownerAccount)) {
+                    throw denied("The WeLink group audience is unavailable or changed");
+                }
             }
-            if (db.update("""
-                UPDATE l2_welink_groups SET session_workspace_ref=?,disclosed_audience_revision=?,revision=revision+1
-                WHERE group_ref=? AND revision=?
-                """, workspace, audienceRevision, ref, revision) != 1) {
+            int updated;
+            if (cleanName != null) {
+                updated = db.update("""
+                    UPDATE l2_welink_groups SET session_workspace_ref=?,disclosed_audience_revision=?,
+                      member_policy=?,display_name=?,revision=revision+1
+                    WHERE group_ref=? AND revision=?
+                    """, workspace, targetAudienceRev, resolvedPolicy.name(), cleanName, ref, revision);
+            } else {
+                updated = db.update("""
+                    UPDATE l2_welink_groups SET session_workspace_ref=?,disclosed_audience_revision=?,
+                      member_policy=?,revision=revision+1
+                    WHERE group_ref=? AND revision=?
+                    """, workspace, targetAudienceRev, resolvedPolicy.name(), ref, revision);
+            }
+            if (updated != 1) {
                 throw new ChannelContractException(ChannelErrorCode.GRANT_REVISION_CONFLICT, "The WeLink group configuration changed");
             }
             return null;
@@ -359,6 +480,28 @@ final class WelinkGroupAccess {
         });
     }
 
+    ObjectNode addMember(EntryConfig entry, String ref, String owner, String account, String subject,
+                         String principal, boolean submit, boolean approve) {
+        requireEnabled(entry);
+        String ownerAccount = requireOwner(entry, ref, owner);
+        String resolvedSubject = (subject == null || subject.isBlank()) ? account : subject;
+        if (!validAccount(account) || !validAccount(resolvedSubject) || principal == null || owner.equals(principal)
+            || account.equals(ownerAccount) || (!submit && !approve)) {
+            throw denied("Invalid WeLink group member");
+        }
+        db.tx(c -> {
+            directory.bindIdentityIfUnclaimed(entry.entryRef(), entry.accountBindingEpoch(), "USER", account, principal);
+            db.update("""
+                INSERT INTO l2_welink_group_members(group_ref,account,principal_ref,revision,can_submit,can_approve,w3_subject)
+                VALUES(?,?,?,1,?,?,?) ON CONFLICT(group_ref,account) DO UPDATE SET principal_ref=excluded.principal_ref,
+                  revision=l2_welink_group_members.revision+1,can_submit=excluded.can_submit,can_approve=excluded.can_approve,
+                  w3_subject=excluded.w3_subject
+                """, ref, account, principal, submit ? 1 : 0, approve ? 1 : 0, resolvedSubject);
+            return null;
+        });
+        return list(entry, owner);
+    }
+
     void revokeMember(EntryConfig entry, String ref, String owner, String account) {
         requireOwner(entry, ref, owner);
         db.tx(c -> {
@@ -384,15 +527,35 @@ final class WelinkGroupAccess {
 
     private record Actor(String subject, long revision, boolean allowed) {}
 
+    private static String sanitizeDisplayName(String value) {
+        if (value == null) return null;
+        String trimmed = value.trim();
+        if (trimmed.isEmpty()) return null;
+        return trimmed.length() > 120 ? trimmed.substring(0, 120) : trimmed;
+    }
+
     private Actor actor(Disclosure access, String account, String principal, Action action) {
-        if (access == null || !access.audience().contains(account)) throw denied("The WeLink group access is unavailable");
+        if (access == null) throw denied("The WeLink group access is unavailable");
+        if (access.audience() != null && !access.audience().contains(account)) {
+            throw denied("The WeLink group access is unavailable");
+        }
         if (access.owner().equals(principal) && access.ownerAccount().equals(account)) return new Actor(account, 0, true);
+        if (access.memberPolicy() == MemberPolicy.OWNER_ONLY) {
+            throw denied("This WeLink group only accepts messages from the group owner");
+        }
         var role = db.queryOne("""
             SELECT can_submit,can_approve,revision,w3_subject FROM l2_welink_group_members WHERE group_ref=? AND account=? AND principal_ref=?
             """, rs -> new Actor(rs.getString(4), rs.getLong(3), rs.getBoolean(action == Action.APPROVE ? 2 : 1)),
             access.ref(), account, principal);
-        if (role == null || !role.allowed() || !validAccount(role.subject())) throw denied("The WeLink member is not authorized for this action");
-        return role;
+        if (role != null && role.allowed() && validAccount(role.subject())) {
+            return role;
+        }
+        if (access.memberPolicy() == MemberPolicy.OPEN && action != Action.APPROVE && validAccount(account)) {
+            // Pragmatic 1111/ open-group mode: any verified WeLink sender in a bound group may submit/answer;
+            // tool approval remains restricted to the owner or explicitly authorized approvers.
+            return new Actor(account, 0, true);
+        }
+        throw denied("The WeLink member is not authorized for this action");
     }
 
     private static String wireAction(Action action) {
@@ -452,14 +615,14 @@ final class WelinkGroupAccess {
     boolean current(GroupOperation operation) {
         var execution = operation.execution();
         var access = db.queryOne("""
-            SELECT g.owner_ref,g.owner_account,g.revision,a.revision,a.accounts FROM l2_welink_groups g
-            JOIN l2_welink_group_audiences a ON a.group_ref=g.group_ref AND a.revision=g.disclosed_audience_revision
+            SELECT g.owner_ref,g.owner_account,g.revision,g.disclosed_audience_revision,g.member_policy,
+              a.revision,a.accounts,a.conflicted,a.valid_until
+            FROM l2_welink_groups g
+            LEFT JOIN l2_welink_group_audiences a ON a.group_ref=g.group_ref AND a.revision=g.disclosed_audience_revision
             JOIN l2_entries e ON e.entry_ref=g.entry_ref AND e.account_binding_epoch=g.account_epoch AND e.enabled=1
             JOIN l2_welink_group_sessions s ON s.group_ref=g.group_ref AND s.target_ref=?
-            WHERE g.group_ref=? AND g.revision=? AND g.session_workspace_ref IS NOT NULL AND a.conflicted=0 AND a.valid_until>?
-            """, rs -> new Disclosure(execution.groupRef(), rs.getString(1), rs.getString(2), rs.getLong(3),
-            new Audience(rs.getLong(4), Json.read(rs.getString(5)))), operation.target(), execution.groupRef(),
-            execution.revision(), clock.millis());
+            WHERE g.group_ref=? AND g.revision=? AND g.session_workspace_ref IS NOT NULL AND g.disclosed_audience_revision IS NOT NULL
+            """, rs -> toDisclosure(execution.groupRef(), rs), operation.target(), execution.groupRef(), execution.revision());
         try {
             var actor = actor(access, operation.account(), operation.principal(), operation.action());
             return actor.revision() == operation.memberRevision() && execution.subject().equals(actor.subject());
@@ -489,14 +652,33 @@ final class WelinkGroupAccess {
         if (!enabled(entry) || groupId == null || groupId.isBlank()) return null;
         String ref = groupRef(entry, groupId);
         return db.queryOne("""
-            SELECT g.owner_ref,g.owner_account,g.revision,a.revision,a.accounts FROM l2_welink_groups g
-            JOIN l2_welink_group_audiences a ON a.group_ref=g.group_ref AND a.revision=g.disclosed_audience_revision
-            WHERE g.group_ref=? AND g.session_workspace_ref IS NOT NULL AND a.conflicted=0 AND a.valid_until>?
-            """, rs -> new Disclosure(ref, rs.getString(1), rs.getString(2), rs.getLong(3),
-            new Audience(rs.getLong(4), Json.read(rs.getString(5)))), ref, clock.millis());
+            SELECT g.owner_ref,g.owner_account,g.revision,g.disclosed_audience_revision,g.member_policy,
+              a.revision,a.accounts,a.conflicted,a.valid_until
+            FROM l2_welink_groups g
+            LEFT JOIN l2_welink_group_audiences a ON a.group_ref=g.group_ref AND a.revision=g.disclosed_audience_revision
+            WHERE g.group_ref=? AND g.session_workspace_ref IS NOT NULL AND g.disclosed_audience_revision IS NOT NULL
+            """, rs -> toDisclosure(ref, rs), ref);
     }
 
-    private record Disclosure(String ref, String owner, String ownerAccount, long revision, Audience audience) {}
+    private Disclosure toDisclosure(String ref, java.sql.ResultSet rs) throws java.sql.SQLException {
+        long disclosedRev = rs.getLong(4);
+        MemberPolicy policy = MemberPolicy.parse(rs.getString(5), MemberPolicy.WHITELIST);
+        if (disclosedRev == 0L) {
+            return new Disclosure(ref, rs.getString(1), rs.getString(2), rs.getLong(3), policy, null);
+        }
+        long audienceRev = rs.getLong(6);
+        String accounts = rs.getString(7);
+        boolean conflicted = rs.getBoolean(8);
+        long validUntil = rs.getLong(9);
+        if (audienceRev <= 0 || accounts == null || conflicted || validUntil <= clock.millis()) {
+            return null;
+        }
+        return new Disclosure(ref, rs.getString(1), rs.getString(2), rs.getLong(3), policy,
+            new Audience(audienceRev, Json.read(accounts)));
+    }
+
+    private record Disclosure(String ref, String owner, String ownerAccount, long revision,
+                              MemberPolicy memberPolicy, Audience audience) {}
 
     private record Audience(long revision, com.fasterxml.jackson.databind.JsonNode accounts) {
         boolean contains(String account) {

@@ -919,4 +919,87 @@ final class BridgeRuntimeAdapterTest {
         assertEquals("alice", ingressRef.get().externalSubject().key());
         assertNull(sharedHost.protocolState().get("welink-card-" + questionId).toCompletableFuture().join());
     }
+
+    @Test
+    void groupBindAcceptsLeadingMentionAndBusinessSessionIdFallbackAndGroupProactivePush() throws Exception {
+        AdapterInstanceConfig cfg = new AdapterInstanceConfig("t", "w", "welink-grp", 1, 1L, 1L, "welink:grp",
+            Json.obj().put("env", "prod").put("channel", "NetLIVE Cowork")
+                .put("groupChatEnabled", true)
+                .put("groupIncludeChatHistory", true), List.of());
+        FakeTransport transport = new FakeTransport();
+        AtomicReference<String> boundGroup = new AtomicReference<>();
+        AtomicReference<String> boundCode = new AtomicReference<>();
+        AtomicReference<IngressRequest> submittedReq = new AtomicReference<>();
+        AdapterHost baseHost = stubHost(new AtomicReference<>(), submittedReq,
+            new AtomicReference<>("{\"ak\":\"a\",\"sk\":\"s\",\"assistantAccount\":\"pa_bot\"}"),
+            new AtomicReference<>(),
+            request -> CompletableFuture.completedFuture(new ChannelResponse.Accepted(request.requestId(), "op-grp-1", "task-1")));
+        AdapterHost host = new AdapterHost(
+            new IngressPort() {
+                @Override public CompletionStage<IngressResolution> resolve(VerifiedIngress ingress) {
+                    return baseHost.ingress().resolve(ingress);
+                }
+                @Override public CompletionStage<ChannelResponse> submit(String admissionRef, IngressRequest request) {
+                    return baseHost.ingress().submit(admissionRef, request);
+                }
+                @Override public CompletionStage<ChannelResponse> lookup(String admissionRef, String requestId) {
+                    return baseHost.ingress().lookup(admissionRef, requestId);
+                }
+                @Override public CompletionStage<ChannelOperation> resolveAction(String admissionRef, String actionRef) {
+                    return baseHost.ingress().resolveAction(admissionRef, actionRef);
+                }
+                @Override public CompletionStage<Void> connectWeLinkGroup(String groupId, String account, String code) {
+                    boundGroup.set(groupId);
+                    boundCode.set(code);
+                    return CompletableFuture.completedFuture(null);
+                }
+            },
+            baseHost.events(), baseHost.secrets(), baseHost.protocolState(), baseHost.destinations(),
+            baseHost.files(), baseHost.dispositions(), baseHost.inbox()
+        );
+        BridgeRuntimeAdapterInstance instance = new BridgeRuntimeAdapterInstance(cfg, host, ignored -> transport);
+        instance.activate().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        // 1. @CoWork助手\u2005/group-bind <code> with platformExtParam.businessSessionId fallback (no imGroupId)
+        ObjectNode bindMsg = Json.obj().put("runId", "run-bind").put("toolSessionId", "ses-g1")
+            .put("text", "@CoWork助手\u2005/group-bind abc12345678901234567");
+        ObjectNode bindExt = bindMsg.putObject("extParameters");
+        bindExt.putObject("platformExtParam").put("businessSessionDomain", "im")
+            .put("businessSessionType", "group").put("businessSessionId", "grp-fallback-1");
+        ObjectNode bindBiz = bindExt.putObject("businessExtParam").put("businessMessageId", "m-bind-1");
+        bindBiz.putArray("atList").add("pa_bot");
+        bindMsg.putObject("context").put("sendUserAccount", "alice"); // assistantAccount omitted -> falls back to cachedCredentials
+        JsonNode bindRes = instance.handleProviderRequest("provider.runMessage", bindMsg);
+        assertEquals("completed", bindRes.path("immediateEnd").path("outcome").asText());
+        assertEquals("grp-fallback-1", boundGroup.get());
+        assertEquals("abc12345678901234567", boundCode.get());
+
+        // 2. Opt-in groupIncludeChatHistory enriches prompt with ChatHistoryItem[]
+        ObjectNode chatMsg = Json.obj().put("runId", "run-hist").put("toolSessionId", "ses-g1").put("text", "总结一下");
+        ObjectNode chatExt = chatMsg.putObject("extParameters");
+        chatExt.putObject("platformExtParam").put("businessSessionDomain", "im")
+            .put("businessSessionType", "group").put("businessSessionId", "grp-fallback-1");
+        ObjectNode chatBiz = chatExt.putObject("businessExtParam").put("businessMessageId", "m-chat-1");
+        chatBiz.putArray("atList").add("pa_bot");
+        chatBiz.putArray("chatHistory").addObject().put("senderAccount", "bob").put("senderName", "Bob").put("content", "方案A已就绪");
+        chatMsg.putObject("context").put("assistantAccount", "pa_bot").put("sendUserAccount", "bob");
+        instance.handleProviderRequest("provider.runMessage", chatMsg);
+        var submitted = (ChannelOperation.InputSubmit) submittedReq.get().operation();
+        String text = ((ContentPart.Text) submitted.content().getFirst()).text();
+        assertTrue(text.contains("Bob: 方案A已就绪"), text);
+        assertTrue(text.contains("总结一下"), text);
+
+        // 3. Authorized group proactive push emits outbound.emit with businessPush.businessType=group
+        JsonNode pushed = instance.emitGroupProactiveText("grp-fallback-1", "构建已通过", List.of("bob"), "m-chat-1")
+            .toCompletableFuture().get(5, TimeUnit.SECONDS);
+        assertFalse(pushed.path("runId").asText().isBlank());
+        ObjectNode outboundCall = transport.calls.stream()
+            .filter(e -> "outbound.emit".equals(e.getKey()))
+            .map(Map.Entry::getValue)
+            .findFirst().orElseThrow();
+        assertEquals("group", outboundCall.path("businessPush").path("businessType").asText());
+        assertEquals("grp-fallback-1", outboundCall.path("businessPush").path("businessId").asText());
+        assertEquals("m-chat-1", outboundCall.path("facts").get(1).path("extParameters").path("businessExtParam").path("quoteMessageId").asText());
+        assertEquals("bob", outboundCall.path("facts").get(1).path("extParameters").path("businessExtParam").path("atList").get(0).asText());
+    }
 }

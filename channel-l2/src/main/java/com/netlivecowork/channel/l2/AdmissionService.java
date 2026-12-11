@@ -32,6 +32,7 @@ public final class AdmissionService {
     private final DirectoryRepository directory;
     private final RequestRepository requests;
     private final SubmitService submitService;
+    private WelinkGroupAccess welinkGroups;
 
     public AdmissionService(Clock clock, L2Settings settings, EntryRepository entries,
                             DirectoryRepository directory, RequestRepository requests,
@@ -42,6 +43,10 @@ public final class AdmissionService {
         this.directory = directory;
         this.requests = requests;
         this.submitService = submitService;
+    }
+
+    void bindWelinkGroups(WelinkGroupAccess welinkGroups) {
+        this.welinkGroups = welinkGroups;
     }
 
     public IngressResolution resolve(EntryConfig entry, VerifiedIngress input) {
@@ -57,10 +62,25 @@ public final class AdmissionService {
         long bindingRevision;
         if (binding == null) {
             if ("bridgeruntime".equals(entry.adapterType())) {
-                throw new ChannelContractException(ChannelErrorCode.IDENTITY_UNBOUND, "WeLink sender is not bound to a Channel caller");
-            }
-            boolean jwtEntry = "jwt".equalsIgnoreCase(entry.settings().path("authMode").asText(""));
-            if (jwtEntry) {
+                boolean openGroupSender = welinkGroups != null
+                    && input.externalScope() != null
+                    && WelinkGroupAccess.SCOPE.equals(input.externalScope().namespace())
+                    && input.externalReplyTarget() != null
+                    && input.externalReplyTarget().audience() == VerifiedIngress.Audience.SHARED
+                    && welinkGroups.isOpenGroup(entry, input.externalScope().key());
+                if (openGroupSender) {
+                    String subjectKey = input.externalSubject().key().trim();
+                    callerRef = "user-" + subjectKey;
+                    directory.bindIdentityIfUnclaimed(entry.entryRef(), entry.accountBindingEpoch(),
+                        input.externalSubject().kind().name(), subjectKey, callerRef);
+                    var bound = directory.identity(entry.entryRef(), entry.accountBindingEpoch(),
+                        input.externalSubject().kind().name(), subjectKey);
+                    callerRef = bound != null ? bound.callerRef() : callerRef;
+                    bindingRevision = bound != null ? bound.revision() : 1L;
+                } else {
+                    throw new ChannelContractException(ChannelErrorCode.IDENTITY_UNBOUND, "WeLink sender is not bound to a Channel caller");
+                }
+            } else if ("jwt".equalsIgnoreCase(entry.settings().path("authMode").asText(""))) {
                 callerRef = "user-" + input.externalSubject().key();
                 directory.bindIdentity(entry.entryRef(), entry.accountBindingEpoch(),
                     input.externalSubject().kind().name(), input.externalSubject().key(), callerRef);

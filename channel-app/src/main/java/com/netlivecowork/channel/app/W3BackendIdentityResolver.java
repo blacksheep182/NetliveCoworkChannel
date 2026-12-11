@@ -128,8 +128,10 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
             .map(ChannelProperties.Principal::principalRef).findFirst().orElse(null);
         if (mapped != null) return mapped;
         // Dynamic W3 identity mapping: when no static principals whitelist is configured,
-        // verified W3 desktop sessions map directly to user-<uid>.
-        if (service.principals().isEmpty() && "w3-desktop-session".equals(service.adapterId())
+        // or for an auto-enrolled desktop service (which registers only the owner principal),
+        // verified W3 subjects map directly to user-<uid> (required for WeLink group members).
+        if ((service.principals().isEmpty() || dynamicServices.containsKey(serviceRef))
+                && "w3-desktop-session".equals(service.adapterId())
                 && "w3".equals(issuer) && text(subject)) {
             return "user-" + subject.trim();
         }
