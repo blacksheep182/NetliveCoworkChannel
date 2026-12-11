@@ -499,12 +499,59 @@ public final class L2Module implements AutoCloseable {
         return managedEntries.lookupSelection(serviceRef, manager.principalRef(), kind, requestId);
     }
 
+    public java.util.List<String> syncAllManagedEntries(
+            com.netlivecowork.channel.contract.SessionAccess.Manager manager, String serviceRef,
+            String requestId, java.util.List<String> sessionIds, java.util.List<String> workspaceRefs,
+            java.util.Map<String, Long> channelGenerations) {
+        requireManager(manager);
+        return managedEntries.syncAllEntriesSelection(serviceRef, manager.principalRef(), requestId,
+            sessionIds, workspaceRefs, channelGenerations);
+    }
+
     public com.fasterxml.jackson.databind.node.ObjectNode connectManagedEntry(
             com.netlivecowork.channel.contract.SessionAccess.Manager manager, String serviceRef, String kind) {
         requireManager(manager);
-        return managedEntries.connectScoped(serviceRef, manager.principalRef(), kind,
+        var connected = managedEntries.connectScoped(serviceRef, manager.principalRef(), kind,
             (storedServiceRef, entryRef, permissionRef, entryKind, relayDigest) ->
                 registerHostEntry(manager, storedServiceRef, entryRef, permissionRef, entryKind, relayDigest));
+        seedNewlyConnectedEntryIfEmpty(manager, serviceRef, kind);
+        return connected;
+    }
+
+    private void seedNewlyConnectedEntryIfEmpty(
+            com.netlivecowork.channel.contract.SessionAccess.Manager manager, String serviceRef, String kind) {
+        try {
+            var current = managedEntries.selection(serviceRef, manager.principalRef(), kind);
+            if (!current.path("sessionIds").isEmpty() || !current.path("workspaceRefs").isEmpty()) return;
+            var view = hostEntrySessions(manager);
+            java.util.List<String> sessions = new java.util.ArrayList<>();
+            java.util.Map<String, Long> gens = new java.util.HashMap<>();
+            java.util.Set<String> wsRefs = new java.util.LinkedHashSet<>();
+            java.util.List<com.netlivecowork.channel.contract.SessionWorkspace> creatable = hostEntryWorkspaces(manager, null)
+                .stream().filter(com.netlivecowork.channel.contract.SessionWorkspace::canCreate).toList();
+            java.util.Set<String> validWs = new java.util.HashSet<>();
+            for (var ws : creatable) validWs.add(ws.sessionWorkspaceRef());
+            for (var item : view.items()) {
+                if (!item.selected() || groupSession(item.targetRef())) continue;
+                sessions.add(item.targetRef());
+                gens.put(item.targetRef(), personalAccessGeneration(manager, item.targetRef(), false));
+                if (item.workspaceRef() != null && validWs.contains(item.workspaceRef())) {
+                    wsRefs.add(item.workspaceRef());
+                } else {
+                    for (var ws : creatable) {
+                        if (ws.label().equals(item.workspaceLabel()) && ws.location().equals(item.location())) {
+                            wsRefs.add(ws.sessionWorkspaceRef());
+                        }
+                    }
+                }
+            }
+            if (sessions.isEmpty() && wsRefs.isEmpty()) return;
+            String reqId = "autoseed-" + com.netlivecowork.channel.infra.Ids.random(16);
+            managedEntries.saveSelection(serviceRef, manager.principalRef(), kind, reqId,
+                current.path("revision").asLong(0), sessions, new java.util.ArrayList<>(wsRefs), gens);
+        } catch (RuntimeException ignored) {
+            // Best-effort auto-seed on connect must never block connecting an entry.
+        }
     }
 
     public com.fasterxml.jackson.databind.node.ObjectNode welinkEntryAuth(

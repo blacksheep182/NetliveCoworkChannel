@@ -139,23 +139,63 @@ final class CoworkSessionAccessController {
             @RequestHeader(value="X-Cowork-User-Jwt",required=false)String userJwt,
             @RequestBody JsonNode body) {
         return respond(()->{
-            Json.onlyFields(body,"requestId","expectedRevision","targetRefs","workspaceRefs");
+            Json.onlyFields(body,"requestId","expectedRevision","targetRefs","workspaceRefs","syncAllEntries");
             if(!body.path("expectedRevision").isIntegralNumber() || !body.path("expectedRevision").canConvertToLong() || !body.path("targetRefs").isArray())throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,"Current revision and exact selection are required");
             var refs=new ArrayList<String>();for(var ref:body.path("targetRefs")) {
                 if(!ref.isTextual())throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,"Logical session references must be strings");refs.add(ref.asText());
             }
+            boolean syncAll = body.path("syncAllEntries").asBoolean(false);
+            String requestId = Json.text(body,"requestId");
+            long expectedRev = body.path("expectedRevision").asLong();
             var manager=manager(serviceRef,authorization,proof,userJwt);
+            List<String> explicitWorkspaces = null;
             if(body.has("workspaceRefs")) {
                 if(!body.path("workspaceRefs").isArray())throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,"Workspace selections must be an array");
-                var workspaceRefs=new ArrayList<String>();
+                explicitWorkspaces = new ArrayList<>();
                 for(var ref:body.path("workspaceRefs")) {
                     if(!ref.isTextual())throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,"Workspace references must be strings");
-                    workspaceRefs.add(ref.asText());
+                    explicitWorkspaces.add(ref.asText());
                 }
-                return saved(runtime.l2().saveSessionAccess(manager,new SessionAccess.Save(Json.text(body,"requestId"),
-                    body.path("expectedRevision").asLong(),refs,workspaceRefs),null));
             }
-            return saved(runtime.l2().saveSessionAccess(manager,new SessionAccess.Save(Json.text(body,"requestId"),body.path("expectedRevision").asLong(),refs)));
+            SessionAccess.Saved result = explicitWorkspaces != null
+                ? runtime.l2().saveSessionAccess(manager, new SessionAccess.Save(requestId, expectedRev, refs, explicitWorkspaces), null)
+                : runtime.l2().saveSessionAccess(manager, new SessionAccess.Save(requestId, expectedRev, refs));
+            ObjectNode out = saved(result);
+            if (syncAll) {
+                var sessionView = runtime.l2().hostEntrySessions(manager);
+                var creatable = runtime.l2().hostEntryWorkspaces(manager, null).stream()
+                    .filter(SessionWorkspace::canCreate).toList();
+                Set<String> validWs = new HashSet<>();
+                for (var ws : creatable) validWs.add(ws.sessionWorkspaceRef());
+                Set<String> selectedSet = new HashSet<>(result.targetRefs());
+                LinkedHashSet<String> autoWorkspaces = new LinkedHashSet<>();
+                if (explicitWorkspaces != null) {
+                    for (String ws : explicitWorkspaces) {
+                        if (validWs.contains(ws)) autoWorkspaces.add(ws);
+                    }
+                }
+                Map<String, Long> gens = new HashMap<>();
+                List<String> entrySessions = new ArrayList<>();
+                for (var item : sessionView.items()) {
+                    if (!selectedSet.contains(item.targetRef()) || runtime.l2().groupSession(item.targetRef())) continue;
+                    entrySessions.add(item.targetRef());
+                    gens.put(item.targetRef(), runtime.l2().personalAccessGeneration(manager, item.targetRef(), false));
+                    if (item.workspaceRef() != null && validWs.contains(item.workspaceRef())) {
+                        autoWorkspaces.add(item.workspaceRef());
+                    } else {
+                        for (var ws : creatable) {
+                            if (ws.label().equals(item.workspaceLabel()) && ws.location().equals(item.location())) {
+                                autoWorkspaces.add(ws.sessionWorkspaceRef());
+                            }
+                        }
+                    }
+                }
+                List<String> wsList = new ArrayList<>(autoWorkspaces);
+                List<String> synced = runtime.l2().syncAllManagedEntries(manager, serviceRef, requestId, entrySessions, wsList, gens);
+                out.set("syncedEntries", Json.mapper().valueToTree(synced));
+                out.set("autoWorkspaceRefs", Json.mapper().valueToTree(wsList));
+            }
+            return out;
         });
     }
     @GetMapping("/requests/{requestId}")
