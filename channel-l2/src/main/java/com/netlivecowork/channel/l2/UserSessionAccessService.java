@@ -12,6 +12,7 @@ import java.util.concurrent.*;
 
 /** Real-principal configuration facade; backend calls never run in a database transaction. */
 final class UserSessionAccessService {
+    static final int MAX_SELECTION_REFS = 2000;
     private final Db db;private final Clock clock;private final DirectoryRepository directory;
     private final BackendAccessPort backend;private final GrantService grants;private final PersonalSessionPolicy policy;
     UserSessionAccessService(Db db,Clock clock,DirectoryRepository directory,BackendAccessPort backend,GrantService grants) {
@@ -102,10 +103,10 @@ final class UserSessionAccessService {
     }
     SessionAccess.Saved save(TrustedCall call,SessionAccess.Save request,Runnable guard,Set<String> eligibleWorkspaces) {
         if(request==null || request.requestId()==null || request.requestId().isBlank() || request.requestId().length()>256
-            || request.expectedRevision()<0 || request.targetRefs().size()>200 || request.targetRefs().stream().anyMatch(r->r==null||r.isBlank())
+            || request.expectedRevision()<0 || request.targetRefs().size()>MAX_SELECTION_REFS || request.targetRefs().stream().anyMatch(r->r==null||r.isBlank())
             || new HashSet<>(request.targetRefs()).size()!=request.targetRefs().size())
             throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,"requestId, current revision and unique session selections are required");
-        if(request.workspaceRefs()!=null && (eligibleWorkspaces==null || request.workspaceRefs().size()>200
+        if(request.workspaceRefs()!=null && (eligibleWorkspaces==null || request.workspaceRefs().size()>MAX_SELECTION_REFS
                 || request.workspaceRefs().size()!=new HashSet<>(request.workspaceRefs()).size()))
             throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,"Unique workspace references are required");
         var verified=verify(call,guard);

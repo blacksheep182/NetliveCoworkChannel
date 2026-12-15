@@ -101,4 +101,24 @@ class UserSessionAccessTest {
         assertFalse(t.module.grants().begin("queued",()->{claims.incrementAndGet();return true;}));
         assertEquals(0,claims.get(),"dispatch must not even claim an old queued attempt after reselect");
     }
+
+    @Test void allowsSavingMoreThan200TargetsUpTo2000AndRejects2001() {
+        var t=new TestModule(false);t.createEntry();t.module.management().syncTargets();t.verifiedOwner("owner");
+        List<SessionAccess.Candidate> candidates=new ArrayList<>(205);
+        List<String> refs201=new ArrayList<>(201);
+        for(int i=0;i<205;i++) {
+            String ref="target-"+i;
+            candidates.add(candidate(t,ref,"owner"));
+            if(i<201) refs201.add(ref);
+        }
+        t.backend.catalogProvider=c->CompletableFuture.completedFuture(new SessionAccess.Catalog(c.principalRef(),"verified-catalog",t.clock.instant(),candidates));
+        var s=service(t);var c=call(t,"owner");
+        s.get(c,guard);
+        var saved=s.save(c,new SessionAccess.Save("bulk-201",0,refs201),guard);
+        assertEquals(1,saved.revision());
+        assertEquals(201,saved.targetRefs().size());
+        List<String> refs2001=new ArrayList<>(2001);
+        for(int i=0;i<2001;i++) refs2001.add("target-"+i);
+        error(ChannelErrorCode.INVALID_ARGUMENT,()->s.save(c,new SessionAccess.Save("bulk-2001",1,refs2001),guard));
+    }
 }
