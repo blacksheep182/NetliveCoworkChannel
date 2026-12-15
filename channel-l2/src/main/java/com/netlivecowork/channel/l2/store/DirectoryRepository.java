@@ -412,6 +412,30 @@ public final class DirectoryRepository {
             Json.read(Db.str(rs, "protocol_data"))), destinationRef);
     }
 
+    /** 查找同一入口、同一绑定纪元、同一归属人最近一次含真实 toolSessionId 的个人单聊目的地（供主动推送复用）。 */
+    public DestinationRow latestPersonalDestinationWithToolSession(String entryRef, long accountBindingEpoch,
+                                                                   String callerRef) {
+        if (entryRef == null || callerRef == null || callerRef.isBlank()) {
+            return null;
+        }
+        List<DestinationRow> rows = db.query("""
+            SELECT * FROM l2_destinations
+            WHERE entry_ref=? AND account_binding_epoch=? AND caller_ref=? AND audience='PERSONAL'
+            ORDER BY updated_at DESC
+            """, rs -> new DestinationRow(
+            Db.str(rs, "destination_ref"), Db.str(rs, "tenant_ref"), Db.str(rs, "workspace_ref"),
+            Db.str(rs, "entry_ref"), rs.getLong("account_binding_epoch"), Db.str(rs, "caller_ref"),
+            Db.str(rs, "identity_subject_kind"), Db.str(rs, "identity_subject_key"),
+            Db.str(rs, "audience"), rs.getLong("destination_revision"),
+            Json.read(Db.str(rs, "protocol_data"))), entryRef, accountBindingEpoch, callerRef);
+        for (DestinationRow row : rows) {
+            if (row.protocolData() != null && !row.protocolData().path("toolSessionId").asText("").isBlank()) {
+                return row;
+            }
+        }
+        return null;
+    }
+
     /** 受众或身份绑定变化使旧版本失效；旧积压不转发给新身份（INV-13）。 */
     public long bumpDestinationRevision(String destinationRef, String audience, JsonNode protocolData) {
         return db.tx(connection -> {

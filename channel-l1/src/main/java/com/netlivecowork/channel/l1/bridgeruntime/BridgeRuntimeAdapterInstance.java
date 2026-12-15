@@ -149,8 +149,16 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
     private final Map<String, AuthSession> authSessions = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<AuthSession>> initialQrWaiters = new ConcurrentHashMap<>();
     private final Map<String, SessionRoute> sessionRoutes = new ConcurrentHashMap<>();
+    private final Map<String, String> latestDirectToolSessionByUser = new ConcurrentHashMap<>();
     private final Map<String, ActiveRun> runsById = new ConcurrentHashMap<>();
     private final Map<String, ActiveRun> runsByOperation = new ConcurrentHashMap<>();
+    private final java.util.Set<String> closedOperations = java.util.Collections.synchronizedSet(
+        java.util.Collections.newSetFromMap(new java.util.LinkedHashMap<>(256, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                return size() > 2048;
+            }
+        }));
     private final Map<String, PendingInteraction> pendingQuestions = new ConcurrentHashMap<>();
     private final Map<String, PendingInteraction> pendingPermissions = new ConcurrentHashMap<>();
     private final Map<String, String> workspaceLabels = new ConcurrentHashMap<>();
@@ -627,6 +635,9 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
 
         String sendUserAccount = ctx.path("sendUserAccount").textValue();
         requireSender(sendUserAccount);
+        if (!isGroup && !toolSessionId.isBlank()) {
+            latestDirectToolSessionByUser.put(sendUserAccount, toolSessionId);
+        }
         if (isGroup && !isGroupChatEnabled()) {
             return immediateText(
                 "当前 WeLink 助手未启用群聊模式。",
@@ -1016,6 +1027,17 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         clearCardsFrom(pendingPermissions, interactionRef);
     }
 
+    private boolean hasPendingCardForRun(String runId) {
+        if (runId == null || runId.isBlank()) return false;
+        for (PendingInteraction pending : pendingQuestions.values()) {
+            if (runId.equals(pending.runId())) return true;
+        }
+        for (PendingInteraction pending : pendingPermissions.values()) {
+            if (runId.equals(pending.runId())) return true;
+        }
+        return false;
+    }
+
     private void clearCardsFrom(Map<String, PendingInteraction> cards, String interactionRef) {
         var matchedIds = new ArrayList<String>();
         cards.forEach((id, pending) -> {
@@ -1064,8 +1086,14 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         synchronized (run) {
             run.ended = true;
             runsById.remove(run.runId, run);
-            if (run.operationRef != null) runsByOperation.remove(run.operationRef, run);
-            for (String op : run.operationRefs) runsByOperation.remove(op, run);
+            if (run.operationRef != null) {
+                runsByOperation.remove(run.operationRef, run);
+                closedOperations.add(run.operationRef);
+            }
+            for (String op : run.operationRefs) {
+                runsByOperation.remove(op, run);
+                closedOperations.add(op);
+            }
             run.operationRefs.clear();
         }
     }
@@ -1088,6 +1116,12 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         String groupId = proto.path("imGroupId").asText("");
         boolean groupDestination = !groupId.isBlank() || "group".equalsIgnoreCase(proto.path("businessSessionType").asText());
         String toolSessionId = proto.path("toolSessionId").asText("");
+        if (toolSessionId.isBlank() && !groupDestination) {
+            String userAccount = proto.path("sendUserAccount").asText("");
+            if (!userAccount.isBlank()) {
+                toolSessionId = latestDirectToolSessionByUser.getOrDefault(userAccount, "");
+            }
+        }
         if (toolSessionId.isBlank()) {
             toolSessionId = "ses_" + dest.destinationRef();
         }
@@ -1115,7 +1149,26 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             return deliverIntoActiveRun(delivery, run, attempt);
         }
         if (groupDestination) return groupRunUnavailable(delivery);
+        if (notice != null && "request_reply".equals(notice.origin())
+            && isRedundantRequestReplyTerminal(delivery.packet().payload(), operationRef)) {
+            return CompletableFuture.completedFuture(
+                new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-noop-" + delivery.deliveryId()));
+        }
         return deliverProactiveOutbound(delivery, toolSessionId, proto, attempt);
+    }
+
+    private boolean isRedundantRequestReplyTerminal(EventPayload payload, String operationRef) {
+        boolean closed = operationRef != null && closedOperations.contains(operationRef);
+        if (payload instanceof EventPayload.TaskCompleted completed) {
+            return closed || completed.completion() == null;
+        }
+        if (payload instanceof EventPayload.TaskCancelled cancelled) {
+            return closed || cancelled.completion() == null;
+        }
+        if (payload instanceof EventPayload.TaskFailed) {
+            return closed;
+        }
+        return false;
     }
 
     private CompletionStage<DeliveryReceipt> groupRunUnavailable(ChannelDelivery delivery) {
@@ -1189,8 +1242,17 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
                 .set("error", Json.obj().put("code", "internal_error").put("message", errMsg));
         } else if (payload instanceof EventPayload.TaskCancelled cancelled) {
             endNode = Json.obj().put("outcome", "aborted");
+        } else if (payload instanceof EventPayload.TaskWaiting waiting) {
+            if ("interaction_required".equals(waiting.reason()) && run.emittedText && !hasPendingCardForRun(run.runId)) {
+                // Conversational pause (verdict=waiting with text reply and no interactive card):
+                // close this run so subsequent chat messages and slash commands do not deadlock in RunOutputQueue.
+                endNode = Json.obj().put("outcome", "completed");
+            } else {
+                return CompletableFuture.completedFuture(
+                    new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-noop-" + delivery.deliveryId()));
+            }
         } else {
-            // TaskStarted / TaskWaiting / InteractionResolved etc.: acknowledge without extra noise
+            // TaskStarted etc.: acknowledge without extra noise
             return CompletableFuture.completedFuture(
                 new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-noop-" + delivery.deliveryId()));
         }
@@ -1271,10 +1333,10 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             if (receipt.result() != null && !receipt.result().isBlank()) {
                 sb.append("\n").append(receipt.result());
             }
-            appendTextMessageFacts(facts, sb.toString(), quoteId, atUser);
+            appendOutboundTextMessageFacts(facts, sb.toString(), quoteId, atUser);
         } else if (delivery.packet().payload() instanceof EventPayload.MessageReady ready) {
             String text = renderText(ready.message().content());
-            if (!text.isBlank()) appendTextMessageFacts(facts, text, quoteId, atUser);
+            if (!text.isBlank()) appendOutboundTextMessageFacts(facts, text, quoteId, atUser);
         } else if (delivery.packet().payload() instanceof EventPayload.InteractionRequired req) {
             String sourceLabel = delivery.presentation() == null ? null : delivery.presentation().sourceLabel();
             appendInteractionFacts(facts, req.payload(), toolSessionId, parseProtocolRoute(toolSessionId, proto),
@@ -1282,7 +1344,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         } else {
             String fallback = PlainTextRenderer.body(delivery);
             if (fallback != null && !fallback.isBlank()) {
-                appendTextMessageFacts(facts, fallback, quoteId, atUser);
+                appendOutboundTextMessageFacts(facts, fallback, quoteId, atUser);
             }
         }
 
@@ -1644,6 +1706,15 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
     }
 
     private void appendTextMessageFacts(ArrayNode facts, String text, String quoteMessageId, String atUser) {
+        appendTextMessageFacts(facts, text, quoteMessageId, atUser, false);
+    }
+
+    private void appendOutboundTextMessageFacts(ArrayNode facts, String text, String quoteMessageId, String atUser) {
+        appendTextMessageFacts(facts, text, quoteMessageId, atUser, true);
+    }
+
+    private void appendTextMessageFacts(ArrayNode facts, String text, String quoteMessageId, String atUser,
+                                        boolean activePush) {
         String msgId = nextMsgId();
         String partId = nextPartId();
         facts.add(Json.obj().put("type", "message.start").put("messageId", msgId));
@@ -1654,6 +1725,10 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             .put("content", text);
         List<String> atList = (atUser != null && !atUser.isBlank()) ? List.of(atUser) : List.of();
         ObjectNode bizExt = buildUpstreamBizExt(quoteMessageId, atList);
+        if (activePush) {
+            if (bizExt == null) bizExt = Json.obj();
+            bizExt.put("messageType", "TEXT_MSG");
+        }
         if (bizExt != null) {
             textDone.putObject("extParameters").set("businessExtParam", bizExt);
         }
@@ -1716,7 +1791,11 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
                     sb.append("\n").append(body);
                 }
                 sb.append("\n出于安全策略，该操作仅支持在 CoWork 桌面端批准；如需拒绝，请发送 /reject。");
-                appendTextMessageFacts(facts, sb.toString(), null, null);
+                if (runId == null) {
+                    appendOutboundTextMessageFacts(facts, sb.toString(), null, null);
+                } else {
+                    appendTextMessageFacts(facts, sb.toString(), null, null);
+                }
                 return;
             }
             String partId = nextPartId();

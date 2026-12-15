@@ -11,6 +11,7 @@ import com.netlivecowork.channel.contract.EventPayload;
 import com.netlivecowork.channel.contract.EventType;
 import com.netlivecowork.channel.contract.TrustedCall;
 import com.netlivecowork.channel.contract.VerifiedBackendEvent;
+import com.netlivecowork.channel.contract.adapter.EntryConfig;
 import com.netlivecowork.channel.contract.json.Json;
 import com.netlivecowork.channel.contract.json.PacketJson;
 import com.netlivecowork.channel.contract.port.BackendAccessPort;
@@ -60,7 +61,7 @@ class CompletionSubscriptionsTest {
             var live = new VerifiedBackendEvent("live", new EventSource("resource-1", "live"), "operation",
                 "target-1", null, EventType.TASK_COMPLETED, now, null, payload);
             var observed = sameSourceId ? live : new VerifiedBackendEvent("snapshot",
-                new EventSource("resource-1", "snapshot"), null, "target-1", null, EventType.TASK_COMPLETED,
+                new EventSource("resource-1", "snapshot"), "operation", "target-1", null, EventType.TASK_COMPLETED,
                 now, null, payload);
             var sameEntry = new HostSubscriptionDeliveries.Basis("svc", "sink", "same", 1,
                 observed.source().sourceEventId(), entry, "reply-dest", 1, "owner", "target-1", "permission", 1, 1);
@@ -86,6 +87,153 @@ class CompletionSubscriptionsTest {
                     String sourceId = newerTerminalBeforeReplay ? "newer" : "live";
                     assertEquals(intake.events().find("resource-1", sourceId).packetId(), delivery.packet().packetId());
                 }
+            } finally {
+                test.module.close();
+            }
+        }
+    }
+
+    @Test
+    void reusedTaskFromDesktopStillDeliversToSubscribedEntryWhileSameEntryTurnIsDeduped() {
+        var test = new TestModule();
+        try (var db = test.db) {
+            test.createEntry();
+            var requests = test.module.requests();
+            var intake = test.module.intake();
+            var now = test.clock.instant();
+            var tenant = TestModule.TENANT;
+            var workspace = TestModule.WORKSPACE;
+            var entry = TestModule.ENTRY;
+            var otherEntry = "entry-web";
+            test.module.management().createEntry(new com.netlivecowork.channel.contract.adapter.EntryConfig(
+                tenant, workspace, otherEntry, "Web", "fake", 1, 1, 1, true,
+                Json.obj(), Map.of(), com.netlivecowork.channel.contract.adapter.ConnectionPolicy.defaults(), "default"),
+                null);
+            test.module.directory().upsertDestination(new DirectoryRepository.DestinationRow(
+                "welink-dest", tenant, workspace, entry, 1, "owner", "USER", "host-welink", "PERSONAL", 1, Json.obj()));
+            test.module.directory().upsertDestination(new DirectoryRepository.DestinationRow(
+                "web-dest", tenant, workspace, otherEntry, 1, "owner", "USER", "host-web", "PERSONAL", 1, Json.obj()));
+            // Turn 1: originated from WeLink, binding backend-task to WeLink's flow-1.
+            requests.saveInbox(new RequestRepository.InboxRow("key-1", tenant, workspace, entry, 1, "owner",
+                "req-1", "digest-1", "cmd-1", "op-welink-1", "flow-welink-1", "input.submit", "{}",
+                RequestRepository.OperationStatus.DISPATCHED, null, 0, null, now, "USER", "owner", 1));
+            requests.saveReplyRelation(new RequestRepository.ReplyRelation("rel-1", "flow-welink-1", "op-welink-1",
+                tenant, workspace, entry, "welink-dest", 1, "owner", null, false, "REQUEST", "ACTIVE"));
+            requests.ensureTask(tenant, workspace, "target-1", "flow-welink-1", "op-welink-1", "backend-task");
+
+            var welinkBasis = new HostSubscriptionDeliveries.Basis("svc", "sink", "sub-welink", 1,
+                "cowork-task-desktop", entry, "welink-dest", 1, "owner", "target-1", "permission", 1, 1);
+            var webBasis = new HostSubscriptionDeliveries.Basis("svc", "sink", "sub-web", 1,
+                "cowork-task-welink-2", otherEntry, "web-dest", 1, "owner", "target-1", "permission-web", 1, 1);
+            try {
+                // Turn 2: originated from Desktop on the SAME backend-task (operationRef == null).
+                var desktopCompletion = new VerifiedBackendEvent("ev-desktop",
+                    new EventSource("resource-1", "cowork-task-desktop"), null, "target-1", null,
+                    EventType.TASK_COMPLETED, now, null,
+                    new AgentEventPayload.TaskCompleted("backend-task", 20, List.of(), List.of(),
+                        new EventPayload.TaskCompletion("chao", "hello", "main")));
+                assertTrue(intake.receiveCompletion(desktopCompletion, welinkBasis).accepted());
+
+                var afterDesktop = db.query("SELECT delivery_json FROM l2_outbox ORDER BY created_at",
+                    row -> PacketJson.decDelivery(row.getString(1)));
+                assertEquals(1, afterDesktop.size());
+                assertEquals(entry, afterDesktop.getFirst().routing().entryRef());
+                assertEquals("welink-dest", afterDesktop.getFirst().routing().destinationRef());
+                assertEquals("session_subscription", afterDesktop.getFirst().presentation().notification().origin());
+
+                // Turn 3: originated from WeLink on the SAME backend-task (operationRef == op-welink-2).
+                requests.saveInbox(new RequestRepository.InboxRow("key-2", tenant, workspace, entry, 1, "owner",
+                    "req-2", "digest-2", "cmd-2", "op-welink-2", "flow-welink-2", "input.submit", "{}",
+                    RequestRepository.OperationStatus.DISPATCHED, null, 0, null, now, "USER", "owner", 1));
+                requests.saveReplyRelation(new RequestRepository.ReplyRelation("rel-2", "flow-welink-2", "op-welink-2",
+                    tenant, workspace, entry, "welink-dest", 1, "owner", null, false, "REQUEST", "ACTIVE"));
+
+                var welinkCompletion = new VerifiedBackendEvent("ev-welink-2",
+                    new EventSource("resource-1", "cowork-task-welink-2"), "op-welink-2", "target-1", null,
+                    EventType.TASK_COMPLETED, now, null,
+                    new AgentEventPayload.TaskCompleted("backend-task", 30, List.of(), List.of(),
+                        new EventPayload.TaskCompletion("from welink", "done", "main")));
+                assertTrue(intake.receiveCompletion(welinkCompletion, welinkBasis).accepted());
+                assertTrue(intake.receiveCompletion(welinkCompletion, webBasis).accepted());
+
+                var allDeliveries = db.query("SELECT delivery_json FROM l2_outbox ORDER BY created_at",
+                    row -> PacketJson.decDelivery(row.getString(1)));
+                // Turn 3 must NOT add a duplicate WeLink subscription delivery, but MUST deliver to Web Chat.
+                assertEquals(2, allDeliveries.size());
+                assertEquals(otherEntry, allDeliveries.get(1).routing().entryRef());
+                assertEquals("web-dest", allDeliveries.get(1).routing().destinationRef());
+                assertEquals("session_subscription", allDeliveries.get(1).presentation().notification().origin());
+            } finally {
+                test.module.close();
+            }
+        }
+    }
+
+    @Test
+    void subscriptionReceivesInteractiveCardFromOtherEntryWhileDeduplicatingOriginEntry() {
+        var test = new TestModule();
+        try (var db = test.db) {
+            test.createEntry();
+            var requests = test.module.requests();
+            var intake = test.module.intake();
+            var now = test.clock.instant();
+            var tenant = TestModule.TENANT;
+            var workspace = TestModule.WORKSPACE;
+            var welinkEntry = TestModule.ENTRY;
+            var webEntry = "entry-web";
+            test.module.management().createEntry(new com.netlivecowork.channel.contract.adapter.EntryConfig(
+                tenant, workspace, webEntry, "Web", "fake", 1, 1, 1, true,
+                Json.obj(), Map.of(), com.netlivecowork.channel.contract.adapter.ConnectionPolicy.defaults(), "default"),
+                null);
+            test.module.directory().upsertDestination(new DirectoryRepository.DestinationRow(
+                "welink-dest", tenant, workspace, welinkEntry, 1, "owner", "USER", "host-welink", "PERSONAL", 1, Json.obj()));
+            test.module.directory().upsertDestination(new DirectoryRepository.DestinationRow(
+                "web-dest", tenant, workspace, webEntry, 1, "owner", "USER", "host-web", "PERSONAL", 1, Json.obj()));
+
+            var welinkBasis = new HostSubscriptionDeliveries.Basis("svc", "sink", "sub-welink", 1,
+                "cowork-hitl-desktop", welinkEntry, "welink-dest", 1, "owner", "target-1", "permission", 1, 1);
+            var webBasis = new HostSubscriptionDeliveries.Basis("svc", "sink", "sub-web", 1,
+                "cowork-hitl-welink", webEntry, "web-dest", 1, "owner", "target-1", "permission-web", 1, 1);
+            var prompt = new com.netlivecowork.channel.contract.InteractionPrompt.Questions(
+                List.of(),
+                List.of(new com.netlivecowork.channel.contract.QuestionItem("q-1",
+                    List.of(new com.netlivecowork.channel.contract.ContentPart.Text("t1", "选哪个方案？")),
+                    true,
+                    new com.netlivecowork.channel.contract.QuestionItem.Input.ChoiceInput(false, true, List.of(
+                        new com.netlivecowork.channel.contract.QuestionItem.ChoiceOption("o-1", "方案A", null, false))))),
+                java.util.Set.of(com.netlivecowork.channel.contract.InteractionPrompt.AllowedResponse.ANSWER));
+            try {
+                // 1. Desktop-originated HITL card (operationRef == null) -> delivered to WeLink subscriber with actions
+                var desktopCard = new VerifiedBackendEvent("ev-hitl-desktop",
+                    new EventSource("resource-1", "cowork-hitl-desktop"), null, "target-1", null,
+                    EventType.INTERACTION_REQUIRED, now, null,
+                    new AgentEventPayload.InteractionRequired(new com.netlivecowork.channel.contract.BackendInteraction(
+                        "hitl-1", 10L, null, prompt, "backend-task")));
+                assertTrue(intake.receiveCompletion(desktopCard, welinkBasis).accepted());
+
+                // 2. WeLink-originated HITL card (operationRef == op-wl-card) -> suppressed for WeLink, delivered to Web
+                requests.saveInbox(new RequestRepository.InboxRow("key-card", tenant, workspace, welinkEntry, 1, "owner",
+                    "req-card", "digest-card", "cmd-card", "op-wl-card", "flow-wl-card", "input.submit", "{}",
+                    RequestRepository.OperationStatus.DISPATCHED, null, 0, null, now, "USER", "owner", 1));
+                requests.saveReplyRelation(new RequestRepository.ReplyRelation("rel-card", "flow-wl-card", "op-wl-card",
+                    tenant, workspace, welinkEntry, "welink-dest", 1, "owner", null, false, "REQUEST", "ACTIVE"));
+                var welinkCard = new VerifiedBackendEvent("ev-hitl-welink",
+                    new EventSource("resource-1", "cowork-hitl-welink"), "op-wl-card", "target-1", null,
+                    EventType.INTERACTION_REQUIRED, now, null,
+                    new AgentEventPayload.InteractionRequired(new com.netlivecowork.channel.contract.BackendInteraction(
+                        "hitl-2", 15L, null, prompt, "backend-task")));
+                assertTrue(intake.receiveCompletion(welinkCard, welinkBasis).accepted());
+                assertTrue(intake.receiveCompletion(welinkCard, webBasis).accepted());
+
+                var deliveries = db.query("SELECT delivery_json FROM l2_outbox ORDER BY created_at",
+                    row -> PacketJson.decDelivery(row.getString(1)));
+                assertEquals(2, deliveries.size());
+                assertEquals(welinkEntry, deliveries.get(0).routing().entryRef());
+                assertEquals(EventType.INTERACTION_REQUIRED, deliveries.get(0).packet().type());
+                assertFalse(deliveries.get(0).actions().isEmpty());
+                assertEquals(webEntry, deliveries.get(1).routing().entryRef());
+                assertEquals(EventType.INTERACTION_REQUIRED, deliveries.get(1).packet().type());
+                assertFalse(deliveries.get(1).actions().isEmpty());
             } finally {
                 test.module.close();
             }
@@ -185,6 +333,42 @@ class CompletionSubscriptionsTest {
                 assertEquals("cancelled", cancelled.path("state").asText());
                 assertEquals(Json.write(cancelled), Json.write(subs.change(manager, "svc", ref, "cancel", 3, false)));
             }
+        }
+    }
+
+    @Test
+    void welinkDestinationResolverEnrichesSubscriptionDestinationWithLatestRealToolSession() {
+        var test = new TestModule();
+        try (var db = test.db) {
+            var entry = new EntryConfig(TestModule.TENANT, TestModule.WORKSPACE, "welink-1", "WeLink", "bridgeruntime",
+                1, 1, 1, true, Json.obj(), Map.of(), null, "svc:perm");
+            test.module.entries().save(entry, "welink:welink-1");
+            test.module.directory().bindIdentity("welink-1", 1L, "USER", "host-welink", "user-alice");
+            test.module.directory().bindIdentity("welink-1", 1L, "USER", "alice", "user-alice");
+
+            // 1. Completion destination without toolSessionId
+            var subDest = new DirectoryRepository.DestinationRow("dest-sub", TestModule.TENANT, TestModule.WORKSPACE,
+                "welink-1", 1L, "user-alice", "USER", "host-welink", "PERSONAL", 1L,
+                Json.obj().put("businessSessionDomain", "im").put("businessSessionType", "direct")
+                    .put("sendUserAccount", "alice").put("businessSessionId", "alice"));
+            test.module.directory().upsertDestination(subDest);
+
+            // 2. Real WeLink DM destination with gateway toolSessionId
+            var dmDest = new DirectoryRepository.DestinationRow("dest-dm", TestModule.TENANT, TestModule.WORKSPACE,
+                "welink-1", 1L, "user-alice", "USER", "alice", "PERSONAL", 1L,
+                Json.obj().put("toolSessionId", "ses_real-dm-123").put("businessSessionDomain", "im")
+                    .put("businessSessionType", "direct").put("sendUserAccount", "alice")
+                    .put("businessSessionId", "alice#dig_alice_abc"));
+            test.module.directory().upsertDestination(dmDest);
+
+            var host = test.module.hosts().hostFor(entry, "1");
+            var resolved = host.destinations().resolve("dest-sub", 1L).toCompletableFuture().join();
+            assertEquals(1L, resolved.revision());
+            assertEquals("ses_real-dm-123", resolved.protocolData().path("toolSessionId").asText());
+            assertEquals("alice", resolved.protocolData().path("sendUserAccount").asText());
+            // Stored subscription destination revision remains untouched
+            assertEquals(1L, test.module.directory().destination("dest-sub").destinationRevision());
+            assertTrue(test.module.directory().destination("dest-sub").protocolData().path("toolSessionId").asText("").isBlank());
         }
     }
 

@@ -260,6 +260,213 @@ final class BridgeRuntimeAdapterTest {
         assertFalse(pushed.getFirst().getValue().path("facts").toString().contains("intermediate reasoning"));
     }
 
+    @Test
+    void proactiveDirectDeliveryReusesLatestDirectToolSessionAndMarksTextMsg() {
+        var transport = new FakeTransport();
+        var destination = new ResolvedDestination("dest-sub", 1L, Json.obj()
+            .put("businessSessionDomain", "im")
+            .put("businessSessionType", "direct")
+            .put("sendUserAccount", "alice")
+            .put("businessSessionId", "alice"));
+        var host = stubHost(new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(),
+            new AtomicReference<>(destination));
+        var config = new AdapterInstanceConfig("t", "w", "welink-1", 1, 1L, 1L, "welink:welink-1",
+            Json.obj(), List.of());
+        var instance = new BridgeRuntimeAdapterInstance(config, host, ignored -> transport);
+        instance.activate().toCompletableFuture().join();
+
+        var dmInput = Json.obj().put("runId", "run-dm-1").put("toolSessionId", "ses_real-dm-uuid").put("text", "hi");
+        dmInput.putObject("context").put("sendUserAccount", "alice");
+        instance.handleProviderRequest("provider.runMessage", dmInput);
+
+        var base = reply(null, "task-desktop", true);
+        var presentation = new ChannelDelivery.Presentation("CoWork", null, new ChannelDelivery.Notification(
+            "task_completed", "session_subscription", new ChannelDelivery.Navigation("open_source_session")));
+        var completion = new EventPacket("1", "ev-sub-1", EventType.TASK_COMPLETED, base.packet().createdAt(),
+            base.packet().correlation(), base.packet().context(), base.packet().producer(), base.packet().source(),
+            base.packet().occurredAt(), null,
+            new EventPayload.TaskCompleted(2, List.of(), List.of(), new EventPayload.TaskCompletion("q", "ok", "main")));
+
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(new ChannelDelivery("1", "sub-del-1",
+            completion, base.routing(), presentation, List.of()), new DeliveryAttempt(1000)).toCompletableFuture().join());
+
+        ObjectNode outbound = transport.calls.stream()
+            .filter(call -> "outbound.emit".equals(call.getKey()))
+            .map(Map.Entry::getValue)
+            .findFirst().orElseThrow();
+        assertEquals("ses_real-dm-uuid", outbound.path("toolSessionId").asText());
+        assertEquals("im", outbound.path("businessPush").path("businessSessionDomain").asText());
+        assertEquals("direct", outbound.path("businessPush").path("businessType").asText());
+        assertEquals("alice", outbound.path("businessPush").path("businessId").asText());
+        assertEquals("TEXT_MSG",
+            outbound.path("facts").get(1).path("extParameters").path("businessExtParam").path("messageType").asText());
+    }
+
+    @Test
+    void conversationalTaskWaitingWithoutCardClosesActiveRunWhilePendingCardKeepsRunOpen() {
+        var transport = new FakeTransport();
+        var destination = new ResolvedDestination("dest-1", 1L, Json.obj()
+            .put("toolSessionId", "ses_dm_1")
+            .put("businessSessionDomain", "im")
+            .put("businessSessionType", "direct")
+            .put("sendUserAccount", "alice"));
+        var host = stubHost(new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(),
+            new AtomicReference<>(destination), request -> CompletableFuture.completedFuture(
+                new ChannelResponse.Accepted(request.requestId(), "op-" + request.requestId(), "task-1")));
+        var config = new AdapterInstanceConfig("t", "w", "welink-1", 1, 1L, 1L, "welink:welink-1",
+            Json.obj(), List.of());
+        var instance = new BridgeRuntimeAdapterInstance(config, host, ignored -> transport);
+        instance.activate().toCompletableFuture().join();
+
+        // Case 1: plain text reply followed by interaction_required TaskWaiting (no card) -> closes run
+        var dm1 = Json.obj().put("runId", "run-wait-1").put("toolSessionId", "ses_dm_1").put("text", "测试数据1");
+        dm1.putObject("context").put("sendUserAccount", "alice");
+        instance.handleProviderRequest("provider.runMessage", dm1);
+
+        var base = reply("op-wl-run-wait-1", "task-1", false);
+        var msgPacket = new EventPacket("1", "ev-msg-1", EventType.MESSAGE_READY, base.packet().createdAt(),
+            base.packet().correlation(), base.packet().context(), base.packet().producer(), base.packet().source(),
+            base.packet().occurredAt(), null,
+            new EventPayload.MessageReady(new ChannelMessage("m1", List.of(new ContentPart.Text("p1", "请告诉我需要做什么")), null)));
+        instance.deliver(new ChannelDelivery("1", "del-msg-1", msgPacket, base.routing(), base.presentation(), List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().join();
+
+        var waitPacket = new EventPacket("1", "ev-wait-1", EventType.TASK_WAITING, base.packet().createdAt(),
+            base.packet().correlation(), base.packet().context(), base.packet().producer(), base.packet().source(),
+            base.packet().occurredAt(), null, new EventPayload.TaskWaiting(2, "interaction_required"));
+        var waitReceipt = assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-wait-1", waitPacket, base.routing(), base.presentation(), List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().join());
+        assertTrue(waitReceipt.receiptRef().startsWith("wl-run-run-wait-1-"));
+        var closePush = transport.calls.stream()
+            .filter(c -> "run.push".equals(c.getKey()) && "run-wait-1".equals(c.getValue().path("runId").asText())
+                && c.getValue().has("end"))
+            .findFirst();
+        assertTrue(closePush.isPresent(), "Conversational TaskWaiting without card must close ActiveRun");
+        assertEquals("completed", closePush.get().getValue().path("end").path("outcome").asText());
+
+        // Case 2: text reply + pending question card + interaction_required TaskWaiting -> keeps run open for card reply
+        var dm2 = Json.obj().put("runId", "run-card-2").put("toolSessionId", "ses_dm_1").put("text", "帮我选一下");
+        dm2.putObject("context").put("sendUserAccount", "alice");
+        instance.handleProviderRequest("provider.runMessage", dm2);
+
+        var base2 = reply("op-wl-run-card-2", "task-2", false);
+        var msgPacket2 = new EventPacket("1", "ev-msg-2", EventType.MESSAGE_READY, base2.packet().createdAt(),
+            base2.packet().correlation(), base2.packet().context(), base2.packet().producer(), base2.packet().source(),
+            base2.packet().occurredAt(), null,
+            new EventPayload.MessageReady(new ChannelMessage("m2", List.of(new ContentPart.Text("p1", "请选择")), null)));
+        instance.deliver(new ChannelDelivery("1", "del-msg-2", msgPacket2, base2.routing(), base2.presentation(), List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().join();
+
+        var qPrompt = new InteractionPrompt.Questions(
+            List.of(),
+            List.of(new QuestionItem("q1",
+                List.of(new ContentPart.Text("qt", "选哪个")),
+                true,
+                new QuestionItem.Input.ChoiceInput(false, false, List.of(new QuestionItem.ChoiceOption("opt1", "A", "desc", false))))),
+            Set.of(InteractionPrompt.AllowedResponse.ANSWER));
+        var cardPacket = new EventPacket("1", "ev-card-2", EventType.INTERACTION_REQUIRED, base2.packet().createdAt(),
+            base2.packet().correlation(), base2.packet().context(), base2.packet().producer(), base2.packet().source(),
+            base2.packet().occurredAt(), null,
+            new EventPayload.InteractionRequired(new InteractionRequiredPayload("int-2", 1L, null, qPrompt)));
+        instance.deliver(new ChannelDelivery("1", "del-card-2", cardPacket, base2.routing(), base2.presentation(), List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().join();
+
+        var waitPacket2 = new EventPacket("1", "ev-wait-2", EventType.TASK_WAITING, base2.packet().createdAt(),
+            base2.packet().correlation(), base2.packet().context(), base2.packet().producer(), base2.packet().source(),
+            base2.packet().occurredAt(), null, new EventPayload.TaskWaiting(2, "interaction_required"));
+        var waitReceipt2 = assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-wait-2", waitPacket2, base2.routing(), base2.presentation(), List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().join());
+        assertTrue(waitReceipt2.receiptRef().startsWith("wl-noop-"));
+        assertTrue(transport.calls.stream().noneMatch(
+            c -> "run.push".equals(c.getKey()) && "run-card-2".equals(c.getValue().path("runId").asText())
+                && c.getValue().has("end")));
+    }
+
+    @Test
+    void redundantRequestReplyTerminalsAfterRunCloseDoNotEmitOutboundAndProactiveCardsEmit() {
+        var transport = new FakeTransport();
+        var destination = new ResolvedDestination("dest-1", 1L, Json.obj()
+            .put("toolSessionId", "ses_dm_99")
+            .put("sendUserAccount", "alice")
+            .put("businessSessionDomain", "im")
+            .put("businessSessionType", "direct"));
+        var host = stubHost(new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(),
+            new AtomicReference<>(destination), request -> CompletableFuture.completedFuture(
+                new ChannelResponse.Accepted(request.requestId(), "op-" + request.requestId(), "task-1")));
+        var config = new AdapterInstanceConfig("t", "w", "welink-1", 1, 1L, 1L, "welink:welink-1",
+            Json.obj(), List.of());
+        var instance = new BridgeRuntimeAdapterInstance(config, host, ignored -> transport);
+        instance.activate().toCompletableFuture().join();
+
+        var dm = Json.obj().put("runId", "run-dup-1").put("toolSessionId", "ses_dm_99").put("text", "你好");
+        dm.putObject("context").put("sendUserAccount", "alice");
+        instance.handleProviderRequest("provider.runMessage", dm);
+
+        var base = reply("op-wl-run-dup-1", "task-1", false);
+        var msgPacket = new EventPacket("1", "ev-msg-dup", EventType.MESSAGE_READY, base.packet().createdAt(),
+            base.packet().correlation(), base.packet().context(), base.packet().producer(), base.packet().source(),
+            base.packet().occurredAt(), null,
+            new EventPayload.MessageReady(new ChannelMessage("m1", List.of(new ContentPart.Text("p1", "你好！")), null)));
+        instance.deliver(new ChannelDelivery("1", "del-msg-dup", msgPacket, base.routing(), base.presentation(), List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().join();
+
+        // Conversational TaskWaiting closes run-dup-1
+        var waitPacket = new EventPacket("1", "ev-wait-dup", EventType.TASK_WAITING, base.packet().createdAt(),
+            base.packet().correlation(), base.packet().context(), base.packet().producer(), base.packet().source(),
+            base.packet().occurredAt(), null, new EventPayload.TaskWaiting(2, "interaction_required"));
+        instance.deliver(new ChannelDelivery("1", "del-wait-dup", waitPacket, base.routing(), base.presentation(), List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().join();
+
+        // Subsequent request_reply TaskCompleted snapshots (including historical task snapshots) must NOT emit outbound
+        var reqReplyNotice = new ChannelDelivery.Presentation("存量会话", null,
+            new ChannelDelivery.Notification("task_completed", "request_reply",
+                new ChannelDelivery.Navigation("open_source_session")));
+        for (int i = 1; i <= 3; i++) {
+            var dupDone = new EventPacket("1", "ev-done-" + i, EventType.TASK_COMPLETED, base.packet().createdAt(),
+                base.packet().correlation(), base.packet().context(), base.packet().producer(), base.packet().source(),
+                base.packet().occurredAt(), null, new EventPayload.TaskCompleted(10 + i, List.of(), List.of(), null));
+            var r = assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+                new ChannelDelivery("1", "del-done-" + i, dupDone, base.routing(), reqReplyNotice, List.of()),
+                new DeliveryAttempt(1000)).toCompletableFuture().join());
+            assertTrue(r.receiptRef().startsWith("wl-noop-"), "expected wl-noop for duplicate request_reply completion");
+        }
+        // Even an unknown/post-restart live request_reply TaskCompleted (completion == null) must NOT emit outbound
+        var restartBase = reply("op-post-restart", "task-old", false);
+        var restartDone = new EventPacket("1", "ev-restart-done", EventType.TASK_COMPLETED, restartBase.packet().createdAt(),
+            restartBase.packet().correlation(), restartBase.packet().context(), restartBase.packet().producer(),
+            restartBase.packet().source(), restartBase.packet().occurredAt(), null,
+            new EventPayload.TaskCompleted(99, List.of(), List.of(), null));
+        var restartReceipt = assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-restart-done", restartDone, restartBase.routing(), reqReplyNotice, List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().join());
+        assertTrue(restartReceipt.receiptRef().startsWith("wl-noop-"));
+        assertTrue(transport.calls.stream().noneMatch(c -> "outbound.emit".equals(c.getKey())));
+
+        // Proactive subscription InteractionRequired (question card) emits question.ask via outbound.emit
+        var qPrompt = new InteractionPrompt.Questions(
+            List.of(),
+            List.of(new QuestionItem("q1",
+                List.of(new ContentPart.Text("qt", "选择部署环境")),
+                true,
+                new QuestionItem.Input.ChoiceInput(false, false, List.of(new QuestionItem.ChoiceOption("o1", "生产", "prod", false))))),
+            Set.of(InteractionPrompt.AllowedResponse.ANSWER));
+        var subCardBase = reply(null, "task-desktop", true);
+        var subCardPacket = new EventPacket("1", "ev-sub-card", EventType.INTERACTION_REQUIRED, subCardBase.packet().createdAt(),
+            subCardBase.packet().correlation(), subCardBase.packet().context(), subCardBase.packet().producer(),
+            subCardBase.packet().source(), subCardBase.packet().occurredAt(), null,
+            new EventPayload.InteractionRequired(new InteractionRequiredPayload("itx-sub-1", 5L, null, qPrompt)));
+        var cardReceipt = assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-sub-card", subCardPacket, subCardBase.routing(), subCardBase.presentation(), List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().join());
+        assertTrue(cardReceipt.receiptRef().startsWith("wl-out-run_"));
+        var outboundCards = transport.calls.stream().filter(c -> "outbound.emit".equals(c.getKey())).toList();
+        assertEquals(1, outboundCards.size());
+        assertEquals("ses_dm_99", outboundCards.getFirst().getValue().path("toolSessionId").asText());
+        assertTrue(outboundCards.getFirst().getValue().path("facts").toString().contains("question.ask"));
+    }
+
     private static ObjectNode runInput(String runId) {
         var input = Json.obj().put("runId", runId).put("toolSessionId", "session").put("text", runId);
         input.putObject("context").put("sendUserAccount", "alice");

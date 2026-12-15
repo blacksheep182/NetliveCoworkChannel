@@ -520,7 +520,8 @@ public final class L3LiteClient {
             var wire = ((ObjectNode) item).deepCopy();
             wire.remove("cursor");
             var event = BackendEventCodec.decodeSnapshot(Json.write(wire));
-            if (event.eventType().terminalTaskStatus() == null)
+            if (event.eventType().terminalTaskStatus() == null
+                    && event.eventType() != com.netlivecowork.channel.contract.EventType.INTERACTION_REQUIRED)
                 throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Unexpected completion event type");
             verified.add(ingest.verifyPulledEvent(target, event));
             previous = position;

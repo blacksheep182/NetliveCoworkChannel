@@ -124,7 +124,7 @@ public final class EventIntakeService implements ApplicationIntakePort {
     }
 
     private IntakeAck receiveObservation(VerifiedBackendEvent observed) {
-        if (hostSubscriptions == null || observed.type().terminalTaskStatus() == null)
+        if (hostSubscriptions == null || !isSubscriptionObservable(observed.type()))
             return IntakeAck.rejected(ChannelError.of(ChannelErrorCode.UNSUPPORTED_CAPABILITY,
                 "Cowork completion subscriptions are unavailable"));
         var basis = hostSubscriptions.authorize(observed);
@@ -132,9 +132,13 @@ public final class EventIntakeService implements ApplicationIntakePort {
         return receiveCompletion(observed, basis);
     }
 
+    private static boolean isSubscriptionObservable(EventType type) {
+        return type.terminalTaskStatus() != null || type == EventType.INTERACTION_REQUIRED;
+    }
+
     IntakeAck receiveCompletion(VerifiedBackendEvent observed, HostSubscriptionDeliveries.Basis basis) {
-        if (observed.type().terminalTaskStatus() == null) {
-            return IntakeAck.rejected(ChannelErrorCode.INVALID_ARGUMENT.error("Completion requires a terminal task event"));
+        if (!isSubscriptionObservable(observed.type())) {
+            return IntakeAck.rejected(ChannelErrorCode.INVALID_ARGUMENT.error("Completion requires a terminal task or interaction event"));
         }
         var target = directory.target(observed.targetRef());
         if (target == null) return IntakeAck.ok();
@@ -331,7 +335,10 @@ public final class EventIntakeService implements ApplicationIntakePort {
                     backendTaskId);
             }
             taskRef = task.taskRef();
-            if (flowId == null) {
+            // A backend task can span multiple turns from different origins (e.g. WeLink then Desktop).
+            // Completion observations without a per-turn operationRef must not inherit a prior Channel
+            // turn's flowId, otherwise same-entry reply deduplication suppresses non-Channel turns.
+            if (flowId == null && observed == null) {
                 flowId = task.flowId();
             }
         }

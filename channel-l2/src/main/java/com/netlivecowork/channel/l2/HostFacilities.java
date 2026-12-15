@@ -318,7 +318,30 @@ public final class HostFacilities {
                 throw new ChannelContractException(ChannelErrorCode.DESTINATION_STALE,
                     "destination revision changed");
             }
-            return new ResolvedDestination(destinationRef, row.destinationRevision(), row.protocolData());
+            com.fasterxml.jackson.databind.JsonNode protocolData = row.protocolData();
+            if ("bridgeruntime".equals(entry.adapterType()) && "PERSONAL".equals(row.audience())
+                && protocolData != null && protocolData.isObject()
+                && protocolData.path("toolSessionId").asText("").isBlank()
+                && row.callerRef() != null && !row.callerRef().isBlank()) {
+                DirectoryRepository.DestinationRow realDirect = directory.latestPersonalDestinationWithToolSession(
+                    entry.entryRef(), row.accountBindingEpoch(), row.callerRef());
+                if (realDirect != null) {
+                    com.fasterxml.jackson.databind.node.ObjectNode merged =
+                        ((com.fasterxml.jackson.databind.node.ObjectNode) protocolData).deepCopy();
+                    String realToolSession = realDirect.protocolData().path("toolSessionId").asText("");
+                    if (!realToolSession.isBlank()) {
+                        merged.put("toolSessionId", realToolSession);
+                    }
+                    if (merged.path("sendUserAccount").asText("").isBlank()) {
+                        String account = realDirect.protocolData().path("sendUserAccount").asText("");
+                        if (!account.isBlank()) {
+                            merged.put("sendUserAccount", account);
+                        }
+                    }
+                    protocolData = merged;
+                }
+            }
+            return new ResolvedDestination(destinationRef, row.destinationRevision(), protocolData);
         });
     }
 
