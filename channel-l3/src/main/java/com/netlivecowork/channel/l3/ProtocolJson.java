@@ -32,13 +32,31 @@ public final class ProtocolJson {
     }
     public static String digest(JsonNode value) { return Digests.sha256(canonical(value)); }
     private static String quote(String text) {
+        StringBuilder out = new StringBuilder(text.length() + 2);
+        out.append('"');
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
             if (Character.isHighSurrogate(c)) {
-                if (++i >= text.length() || !Character.isLowSurrogate(text.charAt(i)))
+                if (i + 1 >= text.length() || !Character.isLowSurrogate(text.charAt(i + 1)))
                     throw Json.invalid("invalid Unicode");
-            } else if (Character.isLowSurrogate(c)) throw Json.invalid("invalid Unicode");
+                out.append(c).append(text.charAt(++i));
+                continue;
+            }
+            if (Character.isLowSurrogate(c)) throw Json.invalid("invalid Unicode");
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\b' -> out.append("\\b");
+                case '\f' -> out.append("\\f");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\t' -> out.append("\\t");
+                default -> {
+                    if (c < 0x20) out.append(String.format("\\u%04x", (int) c));
+                    else out.append(c);
+                }
+            }
         }
-        return Json.write(com.fasterxml.jackson.databind.node.TextNode.valueOf(text));
+        return out.append('"').toString();
     }
 }

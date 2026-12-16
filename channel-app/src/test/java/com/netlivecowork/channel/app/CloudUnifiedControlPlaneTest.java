@@ -29,32 +29,58 @@ class CloudUnifiedControlPlaneTest {
         ChannelRuntime runtime = mock(ChannelRuntime.class, RETURNS_DEEP_STUBS);
         L3EventController controller = new L3EventController(runtime);
 
-        doThrow(new ChannelContractException(ChannelErrorCode.AUTH_REQUIRED, "invalid service token"))
-            .when(runtime).requireServiceToken("svc-cloud", "Bearer wrong");
-        doNothing().when(runtime).requireServiceToken("svc-cloud", "Bearer valid-cloud-token");
+        doThrow(new ChannelContractException(ChannelErrorCode.AUTH_REQUIRED, "invalid hint signature"))
+            .when(runtime).verifyCloudHint("bad-jws", "svc-cloud", "ses-cloud-1", "events");
+        doNothing().when(runtime).verifyCloudHint("valid-hint-jws", "svc-cloud", "ses-cloud-1", "events");
+        doNothing().when(runtime).verifyCloudHint("valid-hint-jws", "svc-cloud", "ses-cloud-1", "completion");
         when(runtime.l3().registry().targetBySession("svc-cloud", "ses-cloud-1")).thenReturn(
             new TargetRegistration("tgt-cloud-1", "t", "w", "user-alice", "svc-cloud", "ses-cloud-1",
                 1L, "Cloud", null, List.of("session.read"), TargetSummary.Availability.ONLINE, 1L, true));
 
         var badReq = new MockHttpServletRequest("POST", "/api/v1/l3/hints");
         badReq.setContent("{\"serviceRef\":\"svc-cloud\",\"sessionId\":\"ses-cloud-1\",\"kind\":\"events\"}".getBytes(StandardCharsets.UTF_8));
-        assertEquals(401, controller.hint("Bearer wrong", badReq).getStatusCode().value());
+        assertEquals(401, controller.hint("bad-jws", badReq).getStatusCode().value());
 
         var eventsReq = new MockHttpServletRequest("POST", "/api/v1/l3/hints");
         eventsReq.setContent("{\"serviceRef\":\"svc-cloud\",\"sessionId\":\"ses-cloud-1\",\"kind\":\"events\"}".getBytes(StandardCharsets.UTF_8));
-        assertEquals(202, controller.hint("Bearer valid-cloud-token", eventsReq).getStatusCode().value());
+        assertEquals(202, controller.hint("valid-hint-jws", eventsReq).getStatusCode().value());
         verify(runtime.l3()).onSessionEventHint("svc-cloud", "ses-cloud-1");
 
         var completionReq = new MockHttpServletRequest("POST", "/api/v1/l3/hints");
         completionReq.setContent("{\"serviceRef\":\"svc-cloud\",\"sessionId\":\"ses-cloud-1\",\"kind\":\"completion\"}".getBytes(StandardCharsets.UTF_8));
-        assertEquals(202, controller.hint("Bearer valid-cloud-token", completionReq).getStatusCode().value());
+        assertEquals(202, controller.hint("valid-hint-jws", completionReq).getStatusCode().value());
         verify(runtime.l2()).notifySessionCompleted("tgt-cloud-1");
+    }
+
+    @Test
+    void cloudDelegationKeyringVerifiesSignedHintsSupportsRotationAndEnforcesIsolation() {
+        String k1 = "cloud-delegation-test-secret-key-v1-0123456789", k2 = "cloud-delegation-test-secret-key-v2-9876543210";
+        String jwtSecret = "substrate-jwt-secret-distinct-from-channel-key-01234";
+        assertThrows(IllegalArgumentException.class, () -> CloudDelegationKeyring.parse("k1:" + jwtSecret, null, jwtSecret));
+        assertThrows(IllegalArgumentException.class, () -> CloudDelegationKeyring.parse("k1:short-secret", null, jwtSecret));
+
+        Clock clock = Clock.systemUTC();
+        var oldRing = CloudDelegationKeyring.parse("k1:" + k1, null, jwtSecret);
+        var dual = CloudDelegationKeyring.parse("k2:" + k2 + ",k1:" + k1, null, jwtSecret);
+        var newRing = CloudDelegationKeyring.parse("k2:" + k2, null, jwtSecret);
+        long now = clock.instant().getEpochSecond();
+        var payload = Json.obj().put("iss", CloudDelegationKeyring.HINT_ISS).put("service_ref", "svc-cloud")
+            .put("session_id", "ses-cloud-1").put("kind", "completion").put("iat", now).put("exp", now + 45);
+        String h1 = oldRing.signJws(payload, CloudDelegationKeyring.HINT_TYP);
+        String h2 = dual.signJws(payload, CloudDelegationKeyring.HINT_TYP);
+
+        assertDoesNotThrow(() -> dual.verifyHint(h1, "svc-cloud", "ses-cloud-1", "completion", clock));
+        assertDoesNotThrow(() -> dual.verifyHint(h2, "svc-cloud", "ses-cloud-1", "completion", clock));
+        assertThrows(ChannelContractException.class, () -> dual.verifyHint(h2, "svc-cloud", "ses-other", "completion", clock));
+        assertThrows(ChannelContractException.class, () -> dual.verifyHint(dual.signJws(payload, CloudDelegationKeyring.DELEGATION_TYP), "svc-cloud", "ses-cloud-1", "completion", clock));
+        assertThrows(ChannelContractException.class, () -> newRing.verifyHint(h1, "svc-cloud", "ses-cloud-1", "completion", clock));
+        assertDoesNotThrow(() -> newRing.verifyHint(h2, "svc-cloud", "ses-cloud-1", "completion", clock));
     }
 
     @Test
     void cloudIdentityResolverSignsShortLivedHmacAndGuardsSurrogateHijack() {
         var cloudSvc = new ChannelProperties.Service(
-            "svc-cloud", "Cloud", "http://127.0.0.1:8000", "CLOUD", "literal:svc-tok", true,
+            "svc-cloud", "Cloud", "http://127.0.0.1:8000", "CLOUD", null, true,
             "cloud-backend", "cli-cloud", "default", "cloud", "w3-cloud-lite", List.of(), null);
         var desktopSvc = new ChannelProperties.Service(
             "svc-desktop", "Desktop", "", "CONNECTOR", "literal:desk-tok", true,
@@ -64,7 +90,12 @@ class CloudUnifiedControlPlaneTest {
             "admin-tok", temporary.resolve("id.db").toString(), "t", "w", false, null, null,
             List.of(cloudSvc, desktopSvc), List.of(), List.of(), List.of(), null);
 
-        var resolver = new W3BackendIdentityResolver(props, ref -> "shared-secret-value", Clock.systemUTC());
+        String key2 = "cloud-delegation-test-secret-key-v2-9876543210";
+        String key1 = "cloud-delegation-test-secret-key-v1-0123456789";
+        var resolver = new W3BackendIdentityResolver(props, ref -> switch (ref) {
+            case "env:NLC_CHANNEL_DELEGATION_KEYS" -> "k2:" + key2 + ",k1:" + key1;
+            default -> throw new ChannelContractException(ChannelErrorCode.AUTH_REQUIRED, "missing " + ref);
+        }, Clock.systemUTC());
         resolver.rememberCloudSubject("user-alice", "sur-alice-001");
         assertThrows(ChannelContractException.class, () -> resolver.rememberCloudSubject("user-bob", "sur-alice-001"));
         assertEquals("user-alice", resolver.principalRef("svc-cloud", "w3", "sur-alice-001"));
@@ -76,11 +107,37 @@ class CloudUnifiedControlPlaneTest {
                 com.netlivecowork.channel.l3.ProtocolJson.digest(Json.obj()), null));
         assertNotNull(delegation);
         assertEquals("sur-alice-001", delegation.subject());
-        String envelopeJson = new String(Base64.getUrlDecoder().decode(delegation.protectedProof()), StandardCharsets.UTF_8);
-        JsonNode envelope = Json.read(envelopeJson);
-        assertEquals("sur-alice-001", envelope.path("uid").asText());
-        assertEquals(64, envelope.path("signature").asText().length());
-        assertFalse(envelope.path("expires_at").asText().isBlank());
+        String[] parts = delegation.protectedProof().split("\\.", -1);
+        assertEquals(3, parts.length, "Cloud delegation must be a compact 3-part JWS");
+        JsonNode header = Json.read(new String(Base64.getUrlDecoder().decode(parts[0]), StandardCharsets.UTF_8));
+        JsonNode claims = Json.read(new String(Base64.getUrlDecoder().decode(parts[1]), StandardCharsets.UTF_8));
+        assertEquals("HS256", header.path("alg").asText());
+        assertEquals(CloudDelegationKeyring.DELEGATION_TYP, header.path("typ").asText());
+        assertEquals("k2", header.path("kid").asText());
+        assertEquals(CloudDelegationKeyring.DELEGATION_ISS, claims.path("iss").asText());
+        assertEquals("sur-alice-001", claims.path("sub").asText());
+        assertEquals("channel:read", claims.path("scope").asText());
+        assertEquals("session.read", claims.path("action").asText());
+        assertEquals("GET", claims.path("http_method").asText());
+        assertEquals("/api/v1/channel/v1/sessions", claims.path("http_path").asText());
+        assertTrue(claims.path("exp").asLong() > claims.path("iat").asLong());
+
+        // Write action gets channel:write scope
+        var writeDelegation = resolver.obtain(alice,
+            new BackendCallBinding("cloud-backend", "cli-cloud", "default", "cloud",
+                "ses-1", 1L, "message.submit", "POST", "/api/v1/channel/v1/sessions/ses-1/messages",
+                com.netlivecowork.channel.l3.ProtocolJson.digest(Json.obj()), null));
+        assertNotNull(writeDelegation);
+        JsonNode writeClaims = Json.read(new String(Base64.getUrlDecoder().decode(writeDelegation.protectedProof().split("\\.")[1]), StandardCharsets.UTF_8));
+        assertEquals("channel:write", writeClaims.path("scope").asText());
+
+        // Userless capabilities probe gets sub=null, action=capabilities.read, scope=channel:read
+        var capDelegation = resolver.capabilitiesDelegation("svc-cloud", "/api/v1/channel/v1/capabilities");
+        assertNotNull(capDelegation);
+        JsonNode capClaims = Json.read(new String(Base64.getUrlDecoder().decode(capDelegation.protectedProof().split("\\.")[1]), StandardCharsets.UTF_8));
+        assertTrue(capClaims.path("sub").isNull());
+        assertEquals("capabilities.read", capClaims.path("action").asText());
+        assertEquals("channel:read", capClaims.path("scope").asText());
 
         // Desktop lite restart resilience: even without verified in-memory desktop-runtime proof, catalogIdentity resolves
         var desktopIdentity = resolver.catalogIdentity(alice, "svc-desktop");

@@ -14,6 +14,8 @@ public interface BackendIdentityResolver {
     Delegation obtain(TrustedCall call, BackendCallBinding binding);
     /** Server-to-server proof only; never expose it to a page or use it as an owner string. */
     default Delegation catalogIdentity(TrustedCall call, String serviceRef) { return null; }
+    /** Short-lived read-only delegation for userless cloud capabilities discovery. */
+    default Delegation capabilitiesDelegation(String serviceRef, String path) { return null; }
 
     BackendIdentityResolver UNAVAILABLE = new BackendIdentityResolver() {
         public Registration registration(String serviceRef) { return null; }

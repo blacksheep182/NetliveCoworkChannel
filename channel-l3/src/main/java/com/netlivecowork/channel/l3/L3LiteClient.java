@@ -193,8 +193,16 @@ public final class L3LiteClient {
     }
 
     public Capabilities capabilities(BackendService service) throws IOException, InterruptedException {
-        var reply = transport.exchange(service, "GET", BackendProtocol.PREFIX + "/capabilities", null,
-            Map.of("X-Channel-Features", LITE_FEATURE));
+        Map<String, String> headers = new HashMap<>();
+        headers.put("X-Channel-Features", LITE_FEATURE);
+        String path = BackendProtocol.PREFIX + "/capabilities";
+        if (isCloudLite(service)) {
+            var delegation = identities.capabilitiesDelegation(service.serviceRef(), path);
+            if (delegation != null && delegation.protectedProof() != null && !delegation.protectedProof().isBlank()) {
+                headers.put("X-Channel-Delegation", delegation.protectedProof());
+            }
+        }
+        var reply = transport.exchange(service, "GET", path, null, headers);
         return parseCapabilities(requireOk(reply, "L3-lite capabilities request failed"));
     }
 
@@ -235,6 +243,11 @@ public final class L3LiteClient {
             headers.put("Content-Type", "application/json");
         }
         if (isCloudLite(service)) {
+            String liveJwt = call == null ? null : call.userJwt();
+            if (isLiveUserJwtUsable(liveJwt)) {
+                headers.put("Authorization", "Bearer " + liveJwt.trim());
+                return headers;
+            }
             var reg = identities.registration(service.serviceRef());
             if (reg == null || call == null || call.principalRef() == null || call.principalRef().isBlank()) {
                 throw new ChannelContractException(ChannelErrorCode.AUTH_REQUIRED, "Cloud user delegation is required");
@@ -252,6 +265,24 @@ public final class L3LiteClient {
             headers.put("X-Channel-Delegation", delegation.protectedProof());
         }
         return headers;
+    }
+
+    private boolean isLiveUserJwtUsable(String rawJwt) {
+        if (rawJwt == null || rawJwt.isBlank()) return false;
+        String trimmed = rawJwt.trim();
+        String[] parts = trimmed.split("\\.", -1);
+        if (parts.length != 3) return true;
+        try {
+            byte[] decoded = java.util.Base64.getUrlDecoder().decode(parts[1]);
+            JsonNode claims = Json.read(new String(decoded, StandardCharsets.UTF_8));
+            if (claims != null && claims.isObject() && claims.has("exp") && claims.get("exp").isNumber()) {
+                long exp = claims.get("exp").asLong();
+                return exp > Instant.now().getEpochSecond() + 5L;
+            }
+            return true;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
     }
 
     private TrustedCall ownerCallForTarget(BackendService service, TargetRegistration target, TrustedCall explicit) {
@@ -609,6 +640,6 @@ public final class L3LiteClient {
     }
 
     private static String encode(String value) {
-        return URLEncoder.encode(value, StandardCharsets.UTF_8);
+        return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("%7E", "~");
     }
 }

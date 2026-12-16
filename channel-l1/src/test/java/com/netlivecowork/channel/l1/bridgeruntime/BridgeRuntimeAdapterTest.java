@@ -1209,4 +1209,90 @@ final class BridgeRuntimeAdapterTest {
         assertEquals("m-chat-1", outboundCall.path("facts").get(1).path("extParameters").path("businessExtParam").path("quoteMessageId").asText());
         assertEquals("bob", outboundCall.path("facts").get(1).path("extParameters").path("businessExtParam").path("atList").get(0).asText());
     }
+
+    @Test
+    void operationResultsRenderNamesAndLocationsWithoutInternalIds() throws Exception {
+        AtomicReference<OperationResult> nextResult = new AtomicReference<>();
+        AdapterInstanceConfig cfg = new AdapterInstanceConfig("t", "w", "welink-render", 1, 1L, 1L, "welink:render",
+            Json.obj().put("env", "prod").put("channel", "netlivecowork"), List.of());
+        AdapterHost host = stubHost(new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(),
+            req -> CompletableFuture.completedFuture(new ChannelResponse.Completed(req.requestId(), nextResult.get())));
+        BridgeRuntimeAdapterInstance instance = new BridgeRuntimeAdapterInstance(cfg, host, ignored -> new FakeTransport());
+        instance.activate().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        var localWs = new SessionWorkspace("sws-local-1234567890", "Demo", true, "local");
+        var cloudWs = new SessionWorkspace("sws-cloud-abcdef1234", "Demo", true, "cloud");
+
+        // 1. /workspaces shows name + [本地]/[云端], never sws-
+        nextResult.set(new OperationResult.WorkspaceList(List.of(localWs, cloudWs),
+            new NavigationSelection("scope-1", null, null, 1L)));
+        String wsText = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-ws")));
+        assertTrue(wsText.contains("1. Demo [本地]\n"), wsText);
+        assertTrue(wsText.contains("2. Demo [云端]\n"), wsText);
+        assertFalse(wsText.contains("sws-"), wsText);
+
+        // 2. /workspace shows cached name + location, never sws-
+        nextResult.set(new OperationResult.WorkspaceSelect(new NavigationSelection("scope-1", cloudWs.sessionWorkspaceRef(), null, 2L)));
+        String wsSelText = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-ws-sel")));
+        assertEquals("已选择工作区：Demo [云端]，发送 /new 可在此工作区新建会话。", wsSelText);
+        assertFalse(wsSelText.contains("sws-"), wsSelText);
+
+        // Uncached /workspace fallback does not expose sws-
+        nextResult.set(new OperationResult.WorkspaceSelect(new NavigationSelection("scope-1", "sws-uncached-999", null, 3L)));
+        String wsSelUncached = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-ws-sel-miss")));
+        assertEquals("已选择工作区，发送 /new 可在此工作区新建会话。", wsSelUncached);
+        assertFalse(wsSelUncached.contains("sws-"), wsSelUncached);
+
+        // 3. /list shows name + [本地]/[云端] (or plain name without workspace), never target-
+        var localSession = new SessionSummary("target-local-1111", "日报", null, true, null, localWs);
+        var cloudSession = new SessionSummary("target-cloud-2222", "方案", null, true, null, cloudWs);
+        var plainSession = SessionSummary.of("target-plain-3333", "临时对话");
+        nextResult.set(new OperationResult.SessionList(List.of(localSession, cloudSession, plainSession), null));
+        String listText = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-list")));
+        assertTrue(listText.contains("1. 日报 [本地]\n"), listText);
+        assertTrue(listText.contains("2. 方案 [云端]\n"), listText);
+        assertTrue(listText.contains("3. 临时对话\n"), listText);
+        assertFalse(listText.contains("target-"), listText);
+
+        // 4. /use shows cached session name + location, never target-
+        nextResult.set(new OperationResult.SessionSelect("scope-1", cloudSession.targetRef(), 4L, cloudWs.sessionWorkspaceRef()));
+        String useText = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-use")));
+        assertEquals("已切换当前目标会话：方案 [云端]", useText);
+        assertFalse(useText.contains("target-"), useText);
+
+        // Uncached /use fallback does not expose target-
+        nextResult.set(new OperationResult.SessionSelect("scope-1", "target-uncached-999", 5L, null));
+        String useUncached = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-use-miss")));
+        assertEquals("已切换当前目标会话。", useUncached);
+        assertFalse(useUncached.contains("target-"), useUncached);
+
+        // 5. /new shows created session name + location, never target-
+        var createdSession = new SessionSummary("target-created-4444", "新任务", null, true, null, cloudWs);
+        nextResult.set(new OperationResult.SessionCreate(createdSession,
+            new NavigationSelection("scope-1", cloudWs.sessionWorkspaceRef(), createdSession.targetRef(), 6L)));
+        String createText = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-new")));
+        assertEquals("已创建并切换到新会话：新任务 [云端]", createText);
+        assertFalse(createText.contains("target-"), createText);
+
+        // 6. SelectionGet shows cached session name + location, and uncached fallback hides target-
+        nextResult.set(new OperationResult.SelectionGet(new NavigationSelection("scope-1", cloudWs.sessionWorkspaceRef(), createdSession.targetRef(), 6L)));
+        String selText = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-sel")));
+        assertEquals("当前目标会话：新任务 [云端]", selText);
+        assertFalse(selText.contains("target-"), selText);
+
+        nextResult.set(new OperationResult.SelectionGet(new NavigationSelection("scope-1", null, "target-uncached-888", 7L)));
+        String selUncached = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-sel-miss")));
+        assertEquals("当前已绑定目标会话。", selUncached);
+        assertFalse(selUncached.contains("target-"), selUncached);
+    }
+
+    private static String extractImmediateText(JsonNode response) {
+        StringBuilder sb = new StringBuilder();
+        for (JsonNode fact : response.path("facts")) {
+            if ("text.done".equals(fact.path("type").asText())) {
+                sb.append(fact.path("content").asText(""));
+            }
+        }
+        return sb.toString();
+    }
 }

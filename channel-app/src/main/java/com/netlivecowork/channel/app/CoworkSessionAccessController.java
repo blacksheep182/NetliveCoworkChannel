@@ -184,7 +184,7 @@ final class CoworkSessionAccessController {
                     gens.put(item.targetRef(), runtime.l2().personalAccessGeneration(manager, item.targetRef(), false));
                     if (item.workspaceRef() != null && validWs.contains(item.workspaceRef())) {
                         autoWorkspaces.add(item.workspaceRef());
-                    } else {
+                    } else if (item.workspaceRef() == null) {
                         for (var ws : creatable) {
                             if (ws.label().equals(item.workspaceLabel()) && ws.location().equals(item.location())) {
                                 autoWorkspaces.add(ws.sessionWorkspaceRef());

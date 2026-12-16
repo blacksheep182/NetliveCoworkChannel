@@ -71,7 +71,7 @@ final class L3EventController {
 
     /** Stateless same-machine wakeup hint from cloud L3-lite Host (triggers immediate cursor pull). */
     @PostMapping(path = "/api/v1/l3/hints", consumes = MediaType.APPLICATION_JSON_VALUE)
-    ResponseEntity<ObjectNode> hint(@RequestHeader(name = "Authorization", required = false) String authorization,
+    ResponseEntity<ObjectNode> hint(@RequestHeader(name = "X-Channel-Hint-Auth", required = false) String hintAuth,
                                     HttpServletRequest request) throws IOException {
         if (request.getContentLengthLong() > 4096) {
             return tooLarge();
@@ -97,7 +97,7 @@ final class L3EventController {
                 .put("retryable", false)));
         }
         try {
-            runtime.requireServiceToken(serviceRef, authorization);
+            runtime.verifyCloudHint(hintAuth, serviceRef, sessionId, kind);
         } catch (com.netlivecowork.channel.contract.ChannelContractException authError) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Json.obj().set("error", Json.obj()
                 .put("code", authError.code().name()).put("message", authError.getMessage())

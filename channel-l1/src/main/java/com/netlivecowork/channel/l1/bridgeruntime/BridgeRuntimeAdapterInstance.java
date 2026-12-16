@@ -23,6 +23,8 @@ import com.netlivecowork.channel.contract.QuestionAnswer;
 import com.netlivecowork.channel.contract.QuestionItem;
 import com.netlivecowork.channel.contract.ResolvedDestination;
 import com.netlivecowork.channel.contract.SecretValue;
+import com.netlivecowork.channel.contract.SessionSummary;
+import com.netlivecowork.channel.contract.SessionWorkspace;
 import com.netlivecowork.channel.contract.VerifiedIngress;
 import com.netlivecowork.channel.contract.adapter.ActivationResult;
 import com.netlivecowork.channel.contract.adapter.AdapterInstance;
@@ -161,7 +163,21 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         }));
     private final Map<String, PendingInteraction> pendingQuestions = new ConcurrentHashMap<>();
     private final Map<String, PendingInteraction> pendingPermissions = new ConcurrentHashMap<>();
-    private final Map<String, String> workspaceLabels = new ConcurrentHashMap<>();
+    private final Map<String, String> workspaceLabels = boundedLabelCache();
+    private final Map<String, String> sessionLabels = boundedLabelCache();
+
+    private static Map<String, String> boundedLabelCache() {
+        return java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>(256, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+                return size() > 2048;
+            }
+        });
+    }
+
+    private static String labelCacheKey(String userAccount, String ref) {
+        return (userAccount == null ? "" : userAccount) + "\0" + ref;
+    }
 
     private volatile boolean active;
     private volatile boolean stopped;
@@ -256,6 +272,8 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         } catch (Exception ignored) {
             // best effort stop
         } finally {
+            workspaceLabels.clear();
+            sessionLabels.clear();
             sidecar.close();
         }
         return CompletableFuture.completedFuture(null);
@@ -279,6 +297,8 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
 
     @Override
     public CompletionStage<Void> disconnect(long generation, StopReason reason) {
+        workspaceLabels.clear();
+        sessionLabels.clear();
         if (!sidecar.isRunning()) {
             return CompletableFuture.completedFuture(null);
         }
@@ -738,7 +758,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
     private JsonNode mapIngressResponse(ActiveRun run, ChannelResponse response) {
         if (response instanceof ChannelResponse.Completed completed) {
             closeRun(run);
-            String text = renderOperationResult(completed.result());
+            String text = renderOperationResult(completed.result(), run.sendUserAccount);
             return immediateText(text, run.group ? run.businessMessageId : null,
                 run.group ? run.sendUserAccount : null, run.group);
         }
@@ -1863,38 +1883,48 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         return sb.toString();
     }
 
-    private String renderOperationResult(OperationResult result) {
+    private String renderOperationResult(OperationResult result, String userAccount) {
         if (result == null) return "操作已完成。";
         if (result instanceof OperationResult.SessionList list) {
             if (list.items().isEmpty()) return "当前没有已授权的 CoWork 会话，请先在 CoWork 中授权或使用 /new 创建。";
             StringBuilder sb = new StringBuilder("可用会话列表：\n");
             for (int i = 0; i < list.items().size(); i++) {
                 var item = list.items().get(i);
-                sb.append(i + 1).append(". ").append(item.label()).append(" (`").append(item.targetRef()).append("`)\n");
+                String display = formatSessionDisplay(item);
+                if (item.targetRef() != null && !display.isBlank()) {
+                    sessionLabels.put(labelCacheKey(userAccount, item.targetRef()), display);
+                }
+                sb.append(i + 1).append(". ").append(display.isBlank() ? "未命名会话" : display).append("\n");
             }
             sb.append("发送 /use 1 切换目标会话。");
             return sb.toString();
         }
         if (result instanceof OperationResult.SessionSelect sel) {
-            return "已切换当前目标会话：" + sel.targetRef();
+            String display = sel.targetRef() == null ? null : sessionLabels.get(labelCacheKey(userAccount, sel.targetRef()));
+            return (display != null && !display.isBlank())
+                ? "已切换当前目标会话：" + display
+                : "已切换当前目标会话。";
         }
         if (result instanceof OperationResult.SessionCreate created) {
-            String label = created.session() == null ? "" : created.session().label();
-            String ref = created.session() == null ? "" : created.session().targetRef();
-            if (!label.isBlank() && !ref.isBlank()) {
-                return "已创建并切换到新会话：" + label + " (`" + ref + "`)";
+            String display = created.session() == null ? "" : formatSessionDisplay(created.session());
+            String ref = created.session() == null ? null : created.session().targetRef();
+            if (ref != null && !display.isBlank()) {
+                sessionLabels.put(labelCacheKey(userAccount, ref), display);
             }
-            return "已创建并切换到新会话" + (ref.isBlank() ? "。" : "：" + ref);
+            return display.isBlank()
+                ? "已创建并切换到新会话。"
+                : "已创建并切换到新会话：" + display;
         }
         if (result instanceof OperationResult.WorkspaceList ws) {
             if (ws.items().isEmpty()) return "当前没有可用的工作区。";
             StringBuilder sb = new StringBuilder("可用工作区：\n");
             for (int i = 0; i < ws.items().size(); i++) {
                 var item = ws.items().get(i);
-                if (item.sessionWorkspaceRef() != null && item.label() != null && !item.label().isBlank()) {
-                    workspaceLabels.put(item.sessionWorkspaceRef(), item.label());
+                String display = formatWorkspaceDisplay(item);
+                if (item.sessionWorkspaceRef() != null && !display.isBlank()) {
+                    workspaceLabels.put(labelCacheKey(userAccount, item.sessionWorkspaceRef()), display);
                 }
-                sb.append(i + 1).append(". ").append(item.label()).append(" (`").append(item.sessionWorkspaceRef()).append("`)\n");
+                sb.append(i + 1).append(". ").append(display.isBlank() ? "未命名工作区" : display).append("\n");
             }
             sb.append("发送 /workspace 1 选择工作区，再发送 /new 新建会话。");
             return sb.toString();
@@ -1902,16 +1932,42 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         if (result instanceof OperationResult.WorkspaceSelect wsSel) {
             String wsRef = wsSel.selection() == null ? null : wsSel.selection().sessionWorkspaceRef();
             if (wsRef == null || wsRef.isBlank()) return "已更新当前工作区。";
-            String label = workspaceLabels.get(wsRef);
-            String display = (label != null && !label.isBlank()) ? (label + " (`" + wsRef + "`)") : ("`" + wsRef + "`");
-            return "已选择工作区：" + display + "，发送 /new 可在此工作区新建会话。";
+            String display = workspaceLabels.get(labelCacheKey(userAccount, wsRef));
+            if (display != null && !display.isBlank()) {
+                return "已选择工作区：" + display + "，发送 /new 可在此工作区新建会话。";
+            }
+            return "已选择工作区，发送 /new 可在此工作区新建会话。";
         }
         if (result instanceof OperationResult.SelectionGet sel) {
             String cur = sel.selection() == null ? null : sel.selection().targetRef();
-            return (cur == null || cur.isBlank()) ? "当前尚未绑定目标会话，请使用 /list 查看并发送 /use 1 切换。"
-                : "当前目标会话：" + cur;
+            if (cur == null || cur.isBlank()) {
+                return "当前尚未绑定目标会话，请使用 /list 查看并发送 /use 1 切换。";
+            }
+            String display = sessionLabels.get(labelCacheKey(userAccount, cur));
+            return (display != null && !display.isBlank())
+                ? "当前目标会话：" + display
+                : "当前已绑定目标会话。";
         }
         return "操作已完成。";
+    }
+
+    private static String formatWorkspaceDisplay(SessionWorkspace workspace) {
+        if (workspace == null || workspace.label() == null || workspace.label().isBlank()) return "";
+        String tag = formatLocationTag(workspace.location());
+        return tag.isEmpty() ? workspace.label() : workspace.label() + " " + tag;
+    }
+
+    private static String formatSessionDisplay(SessionSummary session) {
+        if (session == null || session.label() == null || session.label().isBlank()) return "";
+        String tag = session.workspace() == null ? "" : formatLocationTag(session.workspace().location());
+        return tag.isEmpty() ? session.label() : session.label() + " " + tag;
+    }
+
+    private static String formatLocationTag(String location) {
+        if (location == null || location.isBlank()) return "";
+        if ("cloud".equalsIgnoreCase(location)) return "[云端]";
+        if ("local".equalsIgnoreCase(location)) return "[本地]";
+        return "";
     }
 
     private static String nextMsgId() {

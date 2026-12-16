@@ -7,8 +7,15 @@ import java.util.List;
 public final class SessionAccess {
     private SessionAccess() {}
     /** Only a trusted backend adapter produces this verified catalog; no physical routing is public. */
-    /** Internal authenticated CoWork management context; never deserialized from page JSON. */
-    public record Manager(String principalRef,String authenticationRef,Instant validUntil,String subjectIssuer,String subject) {}
+    /** Internal authenticated CoWork management context; never deserialized from page JSON or persisted. */
+    public record Manager(String principalRef, String authenticationRef, Instant validUntil,
+                          String subjectIssuer, String subject, String userJwt) {
+        public Manager(String principalRef, String authenticationRef, Instant validUntil, String subjectIssuer, String subject) {
+            this(principalRef, authenticationRef, validUntil, subjectIssuer, subject, null);
+        }
+        public Manager { userJwt = userJwt == null || userJwt.isBlank() ? null : userJwt.trim(); }
+        @Override public String toString() { return "Manager[principalRef=" + principalRef + ", hasUserJwt=" + (userJwt != null) + "]"; }
+    }
     public record DegradedSource(String location, String serviceRef, String reason) {}
     public record Candidate(TargetSummary summary, TargetOwnership ownership, String workspaceLabel, String status,
                             String workspaceRef, String location) {

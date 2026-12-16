@@ -58,6 +58,8 @@ class CloudL3LiteRoutingTest {
     void cloudMultiUserLiteProtocolDelegationHintWakeupAndOfflineDesktopIsolation() throws Exception {
         String cloudWsId = "ws_000000000000000000000001";
         List<String> seenDelegationPaths = new CopyOnWriteArrayList<>();
+        List<String> seenBearerPaths = new CopyOnWriteArrayList<>();
+        List<String> seenAuthConflicts = new CopyOnWriteArrayList<>();
         AtomicInteger eventPulls = new AtomicInteger();
         var lastMsgRequestKey = new java.util.concurrent.atomic.AtomicReference<String>("");
 
@@ -66,22 +68,34 @@ class CloudL3LiteRoutingTest {
             String path = ex.getRequestURI().getPath();
             String query = ex.getRequestURI().getRawQuery();
             String del = ex.getRequestHeaders().getFirst("X-Channel-Delegation");
-            if (!path.endsWith("/capabilities") && del != null && !del.isBlank()) {
+            String auth = ex.getRequestHeaders().getFirst("Authorization");
+            if (del != null && !del.isBlank() && auth != null && !auth.isBlank()) {
+                seenAuthConflicts.add(ex.getRequestMethod() + " " + path);
+            }
+            if (del != null && !del.isBlank()) {
                 seenDelegationPaths.add(ex.getRequestMethod() + " " + path);
+            }
+            if (auth != null && !auth.isBlank()) {
+                seenBearerPaths.add(ex.getRequestMethod() + " " + path + " => " + auth);
             }
             int status = 200;
             String body;
             if (path.equals("/api/v1/channel/v1/capabilities")) {
-                body = """
-                    {"protocol_version":"2","profile":"personal-text-lite-v2","deployment_mode":"cloud-multi-user",
-                     "backend_id":"cloud-backend","operations":{"session_read":true,"session_create":true,
-                     "message_submit":true,"interaction_response":true,"session_resume":false,
-                     "events_paginated":true,"receipts_lookup":true,"history_read":true},
-                     "limits":{"max_body_bytes":1048576,"max_text_bytes":65536,"max_event_page_limit":200}}""";
-            } else if (path.equals("/api/v1/channel/v1/sessions") && "GET".equals(ex.getRequestMethod())) {
                 if (del == null || del.isBlank()) {
                     status = 401;
-                    body = "{\"error\":{\"code\":\"AUTH_REQUIRED\",\"message\":\"missing delegation\"}}";
+                    body = "{\"error\":{\"code\":\"AUTH_REQUIRED\",\"message\":\"missing capabilities delegation\"}}";
+                } else {
+                    body = """
+                        {"protocol_version":"2","profile":"personal-text-lite-v2","deployment_mode":"cloud-multi-user",
+                         "backend_id":"cloud-backend","operations":{"session_read":true,"session_create":true,
+                         "message_submit":true,"interaction_response":true,"session_resume":false,
+                         "events_paginated":true,"receipts_lookup":true,"history_read":true},
+                         "limits":{"max_body_bytes":1048576,"max_text_bytes":65536,"max_event_page_limit":200}}""";
+                }
+            } else if (path.equals("/api/v1/channel/v1/sessions") && "GET".equals(ex.getRequestMethod())) {
+                if ((del == null || del.isBlank()) && (auth == null || !auth.startsWith("Bearer "))) {
+                    status = 401;
+                    body = "{\"error\":{\"code\":\"AUTH_REQUIRED\",\"message\":\"missing delegation or user jwt\"}}";
                 } else {
                     body = """
                         {"backend_id":"cloud-backend","resource_epoch":1,"sessions":["ses-cloud-1"],
@@ -168,6 +182,11 @@ class CloudL3LiteRoutingTest {
                 return null;
             }
             @Override
+            public Delegation capabilitiesDelegation(String serviceRef, String path) {
+                if (!"svc-cloud".equals(serviceRef)) return null;
+                return new Delegation("signed-capabilities-delegation", "w3", "", Instant.now().plusSeconds(60));
+            }
+            @Override
             public Delegation catalogIdentity(TrustedCall call, String serviceRef) {
                 if (!"user-alice".equals(call.principalRef())) return null;
                 String subject = "svc-cloud".equals(serviceRef) ? "surrogate-alice" : "alice";
@@ -185,17 +204,28 @@ class CloudL3LiteRoutingTest {
         try (Db db = TestFixtures.db(temporary);
              L3Module l3 = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(), intake,
                  ServiceCredentialResolver.NOOP, identities)) {
-            // 1. Offline desktop service (unreachable port) + Online cloud L3-lite service
+            // 1. Offline desktop service (unreachable port) + Online cloud L3-lite service (no static credentialRef)
             l3.registry().upsertService(new BackendService("svc-desktop-offline", TestFixtures.TENANT, TestFixtures.WORKSPACE,
                 "Offline Desktop", "http://127.0.0.1:1", AccessType.LOCAL, "cred-d", true));
             l3.registry().upsertService(new BackendService("svc-cloud", TestFixtures.TENANT, TestFixtures.WORKSPACE,
-                "Cloud Runtime", "http://127.0.0.1:" + cloudServer.getAddress().getPort(), AccessType.CLOUD, "cred-c", true));
+                "Cloud Runtime", "http://127.0.0.1:" + cloudServer.getAddress().getPort(), AccessType.CLOUD, null, true));
             l3.lite().setProtocolMode("svc-cloud", L3LiteClient.MODE_LITE_V2);
+
+            // 2a. Track 1: Live Substrate user JWT pass-through (desktop control plane) sends Authorization: Bearer <jwt>,
+            //     never X-Channel-Delegation and never static service token.
+            TrustedCall aliceWithLiveJwt = new TrustedCall(TestFixtures.TENANT, TestFixtures.WORKSPACE, "entry-1",
+                "user-alice", "auth-1", 1, Instant.now().plusSeconds(60), null, "live-substrate-jwt-token");
+            var jwtCatalog = l3.access().discoverOwnedSessions(aliceWithLiveJwt).toCompletableFuture().join();
+            assertEquals(1, jwtCatalog.candidates().size());
+            assertTrue(seenBearerPaths.contains("GET /api/v1/channel/v1/sessions => Bearer live-substrate-jwt-token"));
+            assertTrue(seenDelegationPaths.contains("GET /api/v1/channel/v1/capabilities"));
+            assertFalse(seenDelegationPaths.contains("GET /api/v1/channel/v1/sessions"),
+                "Live user JWT pass-through must not attach X-Channel-Delegation");
 
             TrustedCall alice = new TrustedCall(TestFixtures.TENANT, TestFixtures.WORKSPACE, "entry-1", "user-alice", "auth-1", 1,
                 Instant.now().plusSeconds(60));
 
-            // 2. Discover succeeds despite offline desktop; reports degraded local source & cloud candidate
+            // 2b. Track 2: Discover without live user JWT uses X-Channel-Delegation (no Authorization header)
             var catalog = l3.access().discoverOwnedSessions(alice).toCompletableFuture().join();
             assertEquals(1, catalog.candidates().size());
             var candidate = catalog.candidates().getFirst();
@@ -240,6 +270,7 @@ class CloudL3LiteRoutingTest {
             }
             assertEquals(1, intake.received().size());
             assertTrue(seenDelegationPaths.contains("GET /api/v1/channel/v1/sessions/ses-cloud-1/events"));
+            assertTrue(seenAuthConflicts.isEmpty(), "Never send both Authorization and X-Channel-Delegation: " + seenAuthConflicts);
         } finally {
             cloudServer.stop(0);
         }

@@ -51,8 +51,14 @@ final class BackendProtocol {
         if (cached != null && cached.expiresAt().isAfter(now)) {
             return cached.node();
         }
-        JsonNode fresh = successful(client.exchange(service,"GET",PREFIX + "/capabilities",null,
-            Map.of("X-Channel-Features",features)));
+        Map<String, String> headers = new java.util.HashMap<>();
+        headers.put("X-Channel-Features", features);
+        String capPath = PREFIX + "/capabilities";
+        var capDelegation = identities.capabilitiesDelegation(service.serviceRef(), capPath);
+        if (capDelegation != null && capDelegation.protectedProof() != null && !capDelegation.protectedProof().isBlank()) {
+            headers.put("X-Channel-Delegation", capDelegation.protectedProof());
+        }
+        JsonNode fresh = successful(client.exchange(service, "GET", capPath, null, headers));
         capsCache.put(cacheKey, new CachedCaps(fresh, now.plusSeconds(30)));
         return fresh;
     }

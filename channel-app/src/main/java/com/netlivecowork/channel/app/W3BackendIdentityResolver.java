@@ -156,10 +156,41 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
         if ("w3-cloud-lite".equals(service.adapterId()) && text(principalRef)) {
             String surrogate = principalToSurrogate.get(principalRef);
             if (text(surrogate)) {
-                return new ChannelProperties.Principal(principalRef, "w3", surrogate, "env:NLC_CHANNEL_DELEGATION_SECRET");
+                return new ChannelProperties.Principal(principalRef, "w3", surrogate, "cloud-keyring");
             }
         }
         return null;
+    }
+
+    private CloudDelegationKeyring cloudKeyring() {
+        try { return CloudDelegationKeyring.resolve(credentials); }
+        catch (RuntimeException e) { log.warn("cloud delegation keyring unavailable ({})", e.getMessage()); return null; }
+    }
+
+    private Delegation signCloudJws(CloudDelegationKeyring keyring, Registration reg, String sub, String sessionId,
+                                    long epoch, String action, String method, String path, String bodySha,
+                                    Instant now, Instant expires) {
+        String scope = ("session.create".equals(action) || "message.submit".equals(action) || "interaction.respond".equals(action))
+            ? "channel:write" : "channel:read";
+        var payload = Json.obj().put("iss", CloudDelegationKeyring.DELEGATION_ISS)
+            .put("scope", scope).put("backend_id", reg.backendId()).put("client_id", reg.clientId())
+            .put("tenant_id", reg.tenantId()).put("workspace_id", reg.workspaceId())
+            .put("resource_epoch", epoch).put("action", action).put("http_method", method).put("http_path", path)
+            .put("body_sha256", bodySha).put("iat", now.getEpochSecond()).put("exp", expires.getEpochSecond());
+        if (sub == null) payload.putNull("sub"); else payload.put("sub", sub);
+        if (sessionId == null) payload.putNull("session_id"); else payload.put("session_id", sessionId);
+        return new Delegation(keyring.signJws(payload, CloudDelegationKeyring.DELEGATION_TYP), "w3", sub == null ? "" : sub, expires);
+    }
+
+    @Override
+    public Delegation capabilitiesDelegation(String serviceRef, String path) {
+        var service = findEnabledService(serviceRef);
+        var reg = service != null && "w3-cloud-lite".equals(service.adapterId()) && text(path) ? registration(serviceRef) : null;
+        var keyring = reg != null ? cloudKeyring() : null;
+        if (keyring == null) return null;
+        Instant now = clock.instant();
+        return signCloudJws(keyring, reg, null, null, 1L, "capabilities.read", "GET", path,
+            ProtocolJson.digest(Json.obj()), now, now.plusSeconds(45));
     }
 
     @Override
@@ -175,10 +206,18 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
             && resolvePrincipal(item, call.principalRef()) != null).findFirst().orElse(null);
         if (service == null) return null;
         var principal = resolvePrincipal(service, call.principalRef());
-        if (principal == null || !text(principal.sessionProofRef())) return null;
-        Instant expires = clock.instant().plusSeconds(45);
+        if (principal == null) return null;
+        Instant now = clock.instant();
+        Instant expires = now.plusSeconds(45);
         if (call.deadline() != null && call.deadline().isBefore(expires)) expires = call.deadline();
-        if (!expires.isAfter(clock.instant())) return null;
+        if (!expires.isAfter(now)) return null;
+        if ("w3-cloud-lite".equals(service.adapterId())) {
+            var keyring = cloudKeyring();
+            var reg = keyring != null ? registration(service.serviceRef()) : null;
+            return reg == null ? null : signCloudJws(keyring, reg, principal.subject(), binding.sessionId(),
+                binding.resourceEpoch(), binding.action(), binding.method(), binding.path(), binding.bodySha256(), now, expires);
+        }
+        if (!text(principal.sessionProofRef())) return null;
         String proof = proof(service.serviceRef(),principal);
         if (!text(proof)) return null;
         var payload = Json.obj().put("backend_id", binding.backendId()).put("client_id", binding.clientId())
@@ -209,14 +248,16 @@ final class W3BackendIdentityResolver implements BackendIdentityResolver {
         var service = findEnabledService(serviceRef);
         if (service == null || registration(serviceRef) == null) return null;
         var principal = resolvePrincipal(service, call.principalRef());
-        if(principal==null || !text(principal.sessionProofRef())) return null;
-        Instant expiry=clock.instant().plusSeconds(30);
-        if(call.deadline()!=null && call.deadline().isBefore(expiry)) expiry=call.deadline();
-        String proof=proof(serviceRef,principal);
+        if (principal == null) return null;
+        Instant expiry = clock.instant().plusSeconds(30);
+        if (call.deadline() != null && call.deadline().isBefore(expiry)) expiry = call.deadline();
         if ("w3-cloud-lite".equals(service.adapterId())) {
-            if (!text(proof)) return null;
+            boolean hasLiveJwt = call.userJwt() != null && !call.userJwt().isBlank();
+            if (!hasLiveJwt && cloudKeyring() == null) return null;
             return new Delegation("cloud-lite", principal.subjectIssuer(), principal.subject(), expiry);
         }
+        if (!text(principal.sessionProofRef())) return null;
+        String proof=proof(serviceRef,principal);
         if (!text(proof)) {
             // Auto-enrolled single-user desktop L3-lite services continue working across Channel restarts
             // without requiring an in-memory W3 desktop proof.

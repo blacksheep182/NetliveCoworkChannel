@@ -125,12 +125,16 @@ final class PythonBackendClient implements BackendTransport {
 
     public Reply exchange(BackendService service, String method, String pathAndQuery, String jsonBody,
                    java.util.Map<String, String> headers) throws IOException, InterruptedException {
-        HttpRequest.Builder builder = request(service, method, pathAndQuery);
-        headers.forEach(builder::header);
+        boolean hasExplicitAuth = headers.keySet().stream().anyMatch(k -> "authorization".equalsIgnoreCase(k));
+        boolean hasExplicitContentType = headers.keySet().stream().anyMatch(k -> "content-type".equalsIgnoreCase(k));
+        HttpRequest.Builder builder = request(service, method, pathAndQuery, !hasExplicitAuth);
+        headers.forEach(builder::setHeader);
         if (jsonBody == null) {
             builder.method(method, HttpRequest.BodyPublishers.noBody());
         } else {
-            builder.header("Content-Type", "application/json; charset=utf-8");
+            if (!hasExplicitContentType) {
+                builder.setHeader("Content-Type", "application/json; charset=utf-8");
+            }
             builder.method(method, HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8));
         }
         return readResponse(builder.build(), response -> {
@@ -182,12 +186,18 @@ final class PythonBackendClient implements BackendTransport {
     }
 
     private HttpRequest.Builder request(BackendService service, String method, String pathAndQuery) {
+        return request(service, method, pathAndQuery, true);
+    }
+
+    private HttpRequest.Builder request(BackendService service, String method, String pathAndQuery, boolean includeServiceAuth) {
         HttpRequest.Builder builder = HttpRequest.newBuilder(uri(service.baseUrl(), pathAndQuery))
             .timeout(Duration.ofMillis(settings.httpTimeoutMs()))
             .header("Accept", "application/json");
-        String token = token(service);
-        if (token != null) {
-            builder.header("Authorization", "Bearer " + token);
+        if (includeServiceAuth) {
+            String token = token(service);
+            if (token != null) {
+                builder.header("Authorization", "Bearer " + token);
+            }
         }
         return builder;
     }

@@ -233,6 +233,27 @@ public final class ChannelRuntime implements AutoCloseable {
         }
     }
 
+    void verifyCloudHint(String hintAuth, String serviceRef, String sessionId, String kind) {
+        var service = l3.registry().service(serviceRef);
+        if (service == null || !service.enabled()) {
+            throw new com.netlivecowork.channel.contract.ChannelContractException(
+                com.netlivecowork.channel.contract.ChannelErrorCode.AUTH_REQUIRED,
+                "Unknown or disabled backend service");
+        }
+        CloudDelegationKeyring keyring;
+        try {
+            keyring = CloudDelegationKeyring.resolve(credentials);
+        } catch (RuntimeException e) {
+            keyring = null;
+        }
+        if (keyring == null) {
+            throw new com.netlivecowork.channel.contract.ChannelContractException(
+                com.netlivecowork.channel.contract.ChannelErrorCode.AUTH_REQUIRED,
+                "Cloud hint verification keyring is not configured");
+        }
+        keyring.verifyHint(hintAuth, serviceRef, sessionId, kind, Clock.systemUTC());
+    }
+
     com.netlivecowork.channel.contract.SessionAccess.Manager coworkManager(String serviceRef,String authorization,String protectedProof) {
         return coworkManager(serviceRef, authorization, protectedProof, null);
     }
@@ -242,6 +263,7 @@ public final class ChannelRuntime implements AutoCloseable {
         try {
             var manager=l3.access().verifySessionManager(serviceRef,protectedProof).toCompletableFuture().get(20,java.util.concurrent.TimeUnit.SECONDS);
             identities.useVerifiedDesktopProof(serviceRef,manager,protectedProof);
+            String verifiedLiveJwt = null;
             if (userJwt != null && !userJwt.isBlank()
                     && !com.netlivecowork.channel.infra.SubstrateJwtVerifier.configuredSecret().isBlank()) {
                 try {
@@ -249,12 +271,15 @@ public final class ChannelRuntime implements AutoCloseable {
                     var claims = com.netlivecowork.channel.infra.SubstrateJwtVerifier.verify(raw);
                     if (claims != null && manager.principalRef().equals(claims.principalRef())) {
                         recordUserIdentity(manager.principalRef(), claims.username(), claims.surrogateId());
+                        verifiedLiveJwt = raw;
                     }
                 } catch (RuntimeException ignored) {
                     // Optional user JWT refresh never blocks desktop management calls.
                 }
             }
-            return manager;
+            return verifiedLiveJwt == null ? manager : new com.netlivecowork.channel.contract.SessionAccess.Manager(
+                manager.principalRef(), manager.authenticationRef(), manager.validUntil(),
+                manager.subjectIssuer(), manager.subject(), verifiedLiveJwt);
         }catch(java.util.concurrent.ExecutionException e){if(e.getCause()instanceof RuntimeException r)throw r;throw new IllegalStateException(e);}
         catch(InterruptedException e){Thread.currentThread().interrupt();throw new IllegalStateException("Authentication interrupted");}
         catch(java.util.concurrent.TimeoutException e){throw new com.netlivecowork.channel.contract.ChannelContractException(com.netlivecowork.channel.contract.ChannelErrorCode.UNAVAILABLE,"CoWork authentication unavailable");}
@@ -429,10 +454,12 @@ public final class ChannelRuntime implements AutoCloseable {
 
     private void registerServicesAndTargets() {
         for (ChannelProperties.Service service : properties.services()) {
+            boolean isCloudLite = "w3-cloud-lite".equals(service.adapterId());
+            String credRef = isCloudLite ? null : service.credentialRef();
             l3.registry().upsertService(new BackendService(service.serviceRef(), properties.tenantRef(),
                 properties.workspaceRef(), service.label(), service.baseUrl(),
-                parseAccessType(service.accessType()), service.credentialRef(), service.enabled(),service.deviceRef()));
-            if ("w3-cloud-lite".equals(service.adapterId())) {
+                parseAccessType(service.accessType()), credRef, service.enabled(), service.deviceRef()));
+            if (isCloudLite) {
                 l3.lite().setProtocolMode(service.serviceRef(), com.netlivecowork.channel.l3.L3LiteClient.MODE_LITE_V2);
             }
         }

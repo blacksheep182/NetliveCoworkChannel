@@ -191,7 +191,7 @@ public final class L2Module implements AutoCloseable {
             throw new com.netlivecowork.channel.contract.ChannelContractException(com.netlivecowork.channel.contract.ChannelErrorCode.AUTH_REQUIRED,"Current authenticated CoWork context is required");
     }
     private com.netlivecowork.channel.contract.TrustedCall managerCall(com.netlivecowork.channel.contract.SessionAccess.Manager m) {
-        requireManager(m);return new com.netlivecowork.channel.contract.TrustedCall(settings.tenantRef(),settings.workspaceRef(),"cowork-management",m.principalRef(),m.authenticationRef(),0,m.validUntil());
+        requireManager(m);return new com.netlivecowork.channel.contract.TrustedCall(settings.tenantRef(),settings.workspaceRef(),"cowork-management",m.principalRef(),m.authenticationRef(),0,m.validUntil(),null,m.userJwt());
     }
     public com.netlivecowork.channel.contract.SessionAccess.View getSessionAccess(com.netlivecowork.channel.contract.SessionAccess.Manager m) {return sessionAccess.get(managerCall(m),()->requireManager(m));}
     public com.netlivecowork.channel.contract.SessionAccess.Saved saveSessionAccess(com.netlivecowork.channel.contract.SessionAccess.Manager m,com.netlivecowork.channel.contract.SessionAccess.Save request) {return sessionAccess.save(managerCall(m),request,()->requireManager(m));}
