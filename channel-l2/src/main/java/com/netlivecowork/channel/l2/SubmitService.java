@@ -4,7 +4,9 @@ import com.netlivecowork.channel.contract.Actor;
 import com.netlivecowork.channel.contract.ChannelContractException;
 import com.netlivecowork.channel.contract.ChannelError;
 import com.netlivecowork.channel.contract.ChannelErrorCode;
+import com.netlivecowork.channel.contract.ChannelLocale;
 import com.netlivecowork.channel.contract.ChannelMessage;
+import com.netlivecowork.channel.contract.ChannelMessages;
 import com.netlivecowork.channel.contract.ChannelOperation;
 import com.netlivecowork.channel.contract.ChannelResponse;
 import com.netlivecowork.channel.contract.CommandPacket;
@@ -46,7 +48,6 @@ import java.util.function.Supplier;
  */
 public final class SubmitService {
 
-    private static final String GROUP_NAVIGATION_MESSAGE = "当前群聊不支持查看或绑定个人会话，请在与助手的私聊中操作。";
     private final NavigationService navigation;
     private final SessionCreationService creation;
     private final Db db;
@@ -59,12 +60,22 @@ public final class SubmitService {
     private final BackendDispatcher dispatcher;
     private final GrantService grants;
     private final WelinkGroupAccess welinkGroups;
+    private final UserLocaleService locales;
     private final com.netlivecowork.channel.contract.port.AdapterCatalog catalog;
 
     public SubmitService(Db db, Clock clock, L2Settings settings, DirectoryRepository directory,
                          RequestRepository requests, DeliveryRepository deliveries,
                          CommandInterpreter interpreter, BackendDispatcher dispatcher, GrantService grants,
                          com.netlivecowork.channel.contract.port.AdapterCatalog catalog, WelinkGroupAccess welinkGroups) {
+        this(db, clock, settings, directory, requests, deliveries, interpreter, dispatcher, grants, catalog,
+            welinkGroups, UserLocaleService.fixed(settings == null ? ChannelLocale.ZH : settings.defaultLocale()));
+    }
+
+    SubmitService(Db db, Clock clock, L2Settings settings, DirectoryRepository directory,
+                  RequestRepository requests, DeliveryRepository deliveries,
+                  CommandInterpreter interpreter, BackendDispatcher dispatcher, GrantService grants,
+                  com.netlivecowork.channel.contract.port.AdapterCatalog catalog, WelinkGroupAccess welinkGroups,
+                  UserLocaleService locales) {
         this.db = db;
         this.clock = clock;
         this.settings = settings;
@@ -75,6 +86,7 @@ public final class SubmitService {
         this.dispatcher = dispatcher;
         this.grants = grants;
         this.welinkGroups = welinkGroups;
+        this.locales = locales == null ? UserLocaleService.fixed(ChannelLocale.ZH) : locales;
         this.catalog = catalog;
         this.navigation = new NavigationService(db,directory,grants,dispatcher);
         this.creation = new SessionCreationService(db,clock,directory,dispatcher,grants,requests,settings);
@@ -112,8 +124,10 @@ public final class SubmitService {
                 "shared group scopes are not supported");
         }
 
+        ChannelLocale locale = locales.get(admission.callerRef());
         if (admittedScope != null && admittedScope.shared() && CommandInterpreter.privateNavigation(request.operation())) {
-            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, GROUP_NAVIGATION_MESSAGE);
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
+                ChannelMessages.groupNavigationUnsupported(locale));
         }
         requireWelinkGroupAction(entry, admission, admittedScope, request.operation());
 
@@ -141,6 +155,16 @@ public final class SubmitService {
             return creation.submit(entry,admission,request,scopeRef,replyTarget,create,()->requireBindingCurrent(entry,admission));
         }
         return switch (operation) {
+            case ChannelOperation.CommandHelp help -> local(entry, admission, request, scopeRef, help,
+                () -> new OperationResult.CommandHelp(ChannelMessages.help(locales.get(admission.callerRef()))));
+            case ChannelOperation.LocaleSet set -> local(entry, admission, request, scopeRef, set, () -> {
+                if (set.locale() == null) {
+                    return new OperationResult.LocaleSet(locales.get(admission.callerRef()).wire(), false);
+                }
+                ChannelLocale updated = locales.set(admission.callerRef(),
+                    ChannelLocale.parseOrDefault(set.locale(), locales.defaultLocale()));
+                return new OperationResult.LocaleSet(updated.wire(), true);
+            });
             case ChannelOperation.SelectionGet get -> local(entry,admission,request,scopeRef,get,()-> {
                 requirePrivateScope(entry,tenant,workspace,scopeRef);
                 return new OperationResult.SelectionGet(navigation.current(entry,scopeRef,admission.callerRef()));
@@ -151,13 +175,13 @@ public final class SubmitService {
             });
             case ChannelOperation.WorkspaceSelect select -> local(entry,admission,request,scopeRef,select,()-> {
                 requirePrivateScope(entry,tenant,workspace,scopeRef);
-                return navigation.select(entry,scopeRef,admission.callerRef(),select,metadata);
+                return navigation.select(entry,scopeRef,admission.callerRef(),select,metadata,locale);
             });
             case ChannelOperation.SessionSelect select -> local(entry, admission, request, scopeRef, select,
-                () -> selectResult(tenant, workspace, scopeRef, select, admission, metadata));
+                () -> selectResult(tenant, workspace, scopeRef, select, admission, metadata, locale));
             case ChannelOperation.SessionList list -> local(entry, admission, request, scopeRef, list,
                 () -> sessionListResult(list, entry, scopeRef, admission.callerRef(), metadata));
-            default -> backend(entry, admission, request, scopeRef, replyTarget, admittedScope, operation);
+            default -> backend(entry, admission, request, scopeRef, replyTarget, admittedScope, operation, locale);
         };
     }
 
@@ -258,26 +282,28 @@ public final class SubmitService {
 
     private OperationResult selectResult(String tenant, String workspace, String scopeRef,
                                          ChannelOperation.SessionSelect select,
-                                         DirectoryRepository.AdmissionRow admission, List<com.netlivecowork.channel.contract.SessionSummary> metadata) {
+                                         DirectoryRepository.AdmissionRow admission,
+                                         List<com.netlivecowork.channel.contract.SessionSummary> metadata,
+                                         ChannelLocale locale) {
         if (scopeRef == null) {
             throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
-                "session.select requires a scope");
+                ChannelMessages.boundScopeRequired(locale, "/use"));
         }
         DirectoryRepository.ScopeRow scope = requireScope(tenant, workspace, scopeRef);
-        DirectoryRepository.TargetRow target = requireTarget(tenant, workspace, admission.entryRef(), select.targetRef(), admission.callerRef(), "session.select");
-        requireTarget(tenant, workspace, admission.entryRef(), select.targetRef(), admission.callerRef(), "target.read");
+        DirectoryRepository.TargetRow target = requireTarget(tenant, workspace, admission.entryRef(), select.targetRef(), admission.callerRef(), "session.select", locale);
+        requireTarget(tenant, workspace, admission.entryRef(), select.targetRef(), admission.callerRef(), "target.read", locale);
         if (scope.shared()) throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, "verified shared membership is required");
         var item=metadata.stream().filter(s->select.targetRef().equals(s.targetRef())).findFirst()
-            .orElseThrow(()->new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Session metadata is not authorized"));
+            .orElseThrow(()->new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, ChannelMessages.targetNotAuthorized(locale)));
         var prior=directory.binding(tenant,workspace,scopeRef);
         String sessionWorkspace=item.workspace()==null?null:item.workspace().sessionWorkspaceRef();
         if(prior!=null && prior.sessionWorkspaceRef()!=null && !prior.sessionWorkspaceRef().equals(sessionWorkspace))
-            throw new ChannelContractException(ChannelErrorCode.BINDING_CONFLICT,"Select the session's workspace first");
+            throw new ChannelContractException(ChannelErrorCode.BINDING_CONFLICT, ChannelMessages.crossWorkspaceSession(locale));
         boolean updated = directory.compareAndSetSelection(tenant, workspace, scopeRef, sessionWorkspace,target.targetRef(),
             select.expectedBindingRevision(), admission.callerRef());
         if (!updated) {
             throw new ChannelContractException(ChannelErrorCode.BINDING_CONFLICT,
-                "scope binding revision changed; re-read and choose again");
+                ChannelMessages.selectionChanged(locale));
         }
         DirectoryRepository.BindingRow binding = directory.binding(tenant, workspace, scopeRef);
         return new OperationResult.SessionSelect(scopeRef, target.targetRef(),
@@ -332,17 +358,16 @@ public final class SubmitService {
     }
 
     private DirectoryRepository.TargetRow requireTarget(String tenant, String workspace, String entryRef, String targetRef,
-                                                        String callerRef, String action) {
+                                                        String callerRef, String action, ChannelLocale locale) {
         DirectoryRepository.TargetRow target = directory.target(targetRef);
         if (target == null || !target.tenantRef().equals(tenant) || !target.workspaceRef().equals(workspace)) {
             throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
-                "target is not available to this caller");
+                ChannelMessages.targetNotAuthorized(locale));
         }
         // 有可信归属时：所有者本人，或覆盖该动作的有效个人 Grant 才放行（v2.11 §2.4）。
-        String owner = directory.targetOwner(targetRef);
         if (!grants.canAct(tenant, workspace, entryRef, callerRef, targetRef, action)) {
             throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
-                "caller is not authorized for this target action (owner=" + owner + ", action=" + action + ")");
+                ChannelMessages.targetNotAuthorized(locale));
         }
         return target;
     }
@@ -407,6 +432,8 @@ public final class SubmitService {
             case ChannelOperation.SelectionGet ignored -> new CommandPayload.SelectionGet();
             case ChannelOperation.WorkspaceList ignored -> new CommandPayload.WorkspaceList();
             case ChannelOperation.WorkspaceSelect select -> new CommandPayload.WorkspaceSelect(scopeRef,select.sessionWorkspaceRef(),select.expectedBindingRevision());
+            case ChannelOperation.CommandHelp ignored -> new CommandPayload.CommandHelp();
+            case ChannelOperation.LocaleSet set -> new CommandPayload.LocaleSet(set.locale());
             default -> throw new ChannelContractException(ChannelErrorCode.UNSUPPORTED_CAPABILITY,
                 "operation is not executed locally: " + operation.type());
         };
@@ -416,7 +443,8 @@ public final class SubmitService {
 
     private ChannelResponse backend(EntryConfig entry, DirectoryRepository.AdmissionRow admission,
                                     IngressRequest request, String scopeRef, String replyTarget,
-                                     DirectoryRepository.ScopeRow scope, ChannelOperation operation) {
+                                     DirectoryRepository.ScopeRow scope, ChannelOperation operation,
+                                     ChannelLocale locale) {
         String tenant = entry.tenantRef();
         String workspace = entry.workspaceRef();
         CommandType type = CommandType.ofOperation(operation);
@@ -435,9 +463,11 @@ public final class SubmitService {
                     : boundTarget(tenant, workspace, scopeRef);
                 if (targetRef == null) {
                     if (scopeRef != null && requireScope(tenant, workspace, scopeRef).shared())
-                        throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, GROUP_NAVIGATION_MESSAGE);
+                        throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
+                            ChannelMessages.groupNavigationUnsupported(locale));
+                    boolean hasWorkspace = currentSelection != null && currentSelection.sessionWorkspaceRef() != null;
                     throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
-                        "no target selected for this scope; use /use or pass an explicit target");
+                        ChannelMessages.noSessionSelected(locale, hasWorkspace));
                 }
                 String principal = admission.callerRef();
                 if (scope == null || !scope.shared()) {
@@ -450,11 +480,12 @@ public final class SubmitService {
                 }
                 if (isWelinkGroup(entry, scope)) {
                     if (dispatcher.groupReadiness(entry, principal, targetRef) == com.netlivecowork.channel.contract.port.BackendAccessPort.GroupReadiness.OFFLINE) {
-                        throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "The CoWork Host is offline");
+                        throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,
+                            ChannelMessages.coworkHostOffline(locale));
                     }
                 } else {
-                    requireTarget(tenant, workspace, admission.entryRef(), targetRef, principal, "input.submit");
-                    requireTarget(tenant, workspace, admission.entryRef(), targetRef, principal, "target.read");
+                    requireTarget(tenant, workspace, admission.entryRef(), targetRef, principal, "input.submit", locale);
+                    requireTarget(tenant, workspace, admission.entryRef(), targetRef, principal, "target.read", locale);
                 }
                 requireBoundCaller(admission.callerRef());
                 DirectoryRepository.DestinationRow destination = requireDestination(tenant, workspace,
@@ -472,14 +503,14 @@ public final class SubmitService {
                 payload = new CommandPayload.SessionList(list.agentRef(), list.page());
             case ChannelOperation.SessionGet get -> {
                 targetRef = get.targetRef();
-                requireTarget(tenant, workspace, admission.entryRef(), targetRef, admission.callerRef(), "target.read");
+                requireTarget(tenant, workspace, admission.entryRef(), targetRef, admission.callerRef(), "target.read", locale);
                 payload = new CommandPayload.SessionGet();
             }
             case ChannelOperation.SessionResume resume -> {
                 targetRef = resume.targetRef();
                 String principal = admission.callerRef();
-                requireTarget(tenant,workspace,admission.entryRef(),targetRef,principal,"target.read");
-                requireTarget(tenant,workspace,admission.entryRef(),targetRef,principal,"input.submit");
+                requireTarget(tenant,workspace,admission.entryRef(),targetRef,principal,"target.read", locale);
+                requireTarget(tenant,workspace,admission.entryRef(),targetRef,principal,"input.submit", locale);
                 payload = new CommandPayload.SessionResume();
             }
             case ChannelOperation.TaskGet get -> {
@@ -564,13 +595,14 @@ public final class SubmitService {
             }
             if (packet.type()==CommandType.INPUT_SUBMIT && request.operation() instanceof ChannelOperation.InputSubmit input) {
                 var binding=directory.binding(entry.tenantRef(),entry.workspaceRef(),scopeRef);
+                ChannelLocale locale = locales.get(admission.callerRef());
                 // Explicit legacy writes remain supported only before a scope uses navigation.
                 // Normal adapters always provide the revision. Resolution and acceptance compete with CAS.
                 if(selectionRevision!=null) {
                     if(binding==null || binding.revision()!=selectionRevision
-                        || !java.util.Objects.equals(binding.targetRef(),packet.context().targetRef())) throw NavigationService.conflict();
+                        || !java.util.Objects.equals(binding.targetRef(),packet.context().targetRef())) throw NavigationService.conflict(locale);
                 } else if(input.targetRef()==null || binding!=null) {
-                    if(binding==null || !java.util.Objects.equals(binding.targetRef(),packet.context().targetRef()))throw NavigationService.conflict();
+                    if(binding==null || !java.util.Objects.equals(binding.targetRef(),packet.context().targetRef()))throw NavigationService.conflict(locale);
                 }
             }
             if (group) {

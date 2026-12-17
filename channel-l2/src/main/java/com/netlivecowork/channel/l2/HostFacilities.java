@@ -58,12 +58,24 @@ public final class HostFacilities {
     private final SessionHistoryService history;
     private final DurableInboxService inbox;
     private final WelinkGroupAccess welinkGroups;
+    private final UserLocaleService locales;
 
     public HostFacilities(Clock clock, AdmissionService admission, EventSink events, EntryRepository entries,
                           DirectoryRepository directory, DeliveryRepository deliveries,
                           BackendAccessPort backend, SecretBox secretBox,
                           InboundDispositionFactory dispositions, UserSessionAccessService sessionAccess,
                           SessionHistoryService history, DurableInboxService inbox, WelinkGroupAccess welinkGroups) {
+        this(clock, admission, events, entries, directory, deliveries, backend, secretBox, dispositions,
+            sessionAccess, history, inbox, welinkGroups,
+            UserLocaleService.fixed(com.netlivecowork.channel.contract.ChannelLocale.ZH));
+    }
+
+    HostFacilities(Clock clock, AdmissionService admission, EventSink events, EntryRepository entries,
+                   DirectoryRepository directory, DeliveryRepository deliveries,
+                   BackendAccessPort backend, SecretBox secretBox,
+                   InboundDispositionFactory dispositions, UserSessionAccessService sessionAccess,
+                   SessionHistoryService history, DurableInboxService inbox, WelinkGroupAccess welinkGroups,
+                   UserLocaleService locales) {
         this.clock = clock;
         this.admission = admission;
         this.events = events;
@@ -77,6 +89,8 @@ public final class HostFacilities {
         this.history = history;
         this.inbox = inbox;
         this.welinkGroups = welinkGroups;
+        this.locales = locales == null
+            ? UserLocaleService.fixed(com.netlivecowork.channel.contract.ChannelLocale.ZH) : locales;
     }
 
     public AdapterHost hostFor(EntryConfig entry, String adapterVersion) {
@@ -171,6 +185,14 @@ public final class HostFacilities {
                 return guard(() -> {
                     admission.closeWelinkRun(currentWelinkEntry(entry, hostGeneration), runId, toolSessionId);
                     return null;
+                });
+            }
+
+            @Override
+            public CompletionStage<com.netlivecowork.channel.contract.ChannelLocale> resolveLocale(String externalSubjectKey) {
+                return guard(() -> {
+                    requireHostCurrent(entry, hostGeneration);
+                    return locales.resolveForEntry(entry, directory, externalSubjectKey);
                 });
             }
 

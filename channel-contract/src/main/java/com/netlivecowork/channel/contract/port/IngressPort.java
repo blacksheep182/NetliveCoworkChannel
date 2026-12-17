@@ -37,6 +37,12 @@ public interface IngressPort {
         return java.util.concurrent.CompletableFuture.completedFuture(null);
     }
 
+    /** 查询外部发送人（或当前入口所有者）的交互语言偏好。 */
+    default CompletionStage<com.netlivecowork.channel.contract.ChannelLocale> resolveLocale(String externalSubjectKey) {
+        return java.util.concurrent.CompletableFuture.completedFuture(
+            com.netlivecowork.channel.contract.ChannelLocale.ZH);
+    }
+
     /** Adapter history capability is only a ceiling; L2 still checks identity and history.read. */
     default CompletionStage<com.netlivecowork.channel.contract.SessionHistory.Page> queryHistory(
             String admissionRef, com.netlivecowork.channel.contract.SessionHistory.Request request) {

@@ -123,18 +123,19 @@ final class NavigationService {
         remember(scope,"workspace",workspaces.stream().map(SessionWorkspace::sessionWorkspaceRef).toList());
         return new OperationResult.WorkspaceList(workspaces,selection(entry,scope,caller,items));
     }
-    OperationResult.WorkspaceSelect select(EntryConfig entry,String scope,String caller,ChannelOperation.WorkspaceSelect op,List<SessionSummary> items) {
+    OperationResult.WorkspaceSelect select(EntryConfig entry,String scope,String caller,ChannelOperation.WorkspaceSelect op,List<SessionSummary> items, ChannelLocale locale) {
         if(!visibleWorkspaces(entry.tenantRef(),entry.workspaceRef(),entry.entryRef(),caller).contains(op.sessionWorkspaceRef()) && authorized(entry,caller,items).stream().noneMatch(s->s.workspace()!=null&&op.sessionWorkspaceRef().equals(s.workspace().sessionWorkspaceRef())))
-            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Workspace has no authorized session");
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, ChannelMessages.workspaceNotAuthorized(locale));
         var current=snapshot(entry,scope);
-        if(current.revision()!=op.expectedBindingRevision())throw conflict();
+        if(current.revision()!=op.expectedBindingRevision())throw conflict(locale);
         if(!op.sessionWorkspaceRef().equals(current.sessionWorkspaceRef())) {
-            if(!directory.compareAndSetSelection(entry.tenantRef(),entry.workspaceRef(),scope,op.sessionWorkspaceRef(),null,op.expectedBindingRevision(),caller))throw conflict();
+            if(!directory.compareAndSetSelection(entry.tenantRef(),entry.workspaceRef(),scope,op.sessionWorkspaceRef(),null,op.expectedBindingRevision(),caller))throw conflict(locale);
         }
         return new OperationResult.WorkspaceSelect(snapshot(entry,scope));
     }
     void remember(String scope,String kind,List<String> refs) {
         if(scope!=null)db.update("INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('NAV_LIST',?,?,'',0,NULL,?,NULL) ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET payload=excluded.payload",scope,kind,Json.write(Json.mapper().valueToTree(refs)));
     }
-    static ChannelContractException conflict() {return new ChannelContractException(ChannelErrorCode.BINDING_CONFLICT,"Selection changed; query current selection and choose again");}
+    static ChannelContractException conflict() {return conflict(ChannelLocale.ZH);}
+    static ChannelContractException conflict(ChannelLocale locale) {return new ChannelContractException(ChannelErrorCode.BINDING_CONFLICT, ChannelMessages.selectionChanged(locale));}
 }

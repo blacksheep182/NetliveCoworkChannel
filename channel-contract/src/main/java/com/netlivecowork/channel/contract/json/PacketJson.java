@@ -85,6 +85,8 @@ public final class PacketJson {
             case CommandPayload.TaskGet ignored -> {}
             case CommandPayload.TaskCancel c -> Json.putOpt(node, "reason", c.reason());
             case CommandPayload.InteractionRespond r -> node.setAll(enc(r.payload()));
+            case CommandPayload.CommandHelp ignored -> {}
+            case CommandPayload.LocaleSet l -> Json.putOpt(node, "locale", l.locale());
         }
         return node;
     }
@@ -103,6 +105,8 @@ public final class PacketJson {
             case TASK_GET -> { Json.onlyFields(node); yield new CommandPayload.TaskGet(); }
             case TASK_CANCEL -> { Json.onlyFields(node, "reason"); yield new CommandPayload.TaskCancel(Json.optText(node, "reason")); }
             case INTERACTION_RESPOND -> new CommandPayload.InteractionRespond(decRespondPayload(node));
+            case COMMAND_HELP -> { Json.onlyFields(node); yield new CommandPayload.CommandHelp(); }
+            case LOCALE_SET -> { Json.onlyFields(node, "locale"); yield new CommandPayload.LocaleSet(Json.optText(node, "locale")); }
         };
     }
 
@@ -244,6 +248,8 @@ public final class PacketJson {
             case OperationResult.TaskGet g -> node.set("task", enc(g.task()));
             case OperationResult.TaskCancel c -> node.put("taskRef", c.taskRef()).put("status", c.status().wire());
             case OperationResult.InteractionRespond r -> node.put("interactionRef", r.interactionRef()).put("status", "applied");
+            case OperationResult.CommandHelp h -> node.put("text", h.text());
+            case OperationResult.LocaleSet l -> node.put("locale", l.locale()).put("updated", l.updated());
         }
         return node;
     }
@@ -512,6 +518,8 @@ public final class PacketJson {
             case ChannelOperation.TaskGet g -> node.put("taskRef", g.taskRef());
             case ChannelOperation.TaskCancel c -> Json.putOpt(node.put("taskRef", c.taskRef()), "reason", c.reason());
             case ChannelOperation.InteractionRespond r -> node.setAll(enc(r.payload()));
+            case ChannelOperation.CommandHelp ignored -> {}
+            case ChannelOperation.LocaleSet l -> Json.putOpt(node, "locale", l.locale());
         }
         return node;
     }
@@ -530,6 +538,8 @@ public final class PacketJson {
             case "task.get" -> { Json.onlyFields(node, "taskRef", "type"); yield new ChannelOperation.TaskGet(Json.text(node, "taskRef")); }
             case "task.cancel" -> { Json.onlyFields(node, "taskRef", "reason", "type"); yield new ChannelOperation.TaskCancel(Json.text(node, "taskRef"), Json.optText(node, "reason")); }
             case "interaction.respond" -> { Json.onlyFields(node, "interactionRef", "expectedRevision", "response", "type"); yield new ChannelOperation.InteractionRespond(decRespondPayload(node)); }
+            case "command.help" -> { Json.onlyFields(node, "type"); yield new ChannelOperation.CommandHelp(); }
+            case "locale.set" -> { Json.onlyFields(node, "locale", "type"); yield new ChannelOperation.LocaleSet(Json.optText(node, "locale")); }
             default -> throw Json.invalid("unknown operation type: " + type);
         };
     }
@@ -554,7 +564,8 @@ public final class PacketJson {
 
     public static OperationResult decOperationResult(JsonNode node) {
         Json.onlyFields(node, "type", "taskRef", "items", "nextCursor", "session", "scopeRef", "targetRef",
-            "revision", "task", "status", "interactionRef", "subscriptionRef", "sessionWorkspaceRef", "selection", "interactions");
+            "revision", "task", "status", "interactionRef", "subscriptionRef", "sessionWorkspaceRef", "selection",
+            "interactions", "text", "locale", "updated");
         return switch (CommandType.parse(Json.text(node, "type"))) {
             case WORKSPACE_LIST -> new OperationResult.WorkspaceList(Json.mapList(Json.array(node, "items"), PacketJson::decWorkspace), decSelection(Json.obj(node, "selection")));
             case SELECTION_GET -> new OperationResult.SelectionGet(decSelection(Json.obj(node, "selection")));
@@ -568,6 +579,8 @@ public final class PacketJson {
             case TASK_GET -> new OperationResult.TaskGet(decTask(Json.obj(node, "task")));
             case TASK_CANCEL -> new OperationResult.TaskCancel(Json.text(node, "taskRef"), TaskStatus.parse(Json.text(node, "status")));
             case INTERACTION_RESPOND -> new OperationResult.InteractionRespond(Json.text(node, "interactionRef"));
+            case COMMAND_HELP -> new OperationResult.CommandHelp(Json.text(node, "text"));
+            case LOCALE_SET -> new OperationResult.LocaleSet(Json.text(node, "locale"), node.path("updated").asBoolean(false));
         };
     }
 

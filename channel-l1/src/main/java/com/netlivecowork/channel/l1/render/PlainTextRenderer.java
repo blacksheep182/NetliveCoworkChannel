@@ -1,6 +1,7 @@
 package com.netlivecowork.channel.l1.render;
 
 import com.netlivecowork.channel.contract.ChannelDelivery;
+import com.netlivecowork.channel.contract.ChannelLocale;
 import com.netlivecowork.channel.contract.ContentPart;
 import com.netlivecowork.channel.contract.EventPacket;
 import com.netlivecowork.channel.contract.EventPayload;
@@ -29,53 +30,73 @@ public final class PlainTextRenderer {
     }
 
     public static String body(ChannelDelivery delivery) {
-        var receipt = delivery.completionReceipt();
-        if (receipt == null) return body(delivery.packet());
+        return body(delivery, ChannelLocale.ZH);
+    }
 
+    public static String body(ChannelDelivery delivery, ChannelLocale locale) {
+        var receipt = delivery.completionReceipt();
+        if (receipt == null) return body(delivery.packet(), locale);
+
+        boolean en = locale == ChannelLocale.EN;
         var lines = new StringJoiner("\n");
         lines.add(switch (receipt.origin()) {
-            case "session_subscription" -> "来自会话订阅";
-            case "task_subscription" -> "来自任务订阅";
-            default -> "来自会话回复";
+            case "session_subscription" -> en ? "From session subscription" : "来自会话订阅";
+            case "task_subscription" -> en ? "From task subscription" : "来自任务订阅";
+            default -> en ? "From session reply" : "来自会话回复";
         });
-        addField(lines, "工作空间", receipt.workspaceLabel());
-        addField(lines, "会话", receipt.sessionLabel());
-        addField(lines, "任务类型", receipt.taskScopeLabel());
-        addField(lines, "用户提问", receipt.query());
-        lines.add("任务状态：" + receipt.statusLabel());
+        addField(lines, en ? "Workspace" : "工作空间", receipt.workspaceLabel(), en);
+        addField(lines, en ? "Session" : "会话", receipt.sessionLabel(), en);
+        addField(lines, en ? "Task type" : "任务类型", receipt.taskScopeLabel(locale), en);
+        addField(lines, en ? "Prompt" : "用户提问", receipt.query(), en);
+        lines.add((en ? "Status: " : "任务状态：") + receipt.statusLabel(locale));
         if (receipt.result() != null && !receipt.result().isBlank()) {
-            lines.add("执行结果：\n" + receipt.result());
+            lines.add((en ? "Result:\n" : "执行结果：\n") + receipt.result());
         } else {
-            lines.add("可在原会话查看执行详情。");
+            lines.add(en ? "Open the original session for execution details." : "可在原会话查看执行详情。");
         }
         return lines.toString();
     }
 
-    private static void addField(StringJoiner lines, String label, String value) {
-        if (value != null && !value.isBlank()) lines.add(label + "：" + value);
+    private static void addField(StringJoiner lines, String label, String value, boolean en) {
+        if (value != null && !value.isBlank()) {
+            lines.add(label + (en ? ": " : "：") + value);
+        }
     }
 
     public static String deliveryText(ChannelDelivery delivery) {
-        String body = body(delivery);
+        return deliveryText(delivery, ChannelLocale.ZH);
+    }
+
+    public static String deliveryText(ChannelDelivery delivery, ChannelLocale locale) {
+        String body = body(delivery, locale);
         return delivery.presentation().notification() == null
             ? withSourceLabel(delivery.presentation().sourceLabel(), body) : body;
     }
 
     /** 渲染正文（不含来源标注）。 */
     public static String body(EventPacket packet) {
+        return body(packet, ChannelLocale.ZH);
+    }
+
+    public static String body(EventPacket packet, ChannelLocale locale) {
+        boolean en = locale == ChannelLocale.EN;
         return switch (packet.payload()) {
             case EventPayload.MessageReady p -> texts(p.message().content());
-            case EventPayload.TaskStarted p -> "任务已开始。";
-            case EventPayload.TaskProgress p -> progress(p);
-            case EventPayload.TaskWaiting p -> "任务等待中" + suffix(p.reason()) + "。";
-            case EventPayload.TaskCompleted p -> "任务已完成。";
-            case EventPayload.TaskFailed p -> "任务失败" + suffix(p.error().message()) + "。";
-            case EventPayload.TaskCancelled p -> "任务已取消" + suffix(p.reason()) + "。";
-            case EventPayload.TaskArtifact p -> "任务产物已就绪，共 " + p.fileRefs().size() + " 个文件。";
-            case EventPayload.InteractionRequired p -> required(p.payload());
-            case EventPayload.InteractionResolved p -> "人工事项已处理（" + outcome(p.outcome()) + "）。";
-            case EventPayload.InteractionExpired p -> "人工事项已过期" + suffix(p.reason()) + "。";
-            case EventPayload.InteractionCancelled p -> "人工事项已取消" + suffix(p.reason()) + "。";
+            case EventPayload.TaskStarted p -> en ? "Task started." : "任务已开始。";
+            case EventPayload.TaskProgress p -> progress(p, en);
+            case EventPayload.TaskWaiting p -> (en ? "Task waiting" : "任务等待中") + suffix(p.reason(), en) + (en ? "." : "。");
+            case EventPayload.TaskCompleted p -> en ? "Task completed." : "任务已完成。";
+            case EventPayload.TaskFailed p -> (en ? "Task failed" : "任务失败") + suffix(p.error().message(), en) + (en ? "." : "。");
+            case EventPayload.TaskCancelled p -> (en ? "Task cancelled" : "任务已取消") + suffix(p.reason(), en) + (en ? "." : "。");
+            case EventPayload.TaskArtifact p -> en
+                ? "Task artifacts ready (" + p.fileRefs().size() + " file(s))."
+                : "任务产物已就绪，共 " + p.fileRefs().size() + " 个文件。";
+            case EventPayload.InteractionRequired p -> required(p.payload(), en);
+            case EventPayload.InteractionResolved p -> en
+                ? "Interaction resolved (" + outcome(p.outcome(), true) + ")."
+                : "人工事项已处理（" + outcome(p.outcome(), false) + "）。";
+            case EventPayload.InteractionExpired p -> (en ? "Interaction expired" : "人工事项已过期") + suffix(p.reason(), en) + (en ? "." : "。");
+            case EventPayload.InteractionCancelled p -> (en ? "Interaction cancelled" : "人工事项已取消") + suffix(p.reason(), en) + (en ? "." : "。");
         };
     }
 
@@ -100,90 +121,98 @@ public final class PlainTextRenderer {
         return out.toString();
     }
 
-    private static String progress(EventPayload.TaskProgress progress) {
-        StringBuilder out = new StringBuilder("任务进行中");
+    private static String progress(EventPayload.TaskProgress progress, boolean en) {
+        StringBuilder out = new StringBuilder(en ? "Task in progress" : "任务进行中");
         if (progress.summary() != null) {
-            out.append("：").append(progress.summary());
+            out.append(en ? ": " : "：").append(progress.summary());
         }
         if (progress.progress() != null) {
-            out.append("（").append(Math.round(progress.progress() * 100)).append("%）");
+            out.append(en ? " (" : "（").append(Math.round(progress.progress() * 100)).append(en ? "%)" : "%）");
         }
-        return out.append('。').toString();
+        return out.append(en ? '.' : '。').toString();
     }
 
-    private static String required(InteractionRequiredPayload payload) {
+    private static String required(InteractionRequiredPayload payload, boolean en) {
         StringBuilder out = new StringBuilder();
         String intro = texts(payload.prompt().content());
         if (!intro.isBlank()) {
             out.append(intro).append('\n');
         }
         if (payload.prompt() instanceof InteractionPrompt.Approval approval) {
-            out.append("需要确认的操作：").append(approval.operation().name());
-            if(!approval.operation().arguments().isMissingNode())out.append("\n参数：").append(approval.operation().arguments().toPrettyString());
-            if (approval.operation().editable()) {
-                out.append("（参数可编辑）");
+            out.append(en ? "Action requiring confirmation: " : "需要确认的操作：").append(approval.operation().name());
+            if (!approval.operation().arguments().isMissingNode()) {
+                out.append(en ? "\nArguments: " : "\n参数：").append(approval.operation().arguments().toPrettyString());
             }
-            out.append('\n').append("允许的回应：").append(responses(approval.allowedResponses()));
+            if (approval.operation().editable()) {
+                out.append(en ? " (arguments editable)" : "（参数可编辑）");
+            }
+            out.append('\n').append(en ? "Allowed responses: " : "允许的回应：").append(responses(approval.allowedResponses(), en));
         } else if (payload.prompt() instanceof InteractionPrompt.Questions questions) {
-            int number=0;
+            int number = 0;
             for (QuestionItem question : questions.questions()) {
-                out.append(++number).append(". 问题：").append(texts(question.content()));
-                appendInput(out, question.input());
+                out.append(++number).append(en ? ". Question: " : ". 问题：").append(texts(question.content()));
+                appendInput(out, question.input(), en);
                 out.append('\n');
             }
-            out.append("允许的回应：").append(responses(questions.allowedResponses()));
+            out.append(en ? "Allowed responses: " : "允许的回应：").append(responses(questions.allowedResponses(), en));
         }
         // 文本平台没有按钮：只说明该回应绑定本次事项，不替用户提交（INV-05、INV-59）。
-        out.append('\n').append("请在原会话中回应，回应绑定到本次事项。");
+        out.append('\n').append(en
+            ? "Please reply in the original session; your response is bound to this item."
+            : "请在原会话中回应，回应绑定到本次事项。");
         return out.toString();
     }
 
-    private static void appendInput(StringBuilder out, QuestionItem.Input input) {
+    private static void appendInput(StringBuilder out, QuestionItem.Input input, boolean en) {
         if (input instanceof QuestionItem.Input.ChoiceInput choice) {
-            out.append(choice.multiple() ? "（多选" : "（单选");
-            if (choice.allowOther()) {
-                out.append("，可填写其他内容");
+            if (en) {
+                out.append(choice.multiple() ? " (multi-select" : " (single-select");
+                if (choice.allowOther()) out.append(", custom text allowed");
+                out.append(")");
+            } else {
+                out.append(choice.multiple() ? "（多选" : "（单选");
+                if (choice.allowOther()) out.append("，可填写其他内容");
+                out.append("）");
             }
-            out.append("）");
-            int number=0;
+            int number = 0;
             for (QuestionItem.ChoiceOption option : choice.options()) {
                 out.append("\n  ").append(++number).append(". ").append(option.label());
                 if (option.description() != null) {
-                    out.append("：").append(option.description());
+                    out.append(en ? ": " : "：").append(option.description());
                 }
                 if (option.recommended()) {
-                    out.append("（推荐）");
+                    out.append(en ? " (recommended)" : "（推荐）");
                 }
             }
         } else {
-            out.append("（自由文本）");
+            out.append(en ? " (free text)" : "（自由文本）");
         }
     }
 
-    private static String responses(Set<InteractionPrompt.AllowedResponse> allowed) {
+    private static String responses(Set<InteractionPrompt.AllowedResponse> allowed, boolean en) {
         StringBuilder out = new StringBuilder();
         for (InteractionPrompt.AllowedResponse response : allowed) {
             if (!out.isEmpty()) {
-                out.append('、');
+                out.append(en ? ", " : "、");
             }
             out.append(switch (response) {
-                case APPROVE -> "批准";
-                case REJECT -> "拒绝";
-                case ANSWER -> "回答";
+                case APPROVE -> en ? "Approve" : "批准";
+                case REJECT -> en ? "Reject" : "拒绝";
+                case ANSWER -> en ? "Answer" : "回答";
             });
         }
-        return out.isEmpty() ? "（未声明）" : out.toString();
+        return out.isEmpty() ? (en ? "(unspecified)" : "（未声明）") : out.toString();
     }
 
-    private static String outcome(EventPayload.Outcome outcome) {
+    private static String outcome(EventPayload.Outcome outcome, boolean en) {
         return switch (outcome) {
-            case APPROVED -> "已批准";
-            case REJECTED -> "已拒绝";
-            case ANSWERED -> "已回答";
+            case APPROVED -> en ? "approved" : "已批准";
+            case REJECTED -> en ? "rejected" : "已拒绝";
+            case ANSWERED -> en ? "answered" : "已回答";
         };
     }
 
-    private static String suffix(String value) {
-        return value == null || value.isBlank() ? "" : "：" + value;
+    private static String suffix(String value, boolean en) {
+        return value == null || value.isBlank() ? "" : (en ? ": " : "：") + value;
     }
 }

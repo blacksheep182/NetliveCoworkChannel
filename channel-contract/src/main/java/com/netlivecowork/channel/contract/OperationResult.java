@@ -8,7 +8,8 @@ import java.util.List;
  */
 public sealed interface OperationResult permits OperationResult.SessionCreate, OperationResult.InputSubmit, OperationResult.SessionList,
     OperationResult.SessionGet, OperationResult.SessionResume, OperationResult.SessionSelect, OperationResult.TaskGet, OperationResult.TaskCancel,
-    OperationResult.SelectionGet, OperationResult.WorkspaceList, OperationResult.WorkspaceSelect, OperationResult.InteractionRespond {
+    OperationResult.SelectionGet, OperationResult.WorkspaceList, OperationResult.WorkspaceSelect, OperationResult.InteractionRespond,
+    OperationResult.CommandHelp, OperationResult.LocaleSet {
 
     CommandType type();
 
@@ -111,6 +112,28 @@ public sealed interface OperationResult permits OperationResult.SessionCreate, O
         @Override
         public CommandType type() {
             return CommandType.INTERACTION_RESPOND;
+        }
+    }
+
+    record CommandHelp(String text) implements OperationResult {
+        public CommandHelp {
+            Producer.requireText(text, "help.text");
+        }
+
+        @Override
+        public CommandType type() {
+            return CommandType.COMMAND_HELP;
+        }
+    }
+
+    record LocaleSet(String locale, boolean updated) implements OperationResult {
+        public LocaleSet {
+            Producer.requireText(locale, "locale");
+        }
+
+        @Override
+        public CommandType type() {
+            return CommandType.LOCALE_SET;
         }
     }
 }

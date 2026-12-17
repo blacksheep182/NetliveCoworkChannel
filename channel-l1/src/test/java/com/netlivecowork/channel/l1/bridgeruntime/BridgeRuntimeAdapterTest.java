@@ -1234,13 +1234,13 @@ final class BridgeRuntimeAdapterTest {
         // 2. /workspace shows cached name + location, never sws-
         nextResult.set(new OperationResult.WorkspaceSelect(new NavigationSelection("scope-1", cloudWs.sessionWorkspaceRef(), null, 2L)));
         String wsSelText = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-ws-sel")));
-        assertEquals("已选择工作区：Demo [云端]，发送 /new 可在此工作区新建会话。", wsSelText);
+        assertEquals("已选择工作区：Demo [云端]。\n下一步：发送 /list 查看会话并用 /use 序号 切换，或发送 /new 首条消息 新建会话。", wsSelText);
         assertFalse(wsSelText.contains("sws-"), wsSelText);
 
         // Uncached /workspace fallback does not expose sws-
         nextResult.set(new OperationResult.WorkspaceSelect(new NavigationSelection("scope-1", "sws-uncached-999", null, 3L)));
         String wsSelUncached = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-ws-sel-miss")));
-        assertEquals("已选择工作区，发送 /new 可在此工作区新建会话。", wsSelUncached);
+        assertEquals("已选择工作区。\n下一步：发送 /list 查看会话并用 /use 序号 切换，或发送 /new 首条消息 新建会话。", wsSelUncached);
         assertFalse(wsSelUncached.contains("sws-"), wsSelUncached);
 
         // 3. /list shows name + [本地]/[云端] (or plain name without workspace), never target-
@@ -1257,13 +1257,13 @@ final class BridgeRuntimeAdapterTest {
         // 4. /use shows cached session name + location, never target-
         nextResult.set(new OperationResult.SessionSelect("scope-1", cloudSession.targetRef(), 4L, cloudWs.sessionWorkspaceRef()));
         String useText = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-use")));
-        assertEquals("已切换当前目标会话：方案 [云端]", useText);
+        assertEquals("已切换当前目标会话：方案 [云端]。\n现在可以直接发送消息开始对话。", useText);
         assertFalse(useText.contains("target-"), useText);
 
         // Uncached /use fallback does not expose target-
         nextResult.set(new OperationResult.SessionSelect("scope-1", "target-uncached-999", 5L, null));
         String useUncached = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-use-miss")));
-        assertEquals("已切换当前目标会话。", useUncached);
+        assertEquals("已切换当前目标会话。\n现在可以直接发送消息开始对话。", useUncached);
         assertFalse(useUncached.contains("target-"), useUncached);
 
         // 5. /new shows created session name + location, never target-
@@ -1284,6 +1284,89 @@ final class BridgeRuntimeAdapterTest {
         String selUncached = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-sel-miss")));
         assertEquals("当前已绑定目标会话。", selUncached);
         assertFalse(selUncached.contains("target-"), selUncached);
+
+        // 7. /status (SessionGet) renders workspace, session and execution status instead of generic completion
+        var statusSession = new SessionSummary("target-created-4444", "新任务", null, true,
+            new com.netlivecowork.channel.contract.SessionExecutionState("interrupted", 1L, Instant.now()), cloudWs);
+        nextResult.set(new OperationResult.SessionGet(statusSession));
+        String statusText = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-status")));
+        assertTrue(statusText.contains("当前工作区：Demo [云端]"), statusText);
+        assertTrue(statusText.contains("当前会话：新任务 [云端]"), statusText);
+        assertTrue(statusText.contains("/resume"), statusText);
+        assertFalse(statusText.contains("target-"), statusText);
+    }
+
+    @Test
+    void englishLocaleAdaptsSlashCommandsOperationResultsAndCachedLocationTags() throws Exception {
+        AtomicReference<OperationResult> nextResult = new AtomicReference<>();
+        AtomicReference<com.netlivecowork.channel.contract.ChannelLocale> activeLocale =
+            new AtomicReference<>(com.netlivecowork.channel.contract.ChannelLocale.ZH);
+        AdapterInstanceConfig cfg = new AdapterInstanceConfig("t", "w", "welink-i18n", 1, 1L, 1L, "welink:i18n",
+            Json.obj().put("env", "prod").put("channel", "netlivecowork"), List.of());
+        AdapterHost baseHost = stubHost(new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(),
+            req -> CompletableFuture.completedFuture(new ChannelResponse.Completed(req.requestId(), nextResult.get())));
+        IngressPort localeAwareIngress = new IngressPort() {
+            @Override public CompletionStage<IngressResolution> resolve(VerifiedIngress input) { return baseHost.ingress().resolve(input); }
+            @Override public CompletionStage<ChannelResponse> submit(String admissionRef, IngressRequest request) { return baseHost.ingress().submit(admissionRef, request); }
+            @Override public CompletionStage<ChannelResponse> lookup(String admissionRef, String requestId) { return baseHost.ingress().lookup(admissionRef, requestId); }
+            @Override public CompletionStage<ChannelOperation> resolveAction(String admissionRef, String actionRef) { return baseHost.ingress().resolveAction(admissionRef, actionRef); }
+            @Override public CompletionStage<com.netlivecowork.channel.contract.ChannelLocale> resolveLocale(String externalSubjectKey) {
+                return CompletableFuture.completedFuture(activeLocale.get());
+            }
+        };
+        AdapterHost host = new AdapterHost(localeAwareIngress, baseHost.events(), baseHost.secrets(),
+            baseHost.protocolState(), baseHost.destinations(), baseHost.files(), baseHost.dispositions(), baseHost.inbox());
+        BridgeRuntimeAdapterInstance instance = new BridgeRuntimeAdapterInstance(cfg, host, ignored -> new FakeTransport());
+        instance.activate().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        var cloudWs = new SessionWorkspace("sws-cloud-en", "Demo", true, "cloud");
+
+        // Cache workspace in ZH first, then switch to EN and verify location tag updates to [Cloud]
+        nextResult.set(new OperationResult.WorkspaceList(List.of(cloudWs),
+            new NavigationSelection("scope-1", null, null, 1L)));
+        String zhWs = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-zh-ws")));
+        assertTrue(zhWs.contains("1. Demo [云端]"), zhWs);
+
+        activeLocale.set(com.netlivecowork.channel.contract.ChannelLocale.EN);
+
+        // Slash commands are returned in English and include /lang & /help
+        JsonNode slash = instance.handleProviderRequest("provider.listSlashCommands", Json.obj());
+        List<String> commands = new ArrayList<>();
+        String workspacesDesc = "";
+        for (JsonNode item : slash.path("slashCommands")) {
+            String cmd = item.path("command").asText();
+            commands.add(cmd);
+            if ("/workspaces".equals(cmd)) workspacesDesc = item.path("description").asText();
+        }
+        assertTrue(commands.contains("/lang"), commands.toString());
+        assertTrue(commands.contains("/help"), commands.toString());
+        assertTrue(workspacesDesc.contains("Step 1"), workspacesDesc);
+
+        // /lang confirmation
+        nextResult.set(new OperationResult.LocaleSet("en", true));
+        String langText = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-lang-en")));
+        assertTrue(langText.contains("Language switched to English"), langText);
+
+        // Cached workspace now renders with [Cloud] in English and next-step hints
+        nextResult.set(new OperationResult.WorkspaceSelect(new NavigationSelection("scope-1", cloudWs.sessionWorkspaceRef(), null, 2L)));
+        String enWsSel = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-en-ws-sel")));
+        assertTrue(enWsSel.contains("Selected workspace: Demo [Cloud]."), enWsSel);
+        assertTrue(enWsSel.contains("/list") && enWsSel.contains("/new <first message>"), enWsSel);
+
+        // /status renders in English
+        var session = new SessionSummary("target-en-1", "Daily Report", null, true,
+            new com.netlivecowork.channel.contract.SessionExecutionState("idle", 1L, Instant.now()), cloudWs);
+        nextResult.set(new OperationResult.SessionGet(session));
+        String enStatus = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-en-status")));
+        assertTrue(enStatus.contains("Workspace: Demo [Cloud]"), enStatus);
+        assertTrue(enStatus.contains("Session: Daily Report [Cloud]"), enStatus);
+        assertTrue(enStatus.contains("Status: Idle"), enStatus);
+
+        // /help renders CommandHelp payload directly
+        nextResult.set(new OperationResult.CommandHelp(
+            com.netlivecowork.channel.contract.ChannelMessages.help(com.netlivecowork.channel.contract.ChannelLocale.EN)));
+        String enHelp = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-en-help")));
+        assertTrue(enHelp.contains("Getting started:") && enHelp.contains("/lang zh|en"), enHelp);
     }
 
     private static String extractImmediateText(JsonNode response) {

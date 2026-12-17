@@ -346,7 +346,9 @@ public final class ChannelRuntime implements AutoCloseable {
             });
         L2Settings l2Settings = new L2Settings(properties.tenantRef(), properties.workspaceRef(), "channel-l2",
             300, 10, 2_000, 60_000, 900, 10_000, 5, 2_000, 300_000, 60, 20, 20,
-            properties.autoProvisionIdentities());
+            properties.autoProvisionIdentities(),
+            com.netlivecowork.channel.contract.ChannelLocale.parseOrDefault(
+                properties.defaultLocale(), com.netlivecowork.channel.contract.ChannelLocale.ZH));
         L2Module l2 = new L2Module(db, clock, l2Settings, l1, l3.access(), secretBox);
         var welinkDefaults = resolveWelinkDefaults();
         l2.setWelinkDefaultSettings(welinkDefaults, BridgeRuntimeSidecarClient.runtimeAvailable(

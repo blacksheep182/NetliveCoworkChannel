@@ -52,6 +52,7 @@ public final class L2Module implements AutoCloseable {
     private final CompletionSubscriptions completionSubscriptions;
     private final AdmissionService admission;
     private final WelinkGroupAccess welinkGroups;
+    private final UserLocaleService userLocales;
 
     public L2Module(Db db, Clock clock, L2Settings settings, AdapterCatalog catalog, BackendAccessPort backend,
                     SecretBox secretBox) {
@@ -72,9 +73,10 @@ public final class L2Module implements AutoCloseable {
         this.grants.bindHostSubscriptions(hostSubscriptions);
         this.dispatcher = new BackendDispatcher(settings, clock, entries, directory, requests, backend, grants);
         this.dispatcher.bindWelinkGroups(welinkGroups);
-        CommandInterpreter interpreter = new CommandInterpreter(directory, requests, grants);
+        this.userLocales = new UserLocaleService(db, settings.defaultLocale());
+        CommandInterpreter interpreter = new CommandInterpreter(directory, requests, grants, userLocales);
         this.submit = new SubmitService(db, clock, settings, directory, requests, deliveries, interpreter,
-            dispatcher, grants, catalog, welinkGroups);
+            dispatcher, grants, catalog, welinkGroups, userLocales);
         this.admission = new AdmissionService(clock, settings, entries, directory, requests, submit);
         this.admission.bindWelinkGroups(welinkGroups);
 
@@ -133,7 +135,7 @@ public final class L2Module implements AutoCloseable {
             (entryRef, event) -> managerHolder[0].handleEvent(entryRef, event), entries, directory, deliveries,
             backend, secretBox, dispositionFactory, sessionAccess,
             new SessionHistoryService(db,clock,catalog,backend,grants,requests),
-             durableInbox, welinkGroups);
+             durableInbox, welinkGroups, userLocales);
         hostHolder[0] = hosts;
          this.outbox = new OutboxService(settings, clock, entries, directory, deliveries, connections, grants, welinkGroups);
         this.outbox.bindInbox(durableInbox);
@@ -152,6 +154,15 @@ public final class L2Module implements AutoCloseable {
     private static String adapterVersion(AdapterCatalog catalog, EntryConfig entry) {
         var descriptor = catalog.descriptor(entry.adapterType());
         return descriptor == null ? "unknown" : descriptor.implementationVersion();
+    }
+
+    public com.netlivecowork.channel.contract.ChannelLocale userLocale(String principalRef) {
+        return userLocales.get(principalRef);
+    }
+
+    public com.netlivecowork.channel.contract.ChannelLocale setUserLocale(
+            String principalRef, com.netlivecowork.channel.contract.ChannelLocale locale) {
+        return userLocales.set(principalRef, locale);
     }
 
     /** Invoked only by the authenticated Channel administration entry, never by a platform user. */

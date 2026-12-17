@@ -8,7 +8,8 @@ import java.util.Set;
  */
 public sealed interface CommandPayload permits CommandPayload.SessionCreate, CommandPayload.InputSubmit, CommandPayload.SessionList,
     CommandPayload.SessionSelect, CommandPayload.SessionGet, CommandPayload.SessionResume, CommandPayload.TaskGet, CommandPayload.TaskCancel,
-    CommandPayload.InteractionRespond, CommandPayload.SelectionGet, CommandPayload.WorkspaceList, CommandPayload.WorkspaceSelect {
+    CommandPayload.InteractionRespond, CommandPayload.SelectionGet, CommandPayload.WorkspaceList, CommandPayload.WorkspaceSelect,
+    CommandPayload.CommandHelp, CommandPayload.LocaleSet {
 
     /** messageRef 由 L2 受理时签发；已解析引用与 replyToMessageRef 复验后保留。 */
     record InputSubmit(ChannelMessage message, ChannelOperation.Interpretation interpretation)
@@ -45,6 +46,12 @@ public sealed interface CommandPayload permits CommandPayload.SessionCreate, Com
     record SelectionGet() implements CommandPayload {}
     record WorkspaceList() implements CommandPayload {}
     record WorkspaceSelect(String scopeRef, String sessionWorkspaceRef, long expectedBindingRevision) implements CommandPayload {}
+    record CommandHelp() implements CommandPayload {}
+    record LocaleSet(String locale) implements CommandPayload {
+        public LocaleSet {
+            locale = locale == null || locale.isBlank() ? null : locale.trim();
+        }
+    }
 
     record SessionGet() implements CommandPayload {
     }

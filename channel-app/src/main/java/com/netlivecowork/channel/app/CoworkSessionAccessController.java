@@ -208,6 +208,38 @@ final class CoworkSessionAccessController {
         });
     }
 
+    @GetMapping("/preferences")
+    ResponseEntity<ObjectNode> getPreferences(@PathVariable String serviceRef,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof,
+            @RequestHeader(value="X-Cowork-User-Jwt",required=false) String userJwt) {
+        return respond(() -> {
+            var manager = manager(serviceRef, authorization, proof, userJwt);
+            ChannelLocale locale = runtime.l2().userLocale(manager.principalRef());
+            return Json.obj().put("locale", locale.wire());
+        });
+    }
+
+    @PostMapping("/preferences")
+    ResponseEntity<ObjectNode> savePreferences(@PathVariable String serviceRef,
+            @RequestHeader(value="Authorization",required=false) String authorization,
+            @RequestHeader(value="X-Cowork-Delegation",required=false) String proof,
+            @RequestHeader(value="X-Cowork-User-Jwt",required=false) String userJwt,
+            @RequestBody JsonNode body) {
+        return respond(() -> {
+            Json.onlyFields(body, "locale");
+            String rawLocale = Json.text(body, "locale");
+            ChannelLocale parsed = ChannelLocale.parse(rawLocale);
+            if (parsed == null) {
+                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                    "Unsupported locale: " + rawLocale);
+            }
+            var manager = manager(serviceRef, authorization, proof, userJwt);
+            ChannelLocale saved = runtime.l2().setUserLocale(manager.principalRef(), parsed);
+            return Json.obj().put("locale", saved.wire());
+        });
+    }
+
     @GetMapping("/managed-entries")
     ResponseEntity<ObjectNode> listManagedEntries(@PathVariable String serviceRef,
             @RequestHeader(value="Authorization",required=false) String authorization,

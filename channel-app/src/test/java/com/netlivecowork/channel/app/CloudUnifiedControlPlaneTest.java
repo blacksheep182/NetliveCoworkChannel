@@ -208,4 +208,28 @@ class CloudUnifiedControlPlaneTest {
         assertEquals(200, subRes.getStatusCode().value());
         assertEquals("tgt-cloud-1", subRes.getBody().path("targetRef").asText());
     }
+
+    @Test
+    void preferencesEndpointReadsSavesAndValidatesLocale() {
+        ChannelRuntime runtime = mock(ChannelRuntime.class, RETURNS_DEEP_STUBS);
+        CoworkSessionAccessController controller = new CoworkSessionAccessController(runtime, mock(WelinkBrowserLogin.class));
+        var manager = new SessionAccess.Manager("user-alice", "auth-1", Instant.now().plusSeconds(60), "w3", "alice");
+        when(runtime.coworkManager("svc-desktop-a", "Bearer tok", "proof-1")).thenReturn(manager);
+        when(runtime.l2().userLocale("user-alice")).thenReturn(ChannelLocale.ZH);
+        when(runtime.l2().setUserLocale("user-alice", ChannelLocale.EN)).thenReturn(ChannelLocale.EN);
+
+        var getRes = controller.getPreferences("svc-desktop-a", "Bearer tok", "proof-1", null);
+        assertEquals(200, getRes.getStatusCode().value());
+        assertEquals("zh", getRes.getBody().path("locale").asText());
+
+        var saveRes = controller.savePreferences("svc-desktop-a", "Bearer tok", "proof-1", null,
+            Json.obj().put("locale", "en-US"));
+        assertEquals(200, saveRes.getStatusCode().value());
+        assertEquals("en", saveRes.getBody().path("locale").asText());
+
+        var invalidRes = controller.savePreferences("svc-desktop-a", "Bearer tok", "proof-1", null,
+            Json.obj().put("locale", "fr"));
+        assertEquals(400, invalidRes.getStatusCode().value());
+        assertEquals("INVALID_ARGUMENT", invalidRes.getBody().path("error").path("code").asText());
+    }
 }

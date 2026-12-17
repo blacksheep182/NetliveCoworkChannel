@@ -7,6 +7,8 @@ import com.netlivecowork.channel.contract.ChannelContractException;
 import com.netlivecowork.channel.contract.ChannelDelivery;
 import com.netlivecowork.channel.contract.ChannelError;
 import com.netlivecowork.channel.contract.ChannelErrorCode;
+import com.netlivecowork.channel.contract.ChannelLocale;
+import com.netlivecowork.channel.contract.ChannelMessages;
 import com.netlivecowork.channel.contract.ChannelOperation;
 import com.netlivecowork.channel.contract.ChannelResponse;
 import com.netlivecowork.channel.contract.ContentPart;
@@ -161,15 +163,17 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
                 return size() > 2048;
             }
         }));
+    private record CachedLabel(String label, String location) {}
+
     private final Map<String, PendingInteraction> pendingQuestions = new ConcurrentHashMap<>();
     private final Map<String, PendingInteraction> pendingPermissions = new ConcurrentHashMap<>();
-    private final Map<String, String> workspaceLabels = boundedLabelCache();
-    private final Map<String, String> sessionLabels = boundedLabelCache();
+    private final Map<String, CachedLabel> workspaceLabels = boundedLabelCache();
+    private final Map<String, CachedLabel> sessionLabels = boundedLabelCache();
 
-    private static Map<String, String> boundedLabelCache() {
+    private static Map<String, CachedLabel> boundedLabelCache() {
         return java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>(256, 0.75f, true) {
             @Override
-            protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+            protected boolean removeEldestEntry(Map.Entry<String, CachedLabel> eldest) {
                 return size() > 2048;
             }
         });
@@ -611,16 +615,10 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         ObjectNode out = Json.obj();
         ArrayNode arr = out.putArray("slashCommands");
         if (parseSessionRoute("", data.path("extParameters")).isGroup()) return out;
-        arr.add(Json.obj().put("command", "/list").put("description", "查看当前可用的 CoWork 会话列表"));
-        arr.add(Json.obj().put("command", "/use").put("description", "按序号切换目标会话，例如 /use 1"));
-        arr.add(Json.obj().put("command", "/workspaces").put("description", "查看可创建会话的工作区列表"));
-        arr.add(Json.obj().put("command", "/workspace").put("description", "按序号选择工作区，例如 /workspace 1"));
-        arr.add(Json.obj().put("command", "/new").put("description", "在当前工作区新建一个 CoWork 会话"));
-        arr.add(Json.obj().put("command", "/status").put("description", "查看当前会话绑定状态"));
-        arr.add(Json.obj().put("command", "/resume").put("description", "恢复当前中断的会话"));
-        arr.add(Json.obj().put("command", "/approve").put("description", "同意待处理的审批请求（多条时用 /approve #1）"));
-        arr.add(Json.obj().put("command", "/reject").put("description", "拒绝待处理的审批请求（多条时用 /reject #1）"));
-        arr.add(Json.obj().put("command", "/answer").put("description", "回答待处理的提问，例如 /answer 1 或 /answer 内容"));
+        ChannelLocale locale = resolveLocale(null);
+        for (ChannelMessages.SlashCommand cmd : ChannelMessages.welinkSlashCommands(locale)) {
+            arr.add(Json.obj().put("command", cmd.command()).put("description", cmd.description()));
+        }
         return out;
     }
 
@@ -660,7 +658,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         }
         if (isGroup && !isGroupChatEnabled()) {
             return immediateText(
-                "当前 WeLink 助手未启用群聊模式。",
+                ChannelMessages.groupChatDisabled(resolveLocale(sendUserAccount)),
                 businessMessageId,
                 sendUserAccount,
                 true
@@ -674,21 +672,23 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
 
         String groupCommandText = isGroup ? stripLeadingMentions(effectiveText) : effectiveText;
         if (isGroup && groupCommandText.startsWith("/group-bind ")) {
+            ChannelLocale locale = resolveLocale(sendUserAccount);
             try {
                 host.ingress().connectWeLinkGroup(groupId, sendUserAccount,
                     groupCommandText.substring("/group-bind ".length()).strip()).toCompletableFuture().join();
-                return immediateText("已验证目标群，请返回 CoWork 桌面端确认。", businessMessageId, sendUserAccount, true);
+                return immediateText(ChannelMessages.groupBindSuccess(locale), businessMessageId, sendUserAccount, true);
             } catch (RuntimeException ignored) {
-                return immediateText("未能验证群连接码，请在 CoWork 桌面端检查后重试。", businessMessageId, sendUserAccount, true);
+                return immediateText(ChannelMessages.groupBindFailed(locale), businessMessageId, sendUserAccount, true);
             }
         }
         if (isGroup && groupCommandText.startsWith("/group-join ")) {
+            ChannelLocale locale = resolveLocale(sendUserAccount);
             try {
                 host.ingress().confirmWeLinkGroupMember(groupId, sendUserAccount,
                     groupCommandText.substring("/group-join ".length()).strip()).toCompletableFuture().join();
-                return immediateText("已确认群成员身份。", businessMessageId, sendUserAccount, true);
+                return immediateText(ChannelMessages.groupJoinSuccess(locale), businessMessageId, sendUserAccount, true);
             } catch (RuntimeException ignored) {
-                return immediateText("未能确认群成员身份，请检查邀请与本人账号。", businessMessageId, sendUserAccount, true);
+                return immediateText(ChannelMessages.groupJoinFailed(locale), businessMessageId, sendUserAccount, true);
             }
         }
 
@@ -749,8 +749,9 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         } catch (RuntimeException e) {
             closeRun(run);
             Throwable cause = unwrap(e);
-            String msg = cause.getMessage() == null ? "无法处理该消息" : cause.getMessage();
-            return immediateText("处理失败：" + msg, isGroup ? businessMessageId : null,
+            ChannelLocale locale = resolveLocale(sendUserAccount);
+            return immediateText(ChannelMessages.processingFailed(locale, cause.getMessage()),
+                isGroup ? businessMessageId : null,
                 isGroup ? sendUserAccount : null, isGroup);
         }
     }
@@ -764,7 +765,9 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         }
         if (response instanceof ChannelResponse.Rejected rejected) {
             closeRun(run);
-            String msg = rejected.error() == null ? "请求被拒绝" : rejected.error().message();
+            String msg = rejected.error() == null
+                ? ChannelMessages.requestRejected(resolveLocale(run.sendUserAccount))
+                : rejected.error().message();
             return immediateText(msg, run.group ? run.businessMessageId : null,
                 run.group ? run.sendUserAccount : null, run.group);
         }
@@ -784,7 +787,8 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         }
         // Unknown
         closeRun(run);
-        return immediateText("消息已提交，状态待确认。", run.group ? run.businessMessageId : null,
+        return immediateText(ChannelMessages.messageSubmittedUnknown(resolveLocale(run.sendUserAccount)),
+            run.group ? run.businessMessageId : null,
             run.group ? run.sendUserAccount : null, run.group);
     }
 
@@ -1235,7 +1239,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         } else if (payload instanceof EventPayload.InteractionRequired req) {
             String sourceLabel = delivery.presentation() == null ? null : delivery.presentation().sourceLabel();
             appendInteractionFacts(facts, req.payload(), run.toolSessionId, run.route, run.runId,
-                sourceLabel, run.sendUserAccount);
+                sourceLabel, run.sendUserAccount, resolveLocale(run.sendUserAccount));
         } else if (payload instanceof EventPayload.InteractionResolved resolved) {
             clearCardsForInteraction(resolved.interactionRef());
             return CompletableFuture.completedFuture(
@@ -1256,10 +1260,12 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             }
             endNode = Json.obj().put("outcome", "completed");
         } else if (payload instanceof EventPayload.TaskFailed failed) {
-            String errMsg = failed.error() == null ? "任务执行失败" : failed.error().message();
-            appendRunText(facts, run, "任务失败：" + errMsg);
+            ChannelLocale locale = resolveLocale(run.sendUserAccount);
+            String errMsg = failed.error() == null ? null : failed.error().message();
+            appendRunText(facts, run, ChannelMessages.taskFailed(locale, errMsg));
             endNode = Json.obj().put("outcome", "failed")
-                .set("error", Json.obj().put("code", "internal_error").put("message", errMsg));
+                .set("error", Json.obj().put("code", "internal_error")
+                    .put("message", errMsg == null || errMsg.isBlank() ? ChannelMessages.taskFailed(locale, null) : errMsg));
         } else if (payload instanceof EventPayload.TaskCancelled cancelled) {
             endNode = Json.obj().put("outcome", "aborted");
         } else if (payload instanceof EventPayload.TaskWaiting waiting) {
@@ -1344,12 +1350,12 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         boolean isGroup = "group".equalsIgnoreCase(businessType) || !proto.path("imGroupId").asText("").isBlank();
         String quoteId = isGroup ? proto.path("businessMessageId").asText(null) : null;
         String atUser = isGroup ? proto.path("sendUserAccount").asText(null) : null;
+        ChannelLocale locale = resolveLocale(proto.path("sendUserAccount").asText(""));
 
         if (receipt != null) {
             StringBuilder sb = new StringBuilder();
-            sb.append("[").append(receipt.sessionLabel() == null ? "CoWork" : receipt.sessionLabel()).append("] ");
-            String taskLabel = receipt.taskScopeLabel();
-            sb.append(taskLabel == null ? "任务" : taskLabel).append(receipt.statusLabel());
+            sb.append(ChannelMessages.proactiveReceiptHeader(locale, receipt.sessionLabel(),
+                receipt.taskScopeLabel(locale), receipt.statusLabel(locale)));
             if (receipt.result() != null && !receipt.result().isBlank()) {
                 sb.append("\n").append(receipt.result());
             }
@@ -1360,9 +1366,9 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         } else if (delivery.packet().payload() instanceof EventPayload.InteractionRequired req) {
             String sourceLabel = delivery.presentation() == null ? null : delivery.presentation().sourceLabel();
             appendInteractionFacts(facts, req.payload(), toolSessionId, parseProtocolRoute(toolSessionId, proto),
-                null, sourceLabel, proto.path("sendUserAccount").asText(""));
+                null, sourceLabel, proto.path("sendUserAccount").asText(""), locale);
         } else {
-            String fallback = PlainTextRenderer.body(delivery);
+            String fallback = PlainTextRenderer.body(delivery, locale);
             if (fallback != null && !fallback.isBlank()) {
                 appendOutboundTextMessageFacts(facts, fallback, quoteId, atUser);
             }
@@ -1759,7 +1765,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
     private void appendInteractionFacts(ArrayNode facts,
                                         com.netlivecowork.channel.contract.InteractionRequiredPayload req,
                                         String toolSessionId, SessionRoute route, String runId,
-                                        String sourceLabel, String sendUserAccount) {
+                                        String sourceLabel, String sendUserAccount, ChannelLocale locale) {
         InteractionPrompt prompt = req.prompt();
         String owner = (sendUserAccount == null || sendUserAccount.isBlank()) ? null : sendUserAccount;
         if (prompt instanceof InteractionPrompt.Questions qPrompt) {
@@ -1797,24 +1803,13 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
                 || approval.allowedResponses().contains(InteractionPrompt.AllowedResponse.APPROVE);
             if (!allowApprove) {
                 // INV-38/40: 不允许批准的审批不发带「同意」按钮的 permission.ask，诚实降级为文本提示。
-                StringBuilder sb = new StringBuilder();
-                if (sourceLabel != null && !sourceLabel.isBlank()) {
-                    sb.append("[").append(sourceLabel).append("] ");
-                }
-                sb.append("待审批操作");
-                if (approval.operation() != null && approval.operation().name() != null
-                        && !approval.operation().name().isBlank()) {
-                    sb.append("（").append(approval.operation().name()).append("）");
-                }
+                String opName = approval.operation() == null ? null : approval.operation().name();
                 String body = renderText(approval.content());
-                if (!body.isBlank()) {
-                    sb.append("\n").append(body);
-                }
-                sb.append("\n出于安全策略，该操作仅支持在 CoWork 桌面端批准；如需拒绝，请发送 /reject。");
+                String text = ChannelMessages.desktopOnlyApproval(locale, sourceLabel, opName, body);
                 if (runId == null) {
-                    appendOutboundTextMessageFacts(facts, sb.toString(), null, null);
+                    appendOutboundTextMessageFacts(facts, text, null, null);
                 } else {
-                    appendTextMessageFacts(facts, sb.toString(), null, null);
+                    appendTextMessageFacts(facts, text, null, null);
                 }
                 return;
             }
@@ -1883,91 +1878,131 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         return sb.toString();
     }
 
+    private ChannelLocale resolveLocale(String sendUserAccount) {
+        try {
+            ChannelLocale resolved = host.ingress().resolveLocale(sendUserAccount).toCompletableFuture().join();
+            return resolved == null ? ChannelLocale.ZH : resolved;
+        } catch (RuntimeException ignored) {
+            return ChannelLocale.ZH;
+        }
+    }
+
     private String renderOperationResult(OperationResult result, String userAccount) {
-        if (result == null) return "操作已完成。";
+        if (result instanceof OperationResult.CommandHelp help) {
+            return help.text();
+        }
+        if (result instanceof OperationResult.LocaleSet localeSet) {
+            ChannelLocale effective = ChannelLocale.parseOrDefault(localeSet.locale(), ChannelLocale.ZH);
+            return localeSet.updated()
+                ? ChannelMessages.langUpdated(effective)
+                : ChannelMessages.langCurrent(effective);
+        }
+        ChannelLocale locale = resolveLocale(userAccount);
+        if (result == null) return ChannelMessages.operationDone(locale);
         if (result instanceof OperationResult.SessionList list) {
-            if (list.items().isEmpty()) return "当前没有已授权的 CoWork 会话，请先在 CoWork 中授权或使用 /new 创建。";
-            StringBuilder sb = new StringBuilder("可用会话列表：\n");
+            if (list.items().isEmpty()) return ChannelMessages.emptySessions(locale);
+            StringBuilder sb = new StringBuilder(ChannelMessages.sessionsHeader(locale));
             for (int i = 0; i < list.items().size(); i++) {
                 var item = list.items().get(i);
-                String display = formatSessionDisplay(item);
-                if (item.targetRef() != null && !display.isBlank()) {
-                    sessionLabels.put(labelCacheKey(userAccount, item.targetRef()), display);
-                }
-                sb.append(i + 1).append(". ").append(display.isBlank() ? "未命名会话" : display).append("\n");
+                cacheSessionLabel(userAccount, item);
+                String display = formatSessionDisplay(item, locale);
+                sb.append(i + 1).append(". ")
+                    .append(display.isBlank() ? ChannelMessages.unnamedSession(locale) : display).append("\n");
             }
-            sb.append("发送 /use 1 切换目标会话。");
+            sb.append(ChannelMessages.sessionsFooter(locale));
             return sb.toString();
         }
         if (result instanceof OperationResult.SessionSelect sel) {
-            String display = sel.targetRef() == null ? null : sessionLabels.get(labelCacheKey(userAccount, sel.targetRef()));
-            return (display != null && !display.isBlank())
-                ? "已切换当前目标会话：" + display
-                : "已切换当前目标会话。";
+            String display = cachedDisplay(sessionLabels, userAccount, sel.targetRef(), locale);
+            return ChannelMessages.sessionSelected(locale, display);
         }
         if (result instanceof OperationResult.SessionCreate created) {
-            String display = created.session() == null ? "" : formatSessionDisplay(created.session());
-            String ref = created.session() == null ? null : created.session().targetRef();
-            if (ref != null && !display.isBlank()) {
-                sessionLabels.put(labelCacheKey(userAccount, ref), display);
+            if (created.session() != null) {
+                cacheSessionLabel(userAccount, created.session());
             }
-            return display.isBlank()
-                ? "已创建并切换到新会话。"
-                : "已创建并切换到新会话：" + display;
+            String display = created.session() == null ? "" : formatSessionDisplay(created.session(), locale);
+            return ChannelMessages.sessionCreated(locale, display);
+        }
+        if (result instanceof OperationResult.SessionGet get) {
+            SessionSummary session = get.session();
+            cacheSessionLabel(userAccount, session);
+            String wsDisplay = session.workspace() == null ? null : formatWorkspaceDisplay(session.workspace(), locale);
+            String sessionDisplay = formatSessionDisplay(session, locale);
+            int pendingCount = get.interactions() == null ? 0 : get.interactions().size();
+            return ChannelMessages.sessionStatus(locale, wsDisplay, sessionDisplay, session.execution(), pendingCount);
         }
         if (result instanceof OperationResult.WorkspaceList ws) {
-            if (ws.items().isEmpty()) return "当前没有可用的工作区。";
-            StringBuilder sb = new StringBuilder("可用工作区：\n");
+            if (ws.items().isEmpty()) return ChannelMessages.emptyWorkspaces(locale);
+            StringBuilder sb = new StringBuilder(ChannelMessages.workspacesHeader(locale));
             for (int i = 0; i < ws.items().size(); i++) {
                 var item = ws.items().get(i);
-                String display = formatWorkspaceDisplay(item);
-                if (item.sessionWorkspaceRef() != null && !display.isBlank()) {
-                    workspaceLabels.put(labelCacheKey(userAccount, item.sessionWorkspaceRef()), display);
-                }
-                sb.append(i + 1).append(". ").append(display.isBlank() ? "未命名工作区" : display).append("\n");
+                cacheWorkspaceLabel(userAccount, item);
+                String display = formatWorkspaceDisplay(item, locale);
+                sb.append(i + 1).append(". ")
+                    .append(display.isBlank() ? ChannelMessages.unnamedWorkspace(locale) : display).append("\n");
             }
-            sb.append("发送 /workspace 1 选择工作区，再发送 /new 新建会话。");
+            sb.append(ChannelMessages.workspacesFooter(locale));
             return sb.toString();
         }
         if (result instanceof OperationResult.WorkspaceSelect wsSel) {
             String wsRef = wsSel.selection() == null ? null : wsSel.selection().sessionWorkspaceRef();
-            if (wsRef == null || wsRef.isBlank()) return "已更新当前工作区。";
-            String display = workspaceLabels.get(labelCacheKey(userAccount, wsRef));
-            if (display != null && !display.isBlank()) {
-                return "已选择工作区：" + display + "，发送 /new 可在此工作区新建会话。";
-            }
-            return "已选择工作区，发送 /new 可在此工作区新建会话。";
+            if (wsRef == null || wsRef.isBlank()) return ChannelMessages.workspaceUpdated(locale);
+            String display = cachedDisplay(workspaceLabels, userAccount, wsRef, locale);
+            return ChannelMessages.workspaceSelected(locale, display);
         }
         if (result instanceof OperationResult.SelectionGet sel) {
             String cur = sel.selection() == null ? null : sel.selection().targetRef();
             if (cur == null || cur.isBlank()) {
-                return "当前尚未绑定目标会话，请使用 /list 查看并发送 /use 1 切换。";
+                boolean hasWorkspace = sel.selection() != null
+                    && sel.selection().sessionWorkspaceRef() != null
+                    && !sel.selection().sessionWorkspaceRef().isBlank();
+                return ChannelMessages.noSessionSelected(locale, hasWorkspace);
             }
-            String display = sessionLabels.get(labelCacheKey(userAccount, cur));
-            return (display != null && !display.isBlank())
-                ? "当前目标会话：" + display
-                : "当前已绑定目标会话。";
+            String display = cachedDisplay(sessionLabels, userAccount, cur, locale);
+            return ChannelMessages.currentSelection(locale, display);
         }
-        return "操作已完成。";
+        return ChannelMessages.operationDone(locale);
     }
 
-    private static String formatWorkspaceDisplay(SessionWorkspace workspace) {
+    private void cacheWorkspaceLabel(String userAccount, SessionWorkspace workspace) {
+        if (workspace != null && workspace.sessionWorkspaceRef() != null
+                && workspace.label() != null && !workspace.label().isBlank()) {
+            workspaceLabels.put(labelCacheKey(userAccount, workspace.sessionWorkspaceRef()),
+                new CachedLabel(workspace.label(), workspace.location()));
+        }
+    }
+
+    private void cacheSessionLabel(String userAccount, SessionSummary session) {
+        if (session == null) return;
+        String location = session.workspace() == null ? null : session.workspace().location();
+        if (session.targetRef() != null && session.label() != null && !session.label().isBlank()) {
+            sessionLabels.put(labelCacheKey(userAccount, session.targetRef()),
+                new CachedLabel(session.label(), location));
+        }
+        if (session.workspace() != null) {
+            cacheWorkspaceLabel(userAccount, session.workspace());
+        }
+    }
+
+    private static String cachedDisplay(Map<String, CachedLabel> cache, String userAccount, String ref,
+                                        ChannelLocale locale) {
+        if (ref == null || ref.isBlank()) return null;
+        CachedLabel cached = cache.get(labelCacheKey(userAccount, ref));
+        if (cached == null || cached.label() == null || cached.label().isBlank()) return null;
+        String tag = ChannelMessages.locationTag(locale, cached.location());
+        return tag.isEmpty() ? cached.label() : cached.label() + " " + tag;
+    }
+
+    private static String formatWorkspaceDisplay(SessionWorkspace workspace, ChannelLocale locale) {
         if (workspace == null || workspace.label() == null || workspace.label().isBlank()) return "";
-        String tag = formatLocationTag(workspace.location());
+        String tag = ChannelMessages.locationTag(locale, workspace.location());
         return tag.isEmpty() ? workspace.label() : workspace.label() + " " + tag;
     }
 
-    private static String formatSessionDisplay(SessionSummary session) {
+    private static String formatSessionDisplay(SessionSummary session, ChannelLocale locale) {
         if (session == null || session.label() == null || session.label().isBlank()) return "";
-        String tag = session.workspace() == null ? "" : formatLocationTag(session.workspace().location());
+        String tag = session.workspace() == null ? "" : ChannelMessages.locationTag(locale, session.workspace().location());
         return tag.isEmpty() ? session.label() : session.label() + " " + tag;
-    }
-
-    private static String formatLocationTag(String location) {
-        if (location == null || location.isBlank()) return "";
-        if ("cloud".equalsIgnoreCase(location)) return "[云端]";
-        if ("local".equalsIgnoreCase(location)) return "[本地]";
-        return "";
     }
 
     private static String nextMsgId() {

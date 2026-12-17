@@ -13,8 +13,9 @@ import org.springframework.boot.context.properties.bind.ConstructorBinding;
 public record ChannelProperties(String adminToken, String dataFile, String tenantRef, String workspaceRef,
                                 boolean autoProvisionIdentities, String masterKeyId, L3 l3,
                                 List<Service> services, List<Target> targets, List<Sink> sinks,
-                                List<Entry> entries, Database database) {
+                                List<Entry> entries, Database database, String defaultLocale) {
 
+    @ConstructorBinding
     public ChannelProperties {
         dataFile = blankTo(dataFile, "./data/channel.db");
         tenantRef = blankTo(tenantRef, "tenant-local");
@@ -25,6 +26,15 @@ public record ChannelProperties(String adminToken, String dataFile, String tenan
         targets = targets == null ? List.of() : List.copyOf(targets);
         sinks = sinks == null ? List.of() : List.copyOf(sinks);
         entries = entries == null ? List.of() : List.copyOf(entries);
+        defaultLocale = blankTo(defaultLocale, "zh");
+    }
+
+    public ChannelProperties(String adminToken, String dataFile, String tenantRef, String workspaceRef,
+                             boolean autoProvisionIdentities, String masterKeyId, L3 l3,
+                             List<Service> services, List<Target> targets, List<Sink> sinks,
+                             List<Entry> entries, Database database) {
+        this(adminToken, dataFile, tenantRef, workspaceRef, autoProvisionIdentities, masterKeyId, l3,
+            services, targets, sinks, entries, database, "zh");
     }
 
     private static String blankTo(String value, String fallback) {

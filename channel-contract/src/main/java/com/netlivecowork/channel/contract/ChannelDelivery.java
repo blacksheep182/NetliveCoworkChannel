@@ -32,18 +32,28 @@ public record ChannelDelivery(String version, String deliveryId, EventPacket pac
                                     String targetRef, String sessionLabel, String taskRef,
                                     String query, String status, String result, String taskScope) {
         public String taskScopeLabel() {
+            return taskScopeLabel(ChannelLocale.ZH);
+        }
+
+        public String taskScopeLabel(ChannelLocale locale) {
+            boolean en = locale == ChannelLocale.EN;
             return switch (taskScope) {
-                case "main" -> "主任务";
-                case "child" -> "子任务";
+                case "main" -> en ? "Main task" : "主任务";
+                case "child" -> en ? "Subtask" : "子任务";
                 case null, default -> null;
             };
         }
 
         public String statusLabel() {
+            return statusLabel(ChannelLocale.ZH);
+        }
+
+        public String statusLabel(ChannelLocale locale) {
+            boolean en = locale == ChannelLocale.EN;
             return switch (status) {
-                case "failed" -> "失败";
-                case "cancelled" -> "已取消";
-                default -> "已完成";
+                case "failed" -> en ? "failed" : "失败";
+                case "cancelled" -> en ? "cancelled" : "已取消";
+                default -> en ? "completed" : "已完成";
             };
         }
     }
