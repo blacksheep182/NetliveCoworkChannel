@@ -170,4 +170,30 @@ class L3LiteClientAndCursorTest {
             assertFalse(lite.isLiteEnabled("svc-1"));
         }
     }
+
+    @Test
+    void readCompletionEventsAcceptsWaitingReplyWithCompletionDetails() throws Exception {
+        var intake = new TestFixtures.RecordingIntake();
+        try (var db = Db.memory(); var host = new TestBackend(call -> TestBackend.Response.json(200, """
+            {"session_id":"session-1","resource_epoch":1,"next_cursor":"d:9","has_more":false,"events":[
+             {"version":"1","eventId":"cowork-task-wait-1","type":"task.waiting","occurredAt":"2026-12-17T00:00:01Z",
+              "resource":{"sessionId":"session-1","taskId":"task-1"},"cursor":"d:9",
+              "payload":{"revision":9,"reason":"interaction_required",
+                         "completion":{"taskScope":"main","query":"重构登录页","result":"用 JWT 还是 Session？"}}}]}
+            """)); var module = new L3Module(db, Clock.systemUTC(), TestFixtures.settings(), intake)) {
+            TestFixtures.seed(module, host.baseUrl());
+            var service = module.registry().service(TestFixtures.SERVICE);
+            var target = module.registry().target(TestFixtures.TARGET);
+            var page = module.lite().readCompletionEvents(service, target, "d:8");
+            assertEquals("d:9", page.nextCursor());
+            assertEquals(1, page.events().size());
+            var ev = page.events().getFirst();
+            assertEquals(EventType.TASK_WAITING, ev.type());
+            var waiting = assertInstanceOf(AgentEventPayload.TaskWaiting.class, ev.payload());
+            assertEquals("interaction_required", waiting.reason());
+            assertNotNull(waiting.completion());
+            assertEquals("main", waiting.completion().taskScope());
+            assertEquals("用 JWT 还是 Session？", waiting.completion().result());
+        }
+    }
 }

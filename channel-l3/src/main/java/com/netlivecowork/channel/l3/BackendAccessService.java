@@ -793,15 +793,145 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
     public CompletionStage<List<com.netlivecowork.channel.contract.TargetOwnership>> targetOwnerships(
         TrustedCall call) {
         return CompletableFuture.supplyAsync(() -> {
-            var facts = new ArrayList<com.netlivecowork.channel.contract.TargetOwnership>();
+            List<TargetRegistration> registrations = new ArrayList<>();
             for (var summary : registry.visibleTargets(call.tenantRef(), call.workspaceRef(), call.principalRef(), null)) {
                 var target = registry.target(summary.targetRef());
-                try { facts.add(protocol.facts(expectedService(target.serviceRef()), target)); }
-                catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
-                catch (IOException | RuntimeException e) { /* Unverified resources never grant authority. */ }
+                if (target != null && target.enabled()) {
+                    registrations.add(target);
+                }
+            }
+            return fetchOwnershipsParallel(call, registrations);
+        }, executor);
+    }
+
+    @Override
+    public CompletionStage<List<com.netlivecowork.channel.contract.TargetOwnership>> targetOwnerships(
+        TrustedCall call, java.util.Collection<String> targetRefs) {
+        if (targetRefs == null || targetRefs.isEmpty()) {
+            return CompletableFuture.completedFuture(List.of());
+        }
+        List<String> requested = targetRefs.stream()
+            .filter(ref -> ref != null && !ref.isBlank())
+            .distinct()
+            .toList();
+        if (requested.isEmpty()) {
+            return CompletableFuture.completedFuture(List.of());
+        }
+        return CompletableFuture.supplyAsync(() -> {
+            List<TargetRegistration> registrations = new ArrayList<>(requested.size());
+            for (String ref : requested) {
+                var target = registry.target(ref);
+                if (target != null && target.enabled()
+                        && call.tenantRef().equals(target.tenantRef())
+                        && call.workspaceRef().equals(target.workspaceRef())) {
+                    registrations.add(target);
+                }
+            }
+            return fetchOwnershipsParallel(call, registrations);
+        }, executor);
+    }
+
+    /**
+     * 按 serviceRef 分组并行核验归属事实（v2.32）：
+     * 1) 离线 CONNECTOR 设备直接短路跳过；
+     * 2) 每个在线服务独立并行执行并有界超时隔离，单个慢设备不丢弃其他服务的结果；
+     * 3) 在线 L3_LITE_V2 服务多目标优先走单次 GET /sessions?include_details=true 批量取回。
+     */
+    private List<com.netlivecowork.channel.contract.TargetOwnership> fetchOwnershipsParallel(
+        TrustedCall call, List<TargetRegistration> registrations) {
+        if (registrations.isEmpty()) {
+            return List.of();
+        }
+        java.util.Map<String, List<TargetRegistration>> byService = new java.util.LinkedHashMap<>();
+        for (var target : registrations) {
+            byService.computeIfAbsent(target.serviceRef(), k -> new ArrayList<>()).add(target);
+        }
+        List<CompletableFuture<List<com.netlivecowork.channel.contract.TargetOwnership>>> futures = new ArrayList<>(byService.size());
+        long perServiceTimeoutMs = Math.max(1_000L, Math.min(settings.httpTimeoutMs(), 4_000L));
+        for (var entry : byService.entrySet()) {
+            BackendService svc;
+            try {
+                svc = expectedService(entry.getKey());
+            } catch (RuntimeException e) {
+                continue;
+            }
+            if (!svc.enabled()) {
+                continue;
+            }
+            if (svc.accessType() == AccessType.CONNECTOR && connectorHub != null && !connectorHub.online(svc.deviceRef())) {
+                continue;
+            }
+            List<TargetRegistration> group = List.copyOf(entry.getValue());
+            long deadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(perServiceTimeoutMs);
+            futures.add(CompletableFuture.supplyAsync(() -> fetchServiceOwnerships(call, svc, group, deadlineNanos), executor)
+                .orTimeout(perServiceTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .exceptionally(err -> List.of()));
+        }
+        var facts = new ArrayList<com.netlivecowork.channel.contract.TargetOwnership>();
+        for (var future : futures) {
+            try {
+                facts.addAll(future.join());
+            } catch (RuntimeException ignored) {
+                // Unverified resources never grant authority.
+            }
+        }
+        return List.copyOf(facts);
+    }
+
+    private List<com.netlivecowork.channel.contract.TargetOwnership> fetchServiceOwnerships(
+        TrustedCall call, BackendService svc, List<TargetRegistration> targets, long deadlineNanos) {
+        try {
+            if (System.nanoTime() >= deadlineNanos || Thread.currentThread().isInterrupted()) {
+                return List.of();
+            }
+            var rawCaps = protocol.rawCapabilities(svc);
+            boolean liteMode = protocol.isLite(svc, rawCaps);
+            if (liteMode && targets.size() > 1) {
+                boolean cloudLite = liteClient != null && liteClient.isCloudLite(svc);
+                boolean canBulk = !cloudLite
+                    || (call.principalRef() != null && !call.principalRef().isBlank()
+                        && !"system:l2-registry".equals(call.principalRef()));
+                if (canBulk) {
+                    try {
+                        var bulk = protocol.bulkLiteFacts(svc, targets, rawCaps, call);
+                        if (bulk != null) {
+                            return bulk;
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return List.of();
+                    } catch (IOException | ChannelContractException e) {
+                        // Transport/auth/timeout error on this service: bail out instead of looping per target.
+                        return List.of();
+                    }
+                }
+            }
+            var facts = new ArrayList<com.netlivecowork.channel.contract.TargetOwnership>(targets.size());
+            for (var target : targets) {
+                if (System.nanoTime() >= deadlineNanos || Thread.currentThread().isInterrupted()) {
+                    break;
+                }
+                if (svc.accessType() == AccessType.CONNECTOR && connectorHub != null && !connectorHub.online(svc.deviceRef())) {
+                    break;
+                }
+                try {
+                    facts.add(protocol.facts(svc, target, rawCaps, liteMode, call));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                } catch (IOException e) {
+                    break;
+                } catch (RuntimeException ignored) {
+                    // Unverified resources never grant authority.
+                }
             }
             return List.copyOf(facts);
-        }, executor);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return List.of();
+        } catch (IOException | RuntimeException ignored) {
+            return List.of();
+        }
     }
 
     @Override

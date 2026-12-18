@@ -286,8 +286,11 @@ public final class L3LiteClient {
     }
 
     private TrustedCall ownerCallForTarget(BackendService service, TargetRegistration target, TrustedCall explicit) {
-        if (explicit != null) return explicit;
-        if (target == null || target.ownerPrincipalRef() == null || target.ownerPrincipalRef().isBlank()) return null;
+        if (explicit != null && explicit.principalRef() != null && !explicit.principalRef().isBlank()
+                && !"system:l2-registry".equals(explicit.principalRef())) {
+            return explicit;
+        }
+        if (target == null || target.ownerPrincipalRef() == null || target.ownerPrincipalRef().isBlank()) return explicit;
         return new TrustedCall(service.tenantRef(), service.workspaceRef(), "l3-lite", target.ownerPrincipalRef(),
             null, 0, Instant.now().plusSeconds(45));
     }
@@ -551,7 +554,7 @@ public final class L3LiteClient {
             var wire = ((ObjectNode) item).deepCopy();
             wire.remove("cursor");
             var event = BackendEventCodec.decodeSnapshot(Json.write(wire));
-            if (event.eventType().terminalTaskStatus() == null
+            if (event.payload().noticeStatus() == null
                     && event.eventType() != com.netlivecowork.channel.contract.EventType.INTERACTION_REQUIRED)
                 throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Unexpected completion event type");
             verified.add(ingest.verifyPulledEvent(target, event));

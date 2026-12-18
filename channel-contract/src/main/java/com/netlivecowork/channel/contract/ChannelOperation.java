@@ -98,7 +98,11 @@ public sealed interface ChannelOperation permits ChannelOperation.SessionCreate,
         public String type() { return "locale.set"; }
     }
 
-    record SessionSelect(String targetRef, long expectedBindingRevision) implements ChannelOperation {
+    record SessionSelect(String targetRef, long expectedBindingRevision, boolean allowWorkspaceChange) implements ChannelOperation {
+        public SessionSelect(String targetRef, long expectedBindingRevision) {
+            this(targetRef, expectedBindingRevision, false);
+        }
+
         public SessionSelect {
             Producer.requireText(targetRef, "session.select.targetRef");
             if (expectedBindingRevision < 0) {

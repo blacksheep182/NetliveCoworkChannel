@@ -21,16 +21,24 @@ public record ChannelDelivery(String version, String deliveryId, EventPacket pac
                 "delivery requires presentation.sourceLabel");
         }
         actions = actions == null ? List.of() : List.copyOf(actions);
-        var status = packet.type().terminalTaskStatus();
-        if (presentation.notification() != null && (status == null || packet.context().taskRef() == null
-            || !presentation.notification().kind().equals("task_" + status.wire())))
-            throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Completion notice requires a terminal task event");
+        String noticeStatus = packet.payload().noticeStatus();
+        if (presentation.notification() != null && (noticeStatus == null || packet.context().taskRef() == null
+            || !presentation.notification().kind().equals("task_" + noticeStatus)))
+            throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Completion notice requires a terminal or waiting task event");
     }
 
     /** The same task receipt is projected by every L1 adapter. */
     public record CompletionReceipt(String origin, String sessionWorkspaceRef, String workspaceLabel,
                                     String targetRef, String sessionLabel, String taskRef,
-                                    String query, String status, String result, String taskScope) {
+                                    String query, String status, String result, String taskScope,
+                                    String location, String hostLabel) {
+        public CompletionReceipt(String origin, String sessionWorkspaceRef, String workspaceLabel,
+                                 String targetRef, String sessionLabel, String taskRef,
+                                 String query, String status, String result, String taskScope) {
+            this(origin, sessionWorkspaceRef, workspaceLabel, targetRef, sessionLabel, taskRef,
+                query, status, result, taskScope, null, null);
+        }
+
         public String taskScopeLabel() {
             return taskScopeLabel(ChannelLocale.ZH);
         }
@@ -51,6 +59,7 @@ public record ChannelDelivery(String version, String deliveryId, EventPacket pac
         public String statusLabel(ChannelLocale locale) {
             boolean en = locale == ChannelLocale.EN;
             return switch (status) {
+                case "waiting" -> en ? "waiting for your reply" : "等待你的回复";
                 case "failed" -> en ? "failed" : "失败";
                 case "cancelled" -> en ? "cancelled" : "已取消";
                 default -> en ? "completed" : "已完成";
@@ -60,23 +69,21 @@ public record ChannelDelivery(String version, String deliveryId, EventPacket pac
 
     public CompletionReceipt completionReceipt() {
         if (presentation.notification() == null) return null;
-        var details = switch (packet.payload()) {
-            case EventPayload.TaskCompleted value -> value.completion();
-            case EventPayload.TaskFailed value -> value.completion();
-            case EventPayload.TaskCancelled value -> value.completion();
-            default -> null;
-        };
+        var details = packet.payload().completionDetails();
         var source = presentation.source();
         String query = details != null && details.query() != null ? details.query()
             : source == null ? null : source.taskSummary();
         String result = details == null ? null : details.result();
         if (result == null && packet.payload() instanceof EventPayload.TaskFailed failed) result = failed.error().message();
         if (result == null && packet.payload() instanceof EventPayload.TaskCancelled cancelled) result = cancelled.reason();
+        String statusWire = packet.payload().noticeStatus();
         return new CompletionReceipt(presentation.notification().origin(),
             source == null ? null : source.sessionWorkspaceRef(), source == null ? null : source.workspaceLabel(),
             packet.context().targetRef(), source == null ? presentation.sourceLabel() : source.sessionLabel(),
-            packet.context().taskRef(), query, packet.type().terminalTaskStatus().wire(), result,
-            details == null ? null : details.taskScope());
+            packet.context().taskRef(), query, statusWire, result,
+            details == null ? null : details.taskScope(),
+            source == null ? null : source.location(),
+            source == null ? null : source.hostLabel());
     }
 
     public record Routing(String entryRef, String destinationRef, long destinationRevision) {
@@ -94,13 +101,19 @@ public record ChannelDelivery(String version, String deliveryId, EventPacket pac
         }
     }
 
-    public record Source(String sessionWorkspaceRef, String workspaceLabel, String sessionLabel, String taskSummary) {}
+    public record Source(String sessionWorkspaceRef, String workspaceLabel, String sessionLabel,
+                         String taskSummary, String location, String hostLabel) {
+        public Source(String sessionWorkspaceRef, String workspaceLabel, String sessionLabel, String taskSummary) {
+            this(sessionWorkspaceRef, workspaceLabel, sessionLabel, taskSummary, null, null);
+        }
+    }
     public record Navigation(String kind) {
         public Navigation { if (!"open_source_session".equals(kind)) throw new IllegalArgumentException("Invalid navigation"); }
     }
     public record Notification(String kind, String origin, Navigation navigation) {
         public Notification {
-            if (!("task_completed".equals(kind) || "task_failed".equals(kind) || "task_cancelled".equals(kind))
+            if (!("task_completed".equals(kind) || "task_failed".equals(kind)
+                    || "task_cancelled".equals(kind) || "task_waiting".equals(kind))
                 || !("request_reply".equals(origin) || "task_subscription".equals(origin)
                     || "session_subscription".equals(origin)) || navigation == null)
                 throw new IllegalArgumentException("Invalid completion notice");

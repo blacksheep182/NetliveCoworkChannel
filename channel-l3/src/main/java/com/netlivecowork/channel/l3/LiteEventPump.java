@@ -104,6 +104,9 @@ final class LiteEventPump {
     }
 
     private void pull(BackendService service, TargetRegistration target) {
+        if (service.accessType() == AccessType.CONNECTOR && !connectors.online(service.deviceRef())) {
+            return;
+        }
         var key = new CursorKey(service.serviceRef(), target.sessionId(), target.resourceEpoch());
         synchronized (running) {
             if (running.containsKey(key)) {
@@ -118,6 +121,7 @@ final class LiteEventPump {
     private void readBatch(BackendService service, TargetRegistration target, CursorKey key) {
         boolean more = false;
         try {
+            if (service.accessType() == AccessType.CONNECTOR && !connectors.online(service.deviceRef())) return;
             if (!lite.isLiteEnabled(service.serviceRef()) || !target.equals(registry.target(target.targetRef()))) return;
             lite.reconcileGapIfNeeded(service, target);
             String previous = null;

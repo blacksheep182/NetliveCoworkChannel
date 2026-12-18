@@ -31,17 +31,18 @@ public final class OwnershipRefreshPump {
         this.clock = clock;
     }
 
-    /** @return 本轮实际写入的归属事实数 */
+    /** @return 本轮实际写入的归属事实数（仅定向覆盖首次待核实目标及存在活跃任务/订阅的目标） */
     public int pump() {
         Instant now = clock.instant();
         if (now.isBefore(nextAttempt)) {
             return 0;
         }
         nextAttempt = now.plus(MIN_INTERVAL);
-        if (!directory.ownershipRefreshDue(settings.tenantRef(), settings.workspaceRef(),
-            now.plus(REFRESH_MARGIN))) {
+        java.util.List<String> dueTargets = directory.activeDueOwnershipTargets(
+            settings.tenantRef(), settings.workspaceRef(), now.plus(REFRESH_MARGIN));
+        if (dueTargets.isEmpty()) {
             return 0;
         }
-        return management.applyOwnershipFacts();
+        return management.applyOwnershipFacts(dueTargets);
     }
 }

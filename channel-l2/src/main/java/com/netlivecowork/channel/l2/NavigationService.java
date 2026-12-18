@@ -31,6 +31,11 @@ final class NavigationService {
             wsError = error;
             allowed = List.of();
         }
+        if (target != null) {
+            grants.refreshOwnershipIfDue(entry.tenantRef(), entry.workspaceRef(), caller, List.of(target));
+        } else {
+            grants.refreshPersonalTargetsIfDue(entry.tenantRef(), entry.workspaceRef(), entry.entryRef(), caller);
+        }
         var result=new ArrayList<SessionSummary>();
         int attemptedTargets = 0;
         ChannelContractException targetError = null;

@@ -42,4 +42,33 @@ class CompletionNoticeTest {
         var json=PacketJson.enc(old);((com.fasterxml.jackson.databind.node.ObjectNode)json.path("presentation")).put("routeTo","another-user");
         assertThrows(ChannelContractException.class,()->PacketJson.decDelivery(json.toString()));
     }
+
+    @Test void waitingReplyNoticeRendersLocationAndWaitingStatusAcrossRoundTrip() {
+        var base = Packets.taskCompleted();
+        var waitingPacket = new EventPacket(base.version(), "ev-wait-notice", EventType.TASK_WAITING, base.createdAt(),
+            base.correlation(), base.context(), base.producer(), base.source(), base.occurredAt(), base.order(),
+            new EventPayload.TaskWaiting(9L, "interaction_required",
+                new EventPayload.TaskCompletion("重构登录页", "需要走 JWT 还是 Session？", "main")));
+        var pres = new ChannelDelivery.Presentation("登录页重构",
+            new ChannelDelivery.Source("sws-local-1", "Cowork · 研发助手", "登录页重构", "重构登录页", "local", "MacBook-Pro"),
+            new ChannelDelivery.Notification("task_waiting", "session_subscription", new ChannelDelivery.Navigation("open_source_session")));
+        var delivery = new ChannelDelivery("1", "del-wait-1", waitingPacket,
+            new ChannelDelivery.Routing("entry", "destination", 1), pres, List.of());
+
+        var restored = PacketJson.decDelivery(Json.write(PacketJson.enc(delivery)));
+        var receipt = restored.completionReceipt();
+        assertNotNull(receipt);
+        assertEquals("waiting", receipt.status());
+        assertEquals("local", receipt.location());
+        assertEquals("MacBook-Pro", receipt.hostLabel());
+        assertEquals("Cowork · 研发助手", receipt.workspaceLabel());
+        String zh = PlainTextRenderer.deliveryText(restored, ChannelLocale.ZH);
+        assertTrue(zh.contains("来源环境：本地 · MacBook-Pro"), zh);
+        assertTrue(zh.contains("工作空间：Cowork · 研发助手"), zh);
+        assertTrue(zh.contains("任务状态：等待你的回复"), zh);
+        assertTrue(zh.contains("需要走 JWT 还是 Session？"), zh);
+        String en = PlainTextRenderer.deliveryText(restored, ChannelLocale.EN);
+        assertTrue(en.contains("Environment: Local · MacBook-Pro"), en);
+        assertTrue(en.contains("Status: waiting for your reply"), en);
+    }
 }

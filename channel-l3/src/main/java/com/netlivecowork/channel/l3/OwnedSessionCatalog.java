@@ -71,7 +71,7 @@ final class OwnedSessionCatalog {
                         String target=registrationRow.targetRef();
                         TargetOwnership ownership=new TargetOwnership(target,ownerPrincipal,
                             registration.backendId()+"/"+detail.sessionId()+"/"+detail.resourceEpoch(),
-                            detail.resourceEpoch(),detail.resourceEpoch(),clock.instant().plusSeconds(30));
+                            detail.resourceEpoch(),detail.resourceEpoch(),clock.instant().plus(BackendProtocol.LITE_OWNERSHIP_TTL));
                         serviceRegistrations.add(registrationRow);
                         serviceCandidates.add(new SessionAccess.Candidate(new TargetSummary(target,registrationRow.agentRef(),title,
                             registrationRow.capabilities(),TargetSummary.Availability.ONLINE),ownership,
@@ -99,7 +99,7 @@ final class OwnedSessionCatalog {
                     String target=registrationRow.targetRef();
                     TargetOwnership ownership=new TargetOwnership(target,ownerPrincipal,
                         registration.backendId()+"/"+session+"/"+detail.resourceEpoch(),
-                        detail.resourceEpoch(),detail.resourceEpoch(),clock.instant().plusSeconds(30));
+                        detail.resourceEpoch(),detail.resourceEpoch(),clock.instant().plus(BackendProtocol.LITE_OWNERSHIP_TTL));
                     serviceRegistrations.add(registrationRow);
                     serviceCandidates.add(new SessionAccess.Candidate(new TargetSummary(target,registrationRow.agentRef(),title,
                         registrationRow.capabilities(),TargetSummary.Availability.ONLINE),ownership,

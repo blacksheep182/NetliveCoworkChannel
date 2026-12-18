@@ -2,6 +2,7 @@ package com.netlivecowork.channel.l2;
 
 import com.netlivecowork.channel.contract.*;
 import com.netlivecowork.channel.contract.json.Json;
+import com.netlivecowork.channel.contract.json.PacketJson;
 import com.netlivecowork.channel.contract.port.BackendAccessPort;
 import com.netlivecowork.channel.infra.Db;
 import com.netlivecowork.channel.infra.Digests;
@@ -65,6 +66,17 @@ final class UserSessionAccessService {
                     throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,"Candidate resource ownership is not currently verified");
                 directory.upsertTarget(new DirectoryRepository.TargetRow(s.targetRef(),call.tenantRef(),call.workspaceRef(),s.agentRef(),s.label(),s.capabilities(),s.availability(),null,1));
                 directory.applyOwnership(s.targetRef(),call.tenantRef(),call.workspaceRef(),o.ownerPrincipalRef(),o.resourceEpoch(),o.revision(),o.validUntil());
+                if(candidate.workspaceRef()!=null && !candidate.workspaceRef().isBlank()
+                        && candidate.workspaceLabel()!=null && !candidate.workspaceLabel().isBlank()) {
+                    var ws = new SessionWorkspace(candidate.workspaceRef(), candidate.workspaceLabel(), true, candidate.location());
+                    var seed = new SessionSummary(s.targetRef(), s.label(), s.agentRef(),
+                        s.availability() == TargetSummary.Availability.ONLINE, null, ws);
+                    db.update("""
+                        INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                        VALUES('NAV_CAT',?,'','',0,?,?,NULL)
+                        ON CONFLICT(kind,k1,k2,k3) DO NOTHING
+                        """, s.targetRef(), candidate.workspaceRef(), Json.write(PacketJson.enc(seed)));
+                }
                 if(!call.principalRef().equals(directory.targetOwner(s.targetRef()))
                     || !grants.canConfigureTarget(call.tenantRef(),call.workspaceRef(),call.principalRef(),s.targetRef()))
                     throw new ChannelContractException(ChannelErrorCode.BINDING_CONFLICT,"Resource ownership changed while loading the catalog");

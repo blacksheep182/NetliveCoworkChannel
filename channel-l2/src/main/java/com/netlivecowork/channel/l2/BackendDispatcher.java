@@ -159,6 +159,10 @@ public final class BackendDispatcher {
                 row.operationRef());
             return;
         }
+        if (packet.context().targetRef() != null && !packet.context().targetRef().isBlank()) {
+            grants.refreshOwnershipIfDue(row.tenantRef(), row.workspaceRef(), row.callerRef(),
+                List.of(packet.context().targetRef()));
+        }
         if (!grants.begin(row.operationRef(), () -> true)) {
             rejectQueued(row, ChannelErrorCode.PERMISSION_DENIED.error("original authorization is no longer valid"));
             return;

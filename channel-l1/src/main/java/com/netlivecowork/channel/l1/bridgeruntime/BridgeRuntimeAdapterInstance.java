@@ -169,6 +169,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
     private final Map<String, PendingInteraction> pendingPermissions = new ConcurrentHashMap<>();
     private final Map<String, CachedLabel> workspaceLabels = boundedLabelCache();
     private final Map<String, CachedLabel> sessionLabels = boundedLabelCache();
+    private final Map<String, String> selectedTargetByUser = new ConcurrentHashMap<>();
 
     private static Map<String, CachedLabel> boundedLabelCache() {
         return java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>(256, 0.75f, true) {
@@ -278,6 +279,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         } finally {
             workspaceLabels.clear();
             sessionLabels.clear();
+            selectedTargetByUser.clear();
             sidecar.close();
         }
         return CompletableFuture.completedFuture(null);
@@ -303,6 +305,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
     public CompletionStage<Void> disconnect(long generation, StopReason reason) {
         workspaceLabels.clear();
         sessionLabels.clear();
+        selectedTargetByUser.clear();
         if (!sidecar.isRunning()) {
             return CompletableFuture.completedFuture(null);
         }
@@ -1192,6 +1195,9 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         if (payload instanceof EventPayload.TaskFailed) {
             return closed;
         }
+        if (payload instanceof EventPayload.TaskWaiting waiting) {
+            return closed || waiting.completion() == null;
+        }
         return false;
     }
 
@@ -1325,7 +1331,8 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
                                                                       JsonNode proto, DeliveryAttempt attempt) {
         if (delivery.packet().payload() instanceof EventPayload.TaskProgress
                 || delivery.packet().payload() instanceof EventPayload.TaskStarted
-                || delivery.packet().payload() instanceof EventPayload.TaskWaiting) {
+                || (delivery.packet().payload() instanceof EventPayload.TaskWaiting
+                    && delivery.completionReceipt() == null)) {
             return CompletableFuture.completedFuture(
                 new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-out-progress-" + delivery.deliveryId()));
         }
@@ -1350,23 +1357,32 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         boolean isGroup = "group".equalsIgnoreCase(businessType) || !proto.path("imGroupId").asText("").isBlank();
         String quoteId = isGroup ? proto.path("businessMessageId").asText(null) : null;
         String atUser = isGroup ? proto.path("sendUserAccount").asText(null) : null;
-        ChannelLocale locale = resolveLocale(proto.path("sendUserAccount").asText(""));
+        String userAccount = proto.path("sendUserAccount").asText("");
+        ChannelLocale locale = resolveLocale(userAccount);
 
         if (receipt != null) {
+            cacheSourceLabels(userAccount, delivery.packet().context().targetRef(), delivery.presentation());
             StringBuilder sb = new StringBuilder();
-            sb.append(ChannelMessages.proactiveReceiptHeader(locale, receipt.sessionLabel(),
+            sb.append(ChannelMessages.proactiveReceiptHeader(locale, receipt.location(), receipt.hostLabel(),
+                receipt.workspaceLabel(), receipt.sessionLabel(),
                 receipt.taskScopeLabel(locale), receipt.statusLabel(locale)));
             if (receipt.result() != null && !receipt.result().isBlank()) {
                 sb.append("\n").append(receipt.result());
+            }
+            if (!isGroup && ("session_subscription".equals(receipt.origin())
+                    || "task_subscription".equals(receipt.origin()))) {
+                boolean alreadySelected = isSelectedTarget(userAccount, receipt.targetRef());
+                sb.append("\n\n").append(ChannelMessages.switchHint(locale, alreadySelected));
             }
             appendOutboundTextMessageFacts(facts, sb.toString(), quoteId, atUser);
         } else if (delivery.packet().payload() instanceof EventPayload.MessageReady ready) {
             String text = renderText(ready.message().content());
             if (!text.isBlank()) appendOutboundTextMessageFacts(facts, text, quoteId, atUser);
         } else if (delivery.packet().payload() instanceof EventPayload.InteractionRequired req) {
-            String sourceLabel = delivery.presentation() == null ? null : delivery.presentation().sourceLabel();
+            cacheSourceLabels(userAccount, delivery.packet().context().targetRef(), delivery.presentation());
+            String sourceContext = interactionSourceContext(delivery.presentation(), locale);
             appendInteractionFacts(facts, req.payload(), toolSessionId, parseProtocolRoute(toolSessionId, proto),
-                null, sourceLabel, proto.path("sendUserAccount").asText(""), locale);
+                null, sourceContext, userAccount, locale);
         } else {
             String fallback = PlainTextRenderer.body(delivery, locale);
             if (fallback != null && !fallback.isBlank()) {
@@ -1812,8 +1828,14 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
                 .put("partId", partId)
                 .put("questionId", questionId);
             ArrayNode questionsArr = ask.putArray("questions");
-            for (QuestionItem item : qPrompt.questions()) {
-                ObjectNode qObj = Json.obj().put("question", renderText(item.content()));
+            boolean prependSource = runId == null && sourceLabel != null && !sourceLabel.isBlank();
+            for (int i = 0; i < qPrompt.questions().size(); i++) {
+                QuestionItem item = qPrompt.questions().get(i);
+                String qText = renderText(item.content());
+                if (prependSource && i == 0) {
+                    qText = sourceLabel + "\n" + qText;
+                }
+                ObjectNode qObj = Json.obj().put("question", qText);
                 if (item.input() instanceof QuestionItem.Input.ChoiceInput choice) {
                     qObj.put("multiSelect", choice.multiple());
                     ArrayNode opts = qObj.putArray("options");
@@ -1847,12 +1869,16 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             saveCard(pendingPermissions, permissionId,
                 new PendingInteraction(req.interactionRef(), req.revision(), toolSessionId, route, approval, runId,
                     owner, config.accountBindingEpoch(), accountKey()));
+            String titleText = renderText(approval.content());
+            if (runId == null && sourceLabel != null && !sourceLabel.isBlank()) {
+                titleText = titleText.isBlank() ? sourceLabel : sourceLabel + "\n" + titleText;
+            }
             ObjectNode ask = Json.obj()
                 .put("type", "permission.ask")
                 .put("partId", partId)
                 .put("permissionId", permissionId)
                 .put("permType", approval.operation() == null ? "operation" : approval.operation().name())
-                .put("title", renderText(approval.content()));
+                .put("title", titleText);
             if ((route == null || !route.isGroup()) && approval.operation() != null && approval.operation().arguments() != null
                     && approval.operation().arguments().isObject()) {
                 ask.set("metadata", approval.operation().arguments());
@@ -1942,12 +1968,14 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             return sb.toString();
         }
         if (result instanceof OperationResult.SessionSelect sel) {
+            rememberSelectedTarget(userAccount, sel.targetRef());
             String display = cachedDisplay(sessionLabels, userAccount, sel.targetRef(), locale);
             return ChannelMessages.sessionSelected(locale, display);
         }
         if (result instanceof OperationResult.SessionCreate created) {
             if (created.session() != null) {
                 cacheSessionLabel(userAccount, created.session());
+                rememberSelectedTarget(userAccount, created.session().targetRef());
             }
             String display = created.session() == null ? "" : formatSessionDisplay(created.session(), locale);
             return ChannelMessages.sessionCreated(locale, display);
@@ -1955,6 +1983,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         if (result instanceof OperationResult.SessionGet get) {
             SessionSummary session = get.session();
             cacheSessionLabel(userAccount, session);
+            if (session != null) rememberSelectedTarget(userAccount, session.targetRef());
             String wsDisplay = session.workspace() == null ? null : formatWorkspaceDisplay(session.workspace(), locale);
             String sessionDisplay = formatSessionDisplay(session, locale);
             int pendingCount = get.interactions() == null ? 0 : get.interactions().size();
@@ -1974,6 +2003,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             return sb.toString();
         }
         if (result instanceof OperationResult.WorkspaceSelect wsSel) {
+            rememberSelectedTarget(userAccount, wsSel.selection() == null ? null : wsSel.selection().targetRef());
             String wsRef = wsSel.selection() == null ? null : wsSel.selection().sessionWorkspaceRef();
             if (wsRef == null || wsRef.isBlank()) return ChannelMessages.workspaceUpdated(locale);
             String display = cachedDisplay(workspaceLabels, userAccount, wsRef, locale);
@@ -1981,6 +2011,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         }
         if (result instanceof OperationResult.SelectionGet sel) {
             String cur = sel.selection() == null ? null : sel.selection().targetRef();
+            rememberSelectedTarget(userAccount, cur);
             if (cur == null || cur.isBlank()) {
                 boolean hasWorkspace = sel.selection() != null
                     && sel.selection().sessionWorkspaceRef() != null
@@ -2011,6 +2042,48 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         if (session.workspace() != null) {
             cacheWorkspaceLabel(userAccount, session.workspace());
         }
+    }
+
+    private void cacheSourceLabels(String userAccount, String targetRef, ChannelDelivery.Presentation presentation) {
+        if (presentation == null) return;
+        var source = presentation.source();
+        String location = source == null ? null : source.location();
+        String sessionLabel = source != null && source.sessionLabel() != null && !source.sessionLabel().isBlank()
+            ? source.sessionLabel() : presentation.sourceLabel();
+        if (targetRef != null && !targetRef.isBlank() && sessionLabel != null && !sessionLabel.isBlank()) {
+            sessionLabels.put(labelCacheKey(userAccount, targetRef), new CachedLabel(sessionLabel, location));
+        }
+        if (source != null && source.sessionWorkspaceRef() != null && !source.sessionWorkspaceRef().isBlank()
+                && source.workspaceLabel() != null && !source.workspaceLabel().isBlank()) {
+            workspaceLabels.put(labelCacheKey(userAccount, source.sessionWorkspaceRef()),
+                new CachedLabel(source.workspaceLabel(), location));
+        }
+    }
+
+    private static String interactionSourceContext(ChannelDelivery.Presentation presentation, ChannelLocale locale) {
+        if (presentation == null) return null;
+        var source = presentation.source();
+        if (source == null) return presentation.sourceLabel();
+        String sessionLabel = (source.sessionLabel() == null || source.sessionLabel().isBlank())
+            ? presentation.sourceLabel() : source.sessionLabel();
+        return ChannelMessages.sourceContextLine(locale, source.location(), source.hostLabel(),
+            source.workspaceLabel(), sessionLabel);
+    }
+
+    private void rememberSelectedTarget(String userAccount, String targetRef) {
+        if (userAccount == null || userAccount.isBlank()) return;
+        if (targetRef == null || targetRef.isBlank()) {
+            selectedTargetByUser.remove(userAccount);
+        } else {
+            selectedTargetByUser.put(userAccount, targetRef);
+        }
+    }
+
+    private boolean isSelectedTarget(String userAccount, String targetRef) {
+        if (userAccount == null || userAccount.isBlank() || targetRef == null || targetRef.isBlank()) {
+            return false;
+        }
+        return targetRef.equals(selectedTargetByUser.get(userAccount));
     }
 
     private static String cachedDisplay(Map<String, CachedLabel> cache, String userAccount, String ref,

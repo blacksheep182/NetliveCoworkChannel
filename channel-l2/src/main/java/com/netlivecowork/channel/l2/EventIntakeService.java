@@ -97,7 +97,7 @@ public final class EventIntakeService implements ApplicationIntakePort {
             }
             if (existing.payloadDigest().equals(digest)) {
                 return existing.state() == EventRepository.EventState.PACKETIZED
-                    && event.type().terminalTaskStatus() != null ? null : IntakeAck.ok();
+                    && isNoticeEvent(event) ? null : IntakeAck.ok();
             }
             events.markState(existing.resourceRef(), existing.sourceEventId(),
                 EventRepository.EventState.QUARANTINED, existing.packetId(), existing.packetJson(),
@@ -111,8 +111,8 @@ public final class EventIntakeService implements ApplicationIntakePort {
         try {
             normalize(event, digest);
         } catch (RuntimeException e) {
-            if (event.type().terminalTaskStatus() != null) {
-                // Keep the original packet if scheduling a terminal reply needs a retry.
+            if (isNoticeEvent(event)) {
+                // Keep the original packet if scheduling a terminal/waiting reply needs a retry.
                 return CompletableFuture.completedFuture(IntakeAck.rejected(
                     ChannelErrorCode.UNAVAILABLE.error("Completion reply could not be scheduled")));
             }
@@ -124,7 +124,7 @@ public final class EventIntakeService implements ApplicationIntakePort {
     }
 
     private IntakeAck receiveObservation(VerifiedBackendEvent observed) {
-        if (hostSubscriptions == null || !isSubscriptionObservable(observed.type()))
+        if (hostSubscriptions == null || !isSubscriptionObservable(observed))
             return IntakeAck.rejected(ChannelError.of(ChannelErrorCode.UNSUPPORTED_CAPABILITY,
                 "Cowork completion subscriptions are unavailable"));
         var basis = hostSubscriptions.authorize(observed);
@@ -132,13 +132,17 @@ public final class EventIntakeService implements ApplicationIntakePort {
         return receiveCompletion(observed, basis);
     }
 
-    private static boolean isSubscriptionObservable(EventType type) {
-        return type.terminalTaskStatus() != null || type == EventType.INTERACTION_REQUIRED;
+    private static boolean isNoticeEvent(VerifiedBackendEvent event) {
+        return event.payload().noticeStatus() != null;
+    }
+
+    private static boolean isSubscriptionObservable(VerifiedBackendEvent event) {
+        return isNoticeEvent(event) || event.type() == EventType.INTERACTION_REQUIRED;
     }
 
     IntakeAck receiveCompletion(VerifiedBackendEvent observed, HostSubscriptionDeliveries.Basis basis) {
-        if (!isSubscriptionObservable(observed.type())) {
-            return IntakeAck.rejected(ChannelErrorCode.INVALID_ARGUMENT.error("Completion requires a terminal task or interaction event"));
+        if (!isSubscriptionObservable(observed)) {
+            return IntakeAck.rejected(ChannelErrorCode.INVALID_ARGUMENT.error("Completion requires a terminal, waiting-reply, or interaction event"));
         }
         var target = directory.target(observed.targetRef());
         if (target == null) return IntakeAck.ok();
@@ -299,12 +303,12 @@ public final class EventIntakeService implements ApplicationIntakePort {
             event.source().sourceEventId());
         if (current == null || !current.payloadDigest().equals(digest)) return false;
         if (observed == null && current.state() == EventRepository.EventState.PACKETIZED
-            && event.type().terminalTaskStatus() != null) {
+            && isNoticeEvent(event)) {
             // The subscription may have packetized the same event before the live path received it.
             var packet = PacketJson.decEvent(current.packetJson());
             String taskRef = packet.context().taskRef();
             if (taskRef == null || updateTask(event.type(), event.payload(), taskRef)
-                || hasSameTerminalRevision(taskRef, event)) {
+                || hasSameNoticeRevision(taskRef, event)) {
                 scheduleDeliveries(packet, target, tenant, workspace, taskRef, null);
             }
             return false;
@@ -374,9 +378,12 @@ public final class EventIntakeService implements ApplicationIntakePort {
         return true;
     }
 
-    private boolean hasSameTerminalRevision(String taskRef, VerifiedBackendEvent event) {
+    private boolean hasSameNoticeRevision(String taskRef, VerifiedBackendEvent event) {
         RequestRepository.TaskRow task = requests.task(taskRef);
-        return task != null && task.status() == event.type().terminalTaskStatus()
+        TaskStatus expected = event.type().terminalTaskStatus() != null
+            ? event.type().terminalTaskStatus()
+            : (event.type() == EventType.TASK_WAITING ? TaskStatus.WAITING : null);
+        return task != null && expected != null && task.status() == expected
             && task.revision() == taskRevision(event.payload());
     }
 
@@ -461,7 +468,7 @@ public final class EventIntakeService implements ApplicationIntakePort {
             case AgentEventPayload.TaskProgress value -> new EventPayload.TaskProgress(value.revision(),
                 value.summary(), value.progress());
             case AgentEventPayload.TaskWaiting value -> new EventPayload.TaskWaiting(value.revision(),
-                value.reason());
+                value.reason(), value.completion());
             case AgentEventPayload.TaskCompleted value -> new EventPayload.TaskCompleted(value.revision(),
                 resolveMessages(targetRef, flowId, taskRef, value.backendResultMessageIds()),
                 mapFiles(tenant, workspace, targetRef, value.files(), afterCommit), value.completion());
@@ -643,7 +650,10 @@ public final class EventIntakeService implements ApplicationIntakePort {
                 deliveries.addRelation(new DeliveryRepository.RelationRow(deliveryId, relation.type(),
                     relation.relationRef(), relation.generation(), relation.authorizedBy(), true));
             }
-            if (plan == observedPlan) hostSubscriptions.remember(deliveryId, observed);
+            if (plan == observedPlan) {
+                hostSubscriptions.remember(deliveryId, observed);
+                directory.rememberRecentNotice(observed.entryRef(), observed.callerRef(), target.targetRef());
+            }
             if (inserted) {
                 deliveries.cancelUnbackedDeliveries();
             }
@@ -669,13 +679,22 @@ public final class EventIntakeService implements ApplicationIntakePort {
                 if(summary.isBlank())summary=null;
             }
         }
-        var source=new ChannelDelivery.Source(nav==null?null:Json.optText(nav.path("workspace"),"sessionWorkspaceRef"),
-            nav==null?null:Json.optText(nav.path("workspace"),"label"),target.label(),summary);
-        var terminal = packet.type().terminalTaskStatus();
-        var notice=terminal!=null && taskRef!=null
-            ?new ChannelDelivery.Notification("task_" + terminal.wire(),plan.relations.stream().anyMatch(r->r.type()==DeliveryRepository.RelationType.REPLY)?"request_reply":
-                (sessionSubscription ? "session_subscription" : "task_subscription"),new ChannelDelivery.Navigation("open_source_session")):null;
-        return new ChannelDelivery.Presentation(target.label(),source,notice);
+        String sessionWorkspaceRef = nav == null ? null : Json.optText(nav.path("workspace"), "sessionWorkspaceRef");
+        String workspaceLabel = nav == null ? null : Json.optText(nav.path("workspace"), "label");
+        String location = nav == null ? null : Json.optText(nav.path("workspace"), "location");
+        if (location == null && sessionWorkspaceRef != null) {
+            location = db.queryOne("SELECT meta FROM l2_kv_store WHERE kind='NAV_WS' AND k2=? AND k3='' LIMIT 1",
+                r -> r.getString(1), sessionWorkspaceRef);
+        }
+        var source = new ChannelDelivery.Source(sessionWorkspaceRef, workspaceLabel, target.label(), summary, location, null);
+        String noticeStatus = packet.payload().noticeStatus();
+        var notice = noticeStatus != null && taskRef != null
+            ? new ChannelDelivery.Notification("task_" + noticeStatus,
+                plan.relations.stream().anyMatch(r -> r.type() == DeliveryRepository.RelationType.REPLY) ? "request_reply"
+                    : (sessionSubscription ? "session_subscription" : "task_subscription"),
+                new ChannelDelivery.Navigation("open_source_session"))
+            : null;
+        return new ChannelDelivery.Presentation(target.label(), source, notice);
     }
 
     private List<ChannelDelivery.Action> actionsFor(EventPacket packet, DeliveryPlan plan) {

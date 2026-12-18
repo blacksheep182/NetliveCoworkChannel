@@ -306,12 +306,22 @@ public final class ManagementService {
      * @return 本次实际写入的目标数
      */
     int applyOwnershipFacts() {
+        return applyOwnershipFacts(null);
+    }
+
+    int applyOwnershipFacts(java.util.Collection<String> targetRefs) {
+        if (targetRefs != null && targetRefs.isEmpty()) {
+            return 0;
+        }
         TrustedCall call = new TrustedCall(settings.tenantRef(), settings.workspaceRef(), "system",
             "system:l2-registry", null, 0, clock.instant().plusSeconds(30));
         int applied = 0;
         try {
+            var stage = targetRefs == null
+                ? backend.targetOwnerships(call)
+                : backend.targetOwnerships(call, targetRefs);
             for (com.netlivecowork.channel.contract.TargetOwnership ownership
-                : backend.targetOwnerships(call).toCompletableFuture().get(10, TimeUnit.SECONDS)) {
+                : stage.toCompletableFuture().get(10, TimeUnit.SECONDS)) {
                 if (ownership.ownerPrincipalRef() == null || ownership.ownerPrincipalRef().isBlank()
                     || ownership.validUntil() == null || ownership.revision() < 1
                     || !ownership.validUntil().isAfter(clock.instant())) {
@@ -325,8 +335,11 @@ public final class ManagementService {
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-        } catch (Exception ignored) {
-            // 事实不可用时不回填、不缓存猜测值。
+        } catch (Exception e) {
+            // 事实不可用时不回填、不缓存猜测值，同时记录告警便于观测。
+            org.slf4j.LoggerFactory.getLogger(ManagementService.class).warn(
+                "Ownership facts refresh failed (scope={}): {}",
+                targetRefs == null ? "all" : targetRefs.size() + " target(s)", e.toString());
         }
         return applied;
     }

@@ -33,6 +33,8 @@ final class SessionHistoryService {
 
     private SessionHistory.Page queryScoped(EntryConfig entry, TrustedCall call, SessionHistory.Request request, Runnable guard) {
         requireFull(entry);guard.run();
+        grants.refreshOwnershipIfDue(entry.tenantRef(), entry.workspaceRef(), call.principalRef(),
+            java.util.List.of(request.targetRef()));
         String basis;String backendCursor=null;Instant expiry;
         if(request.page().cursor()==null) {
             basis=Ids.next("hread");expiry=clock.instant().plusSeconds(1800);

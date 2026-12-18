@@ -68,6 +68,7 @@ public final class L2Module implements AutoCloseable {
         this.deliveries = new DeliveryRepository(db, clock);
         this.events = new EventRepository(db, clock);
         this.grants = new GrantService(db, clock, backend);
+        this.grants.bindDirectory(directory);
         this.grants.bindWelinkGroups(welinkGroups);
         var hostSubscriptions = new HostSubscriptionDeliveries(db, directory, backend, grants);
         this.grants.bindHostSubscriptions(hostSubscriptions);
@@ -510,6 +511,8 @@ public final class L2Module implements AutoCloseable {
         if (identity == null || !manager.principalRef().equals(identity.callerRef()))
             throw new com.netlivecowork.channel.contract.ChannelContractException(
                 com.netlivecowork.channel.contract.ChannelErrorCode.PERMISSION_DENIED, "The entry inbox identity is no longer authorized");
+        grants.refreshOwnershipIfDue(entry.tenantRef(), entry.workspaceRef(), manager.principalRef(),
+            java.util.List.of(targetRef));
         var destination = grants.withEntryPermissions(entryRef, true, () -> {
             if (!grants.canAct(entry.tenantRef(),entry.workspaceRef(),entryRef,manager.principalRef(),targetRef,"target.read"))
                 throw new com.netlivecowork.channel.contract.ChannelContractException(
@@ -560,12 +563,27 @@ public final class L2Module implements AutoCloseable {
             String target, long epoch, String requestId) {
         var existing = managedEntries.findRecord(service, manager.principalRef(), kind);
         String effectiveService = existing != null ? existing.serviceRef() : service;
-        return completionSubscriptions.create(managerCall(manager), effectiveService, kind, target, epoch, requestId, () -> {
+        var entryRefHolder = new java.util.concurrent.atomic.AtomicReference<String>();
+        var created = completionSubscriptions.create(managerCall(manager), effectiveService, kind, target, epoch, requestId, () -> {
             var entry = managedEntries.connectedEntry(service, manager.principalRef(), kind);
+            entryRefHolder.set(entry.entryRef());
             var destination = completionDestination(manager, entry.serviceRef(), entry.entryRef(), entry.permissionRef(), target, kind);
             var grant = grants.currentHostEntry(entry.entryRef(), target, null, null);
             return new CompletionSubscriptions.AuthorizedDestination(destination, grant);
         });
+        String entryRef = entryRefHolder.get();
+        if (entryRef != null) {
+            try {
+                EntryConfig entryConfig = entries.find(entryRef);
+                if (entryConfig != null) {
+                    new NavigationService(db, directory, grants, dispatcher)
+                        .ensureSource(entryConfig, manager.principalRef(), target);
+                }
+            } catch (RuntimeException ignored) {
+                // Best-effort NAV_CAT warmup; never fails subscription creation.
+            }
+        }
+        return created;
     }
 
     public com.fasterxml.jackson.databind.node.ObjectNode changeCompletionSubscription(

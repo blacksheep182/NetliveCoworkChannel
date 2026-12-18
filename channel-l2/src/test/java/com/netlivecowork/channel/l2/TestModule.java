@@ -329,10 +329,25 @@ final class TestModule {
             return CompletableFuture.completedFuture(List.copyOf(targets));
         }
 
+        final java.util.concurrent.atomic.AtomicInteger ownershipCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final List<java.util.Set<String>> ownershipTargetScopes = new CopyOnWriteArrayList<>();
+
         @Override
         public CompletionStage<List<com.netlivecowork.channel.contract.TargetOwnership>> targetOwnerships(
             TrustedCall call) {
+            ownershipCalls.incrementAndGet();
             return CompletableFuture.completedFuture(List.copyOf(ownerships));
+        }
+
+        @Override
+        public CompletionStage<List<com.netlivecowork.channel.contract.TargetOwnership>> targetOwnerships(
+            TrustedCall call, java.util.Collection<String> targetRefs) {
+            ownershipCalls.incrementAndGet();
+            java.util.Set<String> wanted = targetRefs == null ? java.util.Set.of() : java.util.Set.copyOf(targetRefs);
+            ownershipTargetScopes.add(wanted);
+            return CompletableFuture.completedFuture(ownerships.stream()
+                .filter(o -> wanted.contains(o.targetRef()))
+                .toList());
         }
 
         @Override

@@ -171,6 +171,11 @@ public final class OutboxService {
             return true;
         }
         // Complete relation must retain the original operation basis; new grants cannot revive it.
+        String deliveryTargetRef = delivery.packet().context().targetRef();
+        if (deliveryTargetRef != null && !deliveryTargetRef.isBlank()) {
+            grants.refreshOwnershipIfDue(row.tenantRef(), row.workspaceRef(), destination.callerRef(),
+                java.util.List.of(deliveryTargetRef));
+        }
         boolean disclosure;
         try {
             boolean sharedDest = "SHARED".equals(destination.audience())

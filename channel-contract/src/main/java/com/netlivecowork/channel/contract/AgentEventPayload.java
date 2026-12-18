@@ -12,6 +12,17 @@ public sealed interface AgentEventPayload permits AgentEventPayload.MessageReady
     AgentEventPayload.InteractionRequired, AgentEventPayload.InteractionResolved,
     AgentEventPayload.InteractionExpired, AgentEventPayload.InteractionCancelled {
 
+    /** 通知状态标识（completed / failed / cancelled / waiting），非通知事件返回 null。 */
+    default String noticeStatus() {
+        return switch (this) {
+            case TaskCompleted ignored -> "completed";
+            case TaskFailed ignored -> "failed";
+            case TaskCancelled ignored -> "cancelled";
+            case TaskWaiting w -> w.completion() != null ? "waiting" : null;
+            default -> null;
+        };
+    }
+
     /** 后端组装的完整可展示消息；backendMessageId 是后端消息身份。 */
     record MessageReady(List<NormalizedContentPart> content, String backendMessageId,
                         String replyToBackendMessageId) implements AgentEventPayload {
@@ -52,7 +63,11 @@ public sealed interface AgentEventPayload permits AgentEventPayload.MessageReady
         }
     }
 
-    record TaskWaiting(String backendTaskId, long revision, String reason) implements AgentEventPayload {
+    record TaskWaiting(String backendTaskId, long revision, String reason,
+                       EventPayload.TaskCompletion completion) implements AgentEventPayload {
+        public TaskWaiting(String backendTaskId, long revision, String reason) {
+            this(backendTaskId, revision, reason, null);
+        }
         public TaskWaiting {
             Producer.requireText(backendTaskId, "task.waiting.backendTaskId");
             if (revision < 1) {

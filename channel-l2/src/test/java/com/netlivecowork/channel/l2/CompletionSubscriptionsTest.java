@@ -2,15 +2,7 @@ package com.netlivecowork.channel.l2;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import com.netlivecowork.channel.contract.AgentEventPayload;
-import com.netlivecowork.channel.contract.ChannelContractException;
-import com.netlivecowork.channel.contract.ChannelErrorCode;
-import com.netlivecowork.channel.contract.CompletionEventPage;
-import com.netlivecowork.channel.contract.EventSource;
-import com.netlivecowork.channel.contract.EventPayload;
-import com.netlivecowork.channel.contract.EventType;
-import com.netlivecowork.channel.contract.TrustedCall;
-import com.netlivecowork.channel.contract.VerifiedBackendEvent;
+import com.netlivecowork.channel.contract.*;
 import com.netlivecowork.channel.contract.adapter.EntryConfig;
 import com.netlivecowork.channel.contract.json.Json;
 import com.netlivecowork.channel.contract.json.PacketJson;
@@ -369,6 +361,91 @@ class CompletionSubscriptionsTest {
             // Stored subscription destination revision remains untouched
             assertEquals(1L, test.module.directory().destination("dest-sub").destinationRevision());
             assertTrue(test.module.directory().destination("dest-sub").protocolData().path("toolSessionId").asText("").isBlank());
+        }
+    }
+
+    @Test
+    void waitingReplySubscriptionPreservesCurrentSelectionAndSupportsCrossWorkspaceSwitch() {
+        var test = new TestModule(false);
+        try (var db = test.db) {
+            test.createEntry();
+            test.module.management().syncTargets();
+            test.verifiedOwner("owner");
+            test.module.directory().upsertTarget(new DirectoryRepository.TargetRow(
+                "target-2", TestModule.TENANT, TestModule.WORKSPACE, null, "登录页重构",
+                List.of(), TargetSummary.Availability.ONLINE, null, 1));
+            db.update("UPDATE l2_targets SET resource_epoch=1,owner_principal_ref='owner',evidence_valid_until=? WHERE target_ref='target-2'",
+                test.clock.instant().plusSeconds(604800));
+            test.module.directory().bindIdentity(TestModule.ENTRY, 1, "USER", "alice", "owner");
+            test.backend.sessionProjection = target -> new SessionSummary(target,
+                target.equals("target-1") ? "当前会话" : "登录页重构", null, true, null,
+                new SessionWorkspace(target.equals("target-1") ? "sws-local" : "sws-cloud",
+                    target.equals("target-1") ? "Cowork · 本地助手" : "云端工作空间 · 研发助手",
+                    true, target.equals("target-1") ? "local" : "cloud"));
+
+            // Resolve user's personal chat scope and bind target-1 (sws-local)
+            var scope = test.module.ingress(TestModule.ENTRY).resolve(new VerifiedIngress("res-sw", "acct-1",
+                new VerifiedIngress.Subject(VerifiedIngress.SubjectKind.USER, "alice"),
+                new VerifiedIngress.ExternalScope("dm", "alice"),
+                new VerifiedIngress.ExternalReplyTarget(VerifiedIngress.Audience.PERSONAL, "alice",
+                    Json.obj().put("conversation", "alice")), "event", null)).toCompletableFuture().join();
+            assertInstanceOf(ChannelResponse.Completed.class, test.module.ingress(TestModule.ENTRY).submit(
+                scope.admissionRef(), new IngressRequest("1", "ws-1", scope.identity(), scope.routing(),
+                    new ChannelOperation.WorkspaceSelect("sws-local", 0))).toCompletableFuture().join());
+            assertInstanceOf(ChannelResponse.Completed.class, test.module.ingress(TestModule.ENTRY).submit(
+                scope.admissionRef(), new IngressRequest("1", "sel-1", scope.identity(), scope.routing(),
+                    new ChannelOperation.SessionSelect("target-1", 1))).toCompletableFuture().join());
+
+            // Seed NAV_CAT for target-2 with cloud location and workspace label
+            var target2Summary = test.backend.sessionProjection.apply("target-2");
+            db.update("""
+                INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at)
+                VALUES('NAV_CAT','target-2','','',0,'sws-cloud',?,NULL)
+                ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET meta=excluded.meta,payload=excluded.payload
+                """, Json.write(PacketJson.enc(target2Summary)));
+
+            // Deliver waiting-reply subscription event for target-2 (in another workspace & cloud)
+            var destRef = scope.routing().replyTargetRef();
+            var basis = new HostSubscriptionDeliveries.Basis("svc", "channel-local", "sub-wait-2", 1L, "",
+                TestModule.ENTRY, destRef, 1L, "owner", "target-2", "perm-2", 1L, 1L, 1L, 1L);
+            var waitingEvent = new VerifiedBackendEvent("ev-wait-t2",
+                new EventSource("res-2", "cowork-task-wait-2"), null, "target-2", null,
+                EventType.TASK_WAITING, test.clock.instant(), null,
+                new AgentEventPayload.TaskWaiting("backend-task-2", 14L, "interaction_required",
+                    new EventPayload.TaskCompletion("重构登录页", "请确认鉴权方式", "main")));
+            assertTrue(test.module.intake().receiveCompletion(waitingEvent, basis).accepted());
+
+            // 1. Outbox delivery has task_waiting notification + full source metadata (cloud + workspaceLabel)
+            var delivery = PacketJson.decDelivery(db.queryOne("SELECT delivery_json FROM l2_outbox ORDER BY created_at DESC LIMIT 1",
+                r -> r.getString(1)));
+            assertEquals(EventType.TASK_WAITING, delivery.packet().type());
+            assertNotNull(delivery.presentation().notification());
+            assertEquals("task_waiting", delivery.presentation().notification().kind());
+            assertEquals("waiting", delivery.completionReceipt().status());
+            assertEquals("cloud", delivery.completionReceipt().location());
+            assertEquals("云端工作空间 · 研发助手", delivery.completionReceipt().workspaceLabel());
+            assertEquals("请确认鉴权方式", delivery.completionReceipt().result());
+
+            // 2. Current selection was NOT silently mutated (zero cross-talk)
+            var beforeSwitch = test.module.directory().binding(TestModule.TENANT, TestModule.WORKSPACE, scope.routing().scopeRef());
+            assertEquals("target-1", beforeSwitch.targetRef());
+            assertEquals("sws-local", beforeSwitch.sessionWorkspaceRef());
+
+            // 3. Explicit /switch atomically switches workspace + session across local -> cloud
+            var switchCmd = new ChannelOperation.InputSubmit(null, ChannelOperation.Interpretation.COMMAND_AWARE,
+                List.of(new ContentPart.Text("p", "/switch")), null);
+            var switchResp = assertInstanceOf(ChannelResponse.Completed.class, test.module.ingress(TestModule.ENTRY).submit(
+                scope.admissionRef(), new IngressRequest("1", "cmd-switch-1", scope.identity(), scope.routing(), switchCmd))
+                .toCompletableFuture().join());
+            var selected = assertInstanceOf(OperationResult.SessionSelect.class, switchResp.result());
+            assertEquals("target-2", selected.targetRef());
+            assertEquals("sws-cloud", selected.sessionWorkspaceRef());
+
+            var afterSwitch = test.module.directory().binding(TestModule.TENANT, TestModule.WORKSPACE, scope.routing().scopeRef());
+            assertEquals("target-2", afterSwitch.targetRef());
+            assertEquals("sws-cloud", afterSwitch.sessionWorkspaceRef());
+        } finally {
+            test.module.close();
         }
     }
 
