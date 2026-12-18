@@ -299,6 +299,9 @@ public final class CommandInterpreter {
         }
         String target = binding.targetRef();
         var scopeInfo = directory.scope(tenant, workspace, scope);
+        if (scopeInfo != null) {
+            grants.refreshOwnershipIfDue(tenant, workspace, caller, java.util.List.of(target));
+        }
         if (scopeInfo == null || !grants.canAct(tenant, workspace, scopeInfo.entryRef(), caller, target, "target.read")) {
             throw new ChannelContractException(
                 ChannelErrorCode.PERMISSION_DENIED, ChannelMessages.sessionAccessExpired(locale));

@@ -7,6 +7,9 @@ import com.netlivecowork.channel.infra.Db;
 import java.io.IOException;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /** Dedicated personal-text-v1 adapter; service metadata and actual actor are independently verified. */
@@ -131,6 +134,9 @@ final class BackendProtocol {
             "backend retention contract is unavailable");
         return n;
     }
+    /** L3-lite 合成归属证据的新鲜度窗口（v2.32）；撤权与断连仍即时生效。 */
+    static final java.time.Duration LITE_OWNERSHIP_TTL = java.time.Duration.ofSeconds(180);
+
     TargetOwnership facts(BackendService service, TargetRegistration target) throws IOException, InterruptedException {
         return facts(service, target, rawCapabilities(service));
     }
@@ -150,7 +156,7 @@ final class BackendProtocol {
             require(principal != null && !principal.isBlank(), "backend owner cannot be mapped");
             return new TargetOwnership(target.targetRef(), principal,
                 r.backendId() + "/" + target.sessionId() + "/" + detail.resourceEpoch(),
-                detail.resourceEpoch(), detail.resourceEpoch(), clock.instant().plusSeconds(30));
+                detail.resourceEpoch(), detail.resourceEpoch(), clock.instant().plus(LITE_OWNERSHIP_TTL));
         }
         validateV1Capabilities(service, rawCaps);
         JsonNode n = successful(client.exchange(service,"GET",sessionPath(target.sessionId()) + "/facts",null,
@@ -173,6 +179,45 @@ final class BackendProtocol {
             r.backendId() + "/" + target.sessionId() + "/" + target.resourceEpoch() + "/" + revision,
             target.resourceEpoch(),revision,expiry);
     }
+    /**
+     * 对同一在线 L3-lite 服务的多个目标走单次批量 GET /sessions?include_details=true 核验归属；
+     * 若宿主未返回 session_details，则调用方可回退逐目标 facts。返回 null 表示未命中批量快速路径。
+     */
+    List<TargetOwnership> bulkLiteFacts(BackendService service, List<TargetRegistration> targets,
+                                        JsonNode rawCaps, TrustedCall call) throws IOException, InterruptedException {
+        if (lite == null || targets == null || targets.isEmpty()) return List.of();
+        var r = registration(service);
+        var caps = lite.parseCapabilities(rawCaps);
+        require(r.backendId().equals(caps.backendId()), "backend protocol identity mismatch");
+        if (!caps.sessionRead()) return null;
+        var allowed = lite.listAllowed(service, true, call);
+        if (!r.backendId().equals(allowed.backendId()) || allowed.sessionDetails() == null) {
+            return null;
+        }
+        Map<String, L3LiteClient.SessionSummaryDetail> bySession = new HashMap<>(allowed.sessionDetails().size());
+        for (var detail : allowed.sessionDetails()) {
+            bySession.put(detail.sessionId(), detail);
+        }
+        Instant validUntil = clock.instant().plus(LITE_OWNERSHIP_TTL);
+        List<TargetOwnership> facts = new ArrayList<>(targets.size());
+        for (var target : targets) {
+            var detail = bySession.get(target.sessionId());
+            if (detail == null) continue;
+            if (!r.backendId().equals(detail.backendId())
+                    || !r.tenantId().equals(detail.tenantId())
+                    || !r.workspaceId().equals(detail.workspaceId())
+                    || target.resourceEpoch() != detail.resourceEpoch()) {
+                continue;
+            }
+            String principal = identities.principalRef(service.serviceRef(), detail.ownerIssuer(), detail.ownerSubject());
+            if (principal == null || principal.isBlank()) continue;
+            facts.add(new TargetOwnership(target.targetRef(), principal,
+                r.backendId() + "/" + target.sessionId() + "/" + detail.resourceEpoch(),
+                detail.resourceEpoch(), detail.resourceEpoch(), validUntil));
+        }
+        return List.copyOf(facts);
+    }
+
     SessionCreationBackend creationBackend(BackendRegistry registry,String sink, LiteEventPump eventPump) {
         return new SessionCreationBackend(db,clock,client,identities,registry,this,sink,eventPump);
     }

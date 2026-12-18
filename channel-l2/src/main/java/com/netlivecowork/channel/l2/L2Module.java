@@ -68,6 +68,7 @@ public final class L2Module implements AutoCloseable {
         this.deliveries = new DeliveryRepository(db, clock);
         this.events = new EventRepository(db, clock);
         this.grants = new GrantService(db, clock, backend);
+        this.grants.bindDirectory(directory);
         this.grants.bindWelinkGroups(welinkGroups);
         var hostSubscriptions = new HostSubscriptionDeliveries(db, directory, backend, grants);
         this.grants.bindHostSubscriptions(hostSubscriptions);
@@ -510,6 +511,8 @@ public final class L2Module implements AutoCloseable {
         if (identity == null || !manager.principalRef().equals(identity.callerRef()))
             throw new com.netlivecowork.channel.contract.ChannelContractException(
                 com.netlivecowork.channel.contract.ChannelErrorCode.PERMISSION_DENIED, "The entry inbox identity is no longer authorized");
+        grants.refreshOwnershipIfDue(entry.tenantRef(), entry.workspaceRef(), manager.principalRef(),
+            java.util.List.of(targetRef));
         var destination = grants.withEntryPermissions(entryRef, true, () -> {
             if (!grants.canAct(entry.tenantRef(),entry.workspaceRef(),entryRef,manager.principalRef(),targetRef,"target.read"))
                 throw new com.netlivecowork.channel.contract.ChannelContractException(

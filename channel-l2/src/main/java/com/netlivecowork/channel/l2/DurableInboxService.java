@@ -30,6 +30,8 @@ final class DurableInboxService {
         inbox.expire(clock.instant().toString());nextSweep=clock.instant().plusSeconds(60);
     }
     DeliveryInbox.Receipt append(EntryConfig entry,String id,Runnable guard) {
+        guard.run();
+        refreshDeliveryTargetIfDue(entry, id);
         return grants.withEntryPermissions(entry.entryRef(), false, () -> db.tx(c->{
             guard.run();requirePersistent();
             var row=deliveries.delivery(id);
@@ -66,6 +68,8 @@ final class DurableInboxService {
         });
     }
     DeliveryInbox.Result read(EntryConfig entry,DirectoryRepository.AdmissionRow a,DeliveryInbox.Request request,Runnable guard) {
+        guard.run();
+        grants.refreshPersonalTargetsIfDue(entry.tenantRef(), entry.workspaceRef(), entry.entryRef(), a.callerRef());
         return grants.withEntryPermissions(entry.entryRef(), false, () -> db.tx(c->{
             guard.run();var d=destination(entry,a.replyTargetRef(),null);
             requireRecipient(d,a);String mail=mailbox(entry,d);
@@ -97,6 +101,8 @@ final class DurableInboxService {
         }));
     }
     void acknowledge(EntryConfig entry,DirectoryRepository.AdmissionRow a,DeliveryInbox.Acknowledgement ack,Runnable guard) {
+        guard.run();
+        grants.refreshPersonalTargetsIfDue(entry.tenantRef(), entry.workspaceRef(), entry.entryRef(), a.callerRef());
         grants.withEntryPermissions(entry.entryRef(), false, () -> db.tx(c->{
             guard.run();var d=destination(entry,a.replyTargetRef(),null);requireRecipient(d,a);
             var consumer=inbox.consumer(ack.consumerRef());
@@ -160,6 +166,22 @@ final class DurableInboxService {
     }
     private String mailbox(EntryConfig e,DirectoryRepository.DestinationRow d) {
         return Digests.sha256(String.join("\u0000",e.tenantRef(),e.workspaceRef(),e.entryRef(),Long.toString(e.accountBindingEpoch()),d.destinationRef(),Long.toString(d.destinationRevision())));
+    }
+    private void refreshDeliveryTargetIfDue(EntryConfig entry, String id) {
+        var row = deliveries.delivery(id);
+        if (row == null || !entry.entryRef().equals(row.entryRef()) || row.deliveryJson() == null) {
+            return;
+        }
+        try {
+            String targetRef = PacketJson.decDelivery(row.deliveryJson()).packet().context().targetRef();
+            if (targetRef != null && !targetRef.isBlank()) {
+                var dest = directory.destination(row.destinationRef());
+                grants.refreshOwnershipIfDue(entry.tenantRef(), entry.workspaceRef(),
+                    dest == null ? null : dest.callerRef(), java.util.List.of(targetRef));
+            }
+        } catch (RuntimeException ignored) {
+            // Unreadable payloads are handled inside the transaction.
+        }
     }
     boolean authorized(String delivery,String caller) { return grants.currentDelivery(delivery,caller); }
     private DeliveryInbox.Receipt receipt(InboxRepository.Item i) { return new DeliveryInbox.Receipt(i.delivery(),i.receipt(),Long.toString(i.seq())); }

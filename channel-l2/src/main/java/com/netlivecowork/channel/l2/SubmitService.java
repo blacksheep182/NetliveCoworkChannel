@@ -154,6 +154,12 @@ public final class SubmitService {
             requirePrivateScope(entry,tenant,workspace,scopeRef);
             return creation.submit(entry,admission,request,scopeRef,replyTarget,create,()->requireBindingCurrent(entry,admission));
         }
+        if (operation instanceof ChannelOperation.SelectionGet) {
+            String bound = boundTarget(tenant, workspace, scopeRef);
+            if (bound != null) {
+                grants.refreshOwnershipIfDue(tenant, workspace, admission.callerRef(), List.of(bound));
+            }
+        }
         return switch (operation) {
             case ChannelOperation.CommandHelp help -> local(entry, admission, request, scopeRef, help,
                 () -> new OperationResult.CommandHelp(ChannelMessages.help(locales.get(admission.callerRef()))));
@@ -215,6 +221,7 @@ public final class SubmitService {
                     ReceiptPayload.AcceptedBy.AGENT);
             }
             if (response instanceof ChannelResponse.Completed completed) {
+                refreshReplayTargets(row, completed);
                 if(completed.result() instanceof OperationResult.SessionCreate create && !grants.canAct(row.tenantRef(),row.workspaceRef(),row.entryRef(),row.callerRef(),create.session().targetRef(),"target.read"))
                     return new ChannelResponse.Rejected(requestId,ChannelErrorCode.PERMISSION_DENIED.error("Created session access was revoked"));
                 if (completed.result() instanceof OperationResult.WorkspaceList list) {
@@ -252,6 +259,41 @@ public final class SubmitService {
                 ChannelErrorCode.OUTCOME_UNKNOWN.error("The original dispatch outcome is unknown"));
         }
         return new ChannelResponse.Accepted(requestId, row.operationRef(), null);
+    }
+
+    private void refreshReplayTargets(RequestRepository.InboxRow row, ChannelResponse.Completed completed) {
+        var targets = new java.util.ArrayList<String>();
+        OperationResult result = completed.result();
+        if (result instanceof OperationResult.SessionCreate create && create.session() != null) {
+            targets.add(create.session().targetRef());
+        } else if (result instanceof OperationResult.WorkspaceList list
+                && list.selection() != null && list.selection().targetRef() != null) {
+            targets.add(list.selection().targetRef());
+        } else if (result instanceof OperationResult.SelectionGet get
+                && get.selection() != null && get.selection().targetRef() != null) {
+            targets.add(get.selection().targetRef());
+        } else if (result instanceof OperationResult.SessionSelect select && select.targetRef() != null) {
+            targets.add(select.targetRef());
+        } else if (result instanceof OperationResult.SessionList list && list.items() != null) {
+            for (var item : list.items()) {
+                if (item != null && item.targetRef() != null) {
+                    targets.add(item.targetRef());
+                }
+            }
+        }
+        if (row.status() != RequestRepository.OperationStatus.LOCAL_DONE && row.commandJson() != null) {
+            try {
+                String targetRef = PacketJson.decCommand(row.commandJson()).context().targetRef();
+                if (targetRef != null && !targetRef.isBlank()) {
+                    targets.add(targetRef);
+                }
+            } catch (RuntimeException ignored) {
+                // Ignore malformed historical command JSON during best-effort pre-refresh.
+            }
+        }
+        if (!targets.isEmpty()) {
+            grants.refreshOwnershipIfDue(row.tenantRef(), row.workspaceRef(), row.callerRef(), targets);
+        }
     }
 
     private record RequestFingerprint(String requestId, String dedupeKey, String digest) {
@@ -485,6 +527,7 @@ public final class SubmitService {
                             ChannelMessages.coworkHostOffline(locale));
                     }
                 } else {
+                    grants.refreshOwnershipIfDue(tenant, workspace, principal, List.of(targetRef));
                     requireTarget(tenant, workspace, admission.entryRef(), targetRef, principal, "input.submit", locale);
                     requireTarget(tenant, workspace, admission.entryRef(), targetRef, principal, "target.read", locale);
                 }
@@ -504,12 +547,14 @@ public final class SubmitService {
                 payload = new CommandPayload.SessionList(list.agentRef(), list.page());
             case ChannelOperation.SessionGet get -> {
                 targetRef = get.targetRef();
+                grants.refreshOwnershipIfDue(tenant, workspace, admission.callerRef(), List.of(targetRef));
                 requireTarget(tenant, workspace, admission.entryRef(), targetRef, admission.callerRef(), "target.read", locale);
                 payload = new CommandPayload.SessionGet();
             }
             case ChannelOperation.SessionResume resume -> {
                 targetRef = resume.targetRef();
                 String principal = admission.callerRef();
+                grants.refreshOwnershipIfDue(tenant, workspace, principal, List.of(targetRef));
                 requireTarget(tenant,workspace,admission.entryRef(),targetRef,principal,"target.read", locale);
                 requireTarget(tenant,workspace,admission.entryRef(),targetRef,principal,"input.submit", locale);
                 payload = new CommandPayload.SessionResume();

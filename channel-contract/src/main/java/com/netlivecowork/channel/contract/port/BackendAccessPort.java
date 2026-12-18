@@ -113,6 +113,20 @@ public interface BackendAccessPort {
         return java.util.concurrent.CompletableFuture.completedFuture(List.of());
     }
 
+    /**
+     * 按目标引用集合按需核验归属事实（v2.32）：避免多用户场景下全表串行轮询。
+     * 默认实现回退到 {@link #targetOwnerships(TrustedCall)} 并按集合过滤，保持旧桩兼容。
+     */
+    default CompletionStage<List<com.netlivecowork.channel.contract.TargetOwnership>> targetOwnerships(
+        TrustedCall call, java.util.Collection<String> targetRefs) {
+        if (targetRefs == null || targetRefs.isEmpty()) {
+            return java.util.concurrent.CompletableFuture.completedFuture(List.of());
+        }
+        java.util.Set<String> wanted = java.util.Set.copyOf(targetRefs);
+        return targetOwnerships(call).thenApply(items -> items == null ? List.of()
+            : items.stream().filter(o -> o != null && wanted.contains(o.targetRef())).toList());
+    }
+
     /** Configuration-only owner catalog, authenticated at the actual backend on every call. */
     default CompletionStage<com.netlivecowork.channel.contract.SessionAccess.Catalog> discoverOwnedSessions(TrustedCall call) {
         return java.util.concurrent.CompletableFuture.failedFuture(new com.netlivecowork.channel.contract.ChannelContractException(

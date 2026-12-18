@@ -5,16 +5,28 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.netlivecowork.channel.contract.ChannelContractException;
 import com.netlivecowork.channel.contract.ChannelErrorCode;
 import com.netlivecowork.channel.contract.CommandPacket;
+import com.netlivecowork.channel.contract.TargetOwnership;
 import com.netlivecowork.channel.contract.TrustedCall;
 import com.netlivecowork.channel.contract.json.Json;
 import com.netlivecowork.channel.contract.port.BackendAccessPort;
 import com.netlivecowork.channel.infra.Db;
+import com.netlivecowork.channel.l2.store.DirectoryRepository;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * 只读授权守卫：个人会话授权收敛为「资源归属 ∩ PersonalSessionPolicy ∩ EntryPermissionService」。
@@ -22,10 +34,18 @@ import java.util.function.Supplier;
  */
 public final class GrantService {
 
+    private static final Logger log = LoggerFactory.getLogger(GrantService.class);
+    private static final Duration ON_DEMAND_REFRESH_MARGIN = Duration.ofSeconds(10);
+    private static final Duration REFRESH_FAILURE_COOLDOWN = Duration.ofSeconds(2);
+    private static final long ON_DEMAND_REFRESH_TIMEOUT_SECONDS = 5L;
+
     private final Db db;
     private final Clock clock;
+    private final BackendAccessPort backend;
     private final PersonalSessionPolicy personalSessions;
     private final EntryPermissionService hostPermissions;
+    private final ConcurrentHashMap<String, Instant> refreshCooldownUntil = new ConcurrentHashMap<>();
+    private DirectoryRepository directory;
     private HostSubscriptionDeliveries hostSubscriptions;
 
     public GrantService(Db db, Clock clock) {
@@ -35,12 +55,116 @@ public final class GrantService {
     public GrantService(Db db, Clock clock, BackendAccessPort backend) {
         this.db = db;
         this.clock = clock;
+        this.backend = backend;
         this.personalSessions = new PersonalSessionPolicy(db);
         this.hostPermissions = new EntryPermissionService(db, backend);
     }
 
+    void bindDirectory(DirectoryRepository directory) {
+        this.directory = directory;
+    }
+
     void bindHostSubscriptions(HostSubscriptionDeliveries subscriptions) {
         this.hostSubscriptions = subscriptions;
+    }
+
+    /**
+     * 事务外按目标集合按需刷新归属事实（v2.32）：
+     * 未临期/未过期的目标走本地快速路径（0 次跨层调用）；仅对已过期或临期目标调用 L3 核验。
+     */
+    int refreshOwnershipIfDue(String tenant, String workspace, String principal, Collection<String> targetRefs) {
+        if (backend == null || directory == null || targetRefs == null || targetRefs.isEmpty() || db.inTransaction()) {
+            return 0;
+        }
+        String effectivePrincipal = (principal != null && !principal.isBlank()) ? principal : "system:l2-registry";
+        Instant checkNow = clock.instant();
+        Instant horizon = checkNow.plus(ON_DEMAND_REFRESH_MARGIN);
+        List<String> due = new ArrayList<>();
+        for (String ref : new LinkedHashSet<>(targetRefs)) {
+            if (ref == null || ref.isBlank()) continue;
+            String key = cooldownKey(effectivePrincipal, ref);
+            Instant cooldown = refreshCooldownUntil.get(key);
+            if (cooldown != null) {
+                if (cooldown.isAfter(checkNow)) {
+                    continue;
+                }
+                refreshCooldownUntil.remove(key, cooldown);
+            }
+            DirectoryRepository.OwnershipEvidence ev = directory.ownershipEvidence(ref);
+            if (ev == null || !Objects.equals(ev.tenantRef(), tenant) || !Objects.equals(ev.workspaceRef(), workspace)) {
+                continue;
+            }
+            if (ev.ownerPrincipalRef() == null || ev.evidenceValidUntil() == null
+                    || !horizon.isBefore(ev.evidenceValidUntil())) {
+                due.add(ref);
+            }
+        }
+        if (due.isEmpty()) {
+            return 0;
+        }
+        TrustedCall call = new TrustedCall(tenant, workspace, "l2-on-demand", effectivePrincipal, null, 0,
+            checkNow.plusSeconds(30));
+        int applied = 0;
+        Set<String> verified = new HashSet<>();
+        try {
+            List<TargetOwnership> facts = backend.targetOwnerships(call, due)
+                .toCompletableFuture().get(ON_DEMAND_REFRESH_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            Instant now = clock.instant();
+            if (facts != null) {
+                for (TargetOwnership ownership : facts) {
+                    if (ownership == null || ownership.ownerPrincipalRef() == null
+                            || ownership.ownerPrincipalRef().isBlank() || ownership.validUntil() == null
+                            || ownership.revision() < 1 || !ownership.validUntil().isAfter(now)) {
+                        continue;
+                    }
+                    verified.add(ownership.targetRef());
+                    refreshCooldownUntil.remove(cooldownKey(effectivePrincipal, ownership.targetRef()));
+                    if (directory.applyOwnership(ownership.targetRef(), tenant, workspace,
+                            ownership.ownerPrincipalRef(), ownership.resourceEpoch(), ownership.revision(),
+                            ownership.validUntil())) {
+                        applied++;
+                    }
+                }
+            }
+            markRefreshCooldown(effectivePrincipal, due, verified, now);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            markRefreshCooldown(effectivePrincipal, due, verified, clock.instant());
+            log.warn("On-demand ownership refresh failed for {} target(s) (principal={}): {}",
+                due.size(), effectivePrincipal, e.toString());
+        }
+        return applied;
+    }
+
+    private void markRefreshCooldown(String effectivePrincipal, List<String> due, Set<String> verified, Instant now) {
+        if (refreshCooldownUntil.size() > 10_000) {
+            refreshCooldownUntil.entrySet().removeIf(entry -> !entry.getValue().isAfter(now));
+        }
+        Instant until = now.plus(REFRESH_FAILURE_COOLDOWN);
+        for (String ref : due) {
+            if (!verified.contains(ref)) {
+                refreshCooldownUntil.put(cooldownKey(effectivePrincipal, ref), until);
+            }
+        }
+    }
+
+    private static String cooldownKey(String effectivePrincipal, String targetRef) {
+        return effectivePrincipal + "\u0000" + targetRef;
+    }
+
+    /** 面向导航（/list 等）仅刷新当前调用者已获准或归属其本人的目标，不触碰其他用户或未开放历史会话。 */
+    int refreshPersonalTargetsIfDue(String tenant, String workspace, String entryRef, String principal) {
+        if (backend == null || directory == null || principal == null || principal.isBlank() || db.inTransaction()) {
+            return 0;
+        }
+        PersonalSessionPolicy.State state = personalSessions.state(tenant, workspace, principal);
+        List<String> candidates = state != null ? state.targets()
+            : directory.targetRefsForOwner(tenant, workspace, principal);
+        if (candidates.isEmpty()) {
+            return 0;
+        }
+        return refreshOwnershipIfDue(tenant, workspace, principal, candidates);
     }
 
     private record Authority(String tenant, String workspace, String owner, long epoch, long generation,

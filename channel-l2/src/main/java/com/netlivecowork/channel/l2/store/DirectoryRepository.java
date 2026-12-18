@@ -377,6 +377,46 @@ public final class DirectoryRepository {
         return due != null;
     }
 
+    /**
+     * 后台定向保活范围（v2.32）：仅返回尚未建立首次归属的目标（owner_principal_ref IS NULL），
+     * 以及存在未结束任务或活跃订阅且临期/过期的目标；闲置历史目标不进入全局轮询。
+     */
+    public List<String> activeDueOwnershipTargets(String tenantRef, String workspaceRef, Instant horizon) {
+        return db.query("""
+            SELECT t.target_ref FROM l2_targets t
+            WHERE t.tenant_ref=? AND t.workspace_ref=?
+              AND (
+                t.owner_principal_ref IS NULL
+                OR (
+                  (t.evidence_valid_until IS NULL OR t.evidence_valid_until < ?)
+                  AND (
+                    EXISTS (
+                      SELECT 1 FROM l2_channel_subscriptions s
+                      WHERE s.target_ref = t.target_ref AND s.state = 'ACTIVE'
+                    )
+                    OR EXISTS (
+                      SELECT 1 FROM l2_tasks tk
+                      WHERE tk.target_ref = t.target_ref
+                        AND tk.tenant_ref = t.tenant_ref
+                        AND tk.workspace_ref = t.workspace_ref
+                        AND tk.status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                    )
+                  )
+                )
+              )
+            ORDER BY t.target_ref
+            """, rs -> Db.str(rs, "target_ref"), tenantRef, workspaceRef, horizon.toString());
+    }
+
+    /** 仅查找已明确归属指定主体的目标集合（供未配置 ACCESS 时的按需刷新，不跨用户捞取未核实目标）。 */
+    public List<String> targetRefsForOwner(String tenantRef, String workspaceRef, String ownerPrincipalRef) {
+        return db.query("""
+            SELECT target_ref FROM l2_targets
+            WHERE tenant_ref=? AND workspace_ref=? AND owner_principal_ref=?
+            ORDER BY target_ref
+            """, rs -> Db.str(rs, "target_ref"), tenantRef, workspaceRef, ownerPrincipalRef);
+    }
+
     public String targetOwner(String targetRef) {
         return db.queryOne("SELECT owner_principal_ref FROM l2_targets WHERE target_ref=?",
             rs -> Db.str(rs, "owner_principal_ref"), targetRef);
