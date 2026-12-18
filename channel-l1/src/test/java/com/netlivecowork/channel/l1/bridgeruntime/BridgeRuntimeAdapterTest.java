@@ -594,6 +594,75 @@ final class BridgeRuntimeAdapterTest {
     }
 
     @Test
+    void longDirectReplyAndProactiveOutboundSegmentCleanlyAcrossUtf8AndNewlines() {
+        var transport = new FakeTransport();
+        var config = new AdapterInstanceConfig("t", "w", "welink-1", 1, 1L, 1L, "welink:welink-1",
+            Json.obj().put("groupTextSegmentBytes", 16), List.of());
+        var instance = new BridgeRuntimeAdapterInstance(config,
+            stubHost(new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>()),
+            ignored -> transport);
+        instance.activate().toCompletableFuture().join();
+        instance.handleProviderRequest("provider.runMessage", runInput("dm-long").put("toolSessionId", "ses_dm_long"));
+
+        // 1. Direct chat live reply prefers newline boundaries and preserves full UTF-8 content
+        String directText = "第一行\n第二行\n超长无换行内容🙂结尾";
+        var envelope = reply("op-1", "task-1", false);
+        var base = envelope.packet();
+        var event = new EventPacket(base.version(), base.packetId(), base.type(), base.createdAt(),
+            base.correlation(), base.context(), base.producer(), base.source(), base.occurredAt(), base.order(),
+            new EventPayload.MessageReady(new ChannelMessage("dm-msg", List.of(new ContentPart.Text("p", directText)), null)));
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", envelope.deliveryId(), event, envelope.routing(), envelope.presentation(), List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().join());
+
+        ObjectNode push = transport.calls.getLast().getValue();
+        assertEquals("dm-long", push.path("runId").asText());
+        JsonNode facts = push.path("facts");
+        assertTrue(facts.size() >= 6, facts.toString());
+        var combined = new StringBuilder();
+        List<String> segments = new ArrayList<>();
+        for (int index = 0; index < facts.size(); index += 3) {
+            assertEquals("message.start", facts.get(index).path("type").asText());
+            assertEquals("text.done", facts.get(index + 1).path("type").asText());
+            assertEquals("message.done", facts.get(index + 2).path("type").asText());
+            String seg = facts.get(index + 1).path("content").asText();
+            assertTrue(seg.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 16, seg);
+            assertFalse(Character.isHighSurrogate(seg.charAt(seg.length() - 1)));
+            segments.add(seg);
+            combined.append(seg);
+        }
+        assertEquals(directText, combined.toString());
+        assertEquals("第一行\n", segments.get(0));
+
+        // 2. Proactive outbound notice also segments cleanly and keeps TEXT_MSG on every segment
+        var noticeBase = reply(null, "task-out", true);
+        var donePacket = new EventPacket("1", "ev-out-long", EventType.TASK_COMPLETED, noticeBase.packet().createdAt(),
+            noticeBase.packet().correlation(), noticeBase.packet().context(), noticeBase.packet().producer(),
+            noticeBase.packet().source(), noticeBase.packet().occurredAt(), null,
+            new EventPayload.TaskCompleted(2L, List.of(), List.of(),
+                new EventPayload.TaskCompletion("长任务", "段落一\n段落二\n段落三很长的内容", "main")));
+        var pres = new ChannelDelivery.Presentation("长会话",
+            new ChannelDelivery.Source("sws-1", "Cowork · 助手", "长会话", "长任务", "local", null),
+            new ChannelDelivery.Notification("task_completed", "session_subscription", new ChannelDelivery.Navigation("open_source_session")));
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-out-long", donePacket, noticeBase.routing(), pres, List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().join());
+
+        ObjectNode outbound = transport.calls.stream().filter(c -> "outbound.emit".equals(c.getKey())).toList().getLast().getValue();
+        JsonNode outFacts = outbound.path("facts");
+        assertTrue(outFacts.size() >= 6, outFacts.toString());
+        var outCombined = new StringBuilder();
+        for (int index = 0; index < outFacts.size(); index += 3) {
+            JsonNode textFact = outFacts.get(index + 1);
+            String seg = textFact.path("content").asText();
+            assertTrue(seg.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 16, seg);
+            assertEquals("TEXT_MSG", textFact.path("extParameters").path("businessExtParam").path("messageType").asText());
+            outCombined.append(seg);
+        }
+        assertTrue(outCombined.toString().contains("段落一\n段落二\n段落三很长的内容"), outCombined.toString());
+    }
+
+    @Test
     void subsequentGroupInputDoesNotChangeTheDestinationOrTheOriginalReply() {
         var transport = new FakeTransport();
         var ingress = new AtomicReference<VerifiedIngress>();
@@ -1366,7 +1435,79 @@ final class BridgeRuntimeAdapterTest {
         nextResult.set(new OperationResult.CommandHelp(
             com.netlivecowork.channel.contract.ChannelMessages.help(com.netlivecowork.channel.contract.ChannelLocale.EN)));
         String enHelp = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-en-help")));
-        assertTrue(enHelp.contains("Getting started:") && enHelp.contains("/lang zh|en"), enHelp);
+        assertTrue(enHelp.contains("Getting started:") && enHelp.contains("/lang zh|en") && enHelp.contains("/switch"), enHelp);
+    }
+
+    @Test
+    void proactiveWaitingReplyAndSubscriptionCardRenderFullSourceAndSwitchHint() throws Exception {
+        var transport = new FakeTransport();
+        var nextResult = new AtomicReference<OperationResult>();
+        var cfg = new AdapterInstanceConfig("t", "w", "welink-1", 1, 1L, 1L, "welink:welink-1", Json.obj(), List.of());
+        var instance = new BridgeRuntimeAdapterInstance(cfg,
+            stubHost(new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(),
+                req -> CompletableFuture.completedFuture(new ChannelResponse.Completed(req.requestId(), nextResult.get()))),
+            ignored -> transport);
+        instance.activate().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        // Register real DM toolSessionId
+        instance.handleProviderRequest("provider.runMessage", runInput("r-init").put("toolSessionId", "ses_dm_switch"));
+
+        // 1. Waiting-reply subscription notice (not current session) shows [Local] workspace / session + waiting status + /switch hint
+        var base = reply(null, "task-wait-1", true);
+        var waitPacket = new EventPacket("1", "ev-wait-sub", EventType.TASK_WAITING, base.packet().createdAt(),
+            base.packet().correlation(),
+            new PacketContext("t", "w", "target-wait-local", null, "task-wait-1"),
+            base.packet().producer(), base.packet().source(), base.packet().occurredAt(), null,
+            new EventPayload.TaskWaiting(12L, "interaction_required",
+                new EventPayload.TaskCompletion("重构登录页", "需要走 JWT 还是 Session？", "main")));
+        var waitPres = new ChannelDelivery.Presentation("登录页重构",
+            new ChannelDelivery.Source("sws-local", "Cowork · 研发助手", "登录页重构", "重构登录页", "local", null),
+            new ChannelDelivery.Notification("task_waiting", "session_subscription", new ChannelDelivery.Navigation("open_source_session")));
+        var waitDelivery = new ChannelDelivery("1", "del-wait-sub", waitPacket, base.routing(), waitPres, List.of());
+        var waitRes = assertInstanceOf(DeliveryReceipt.Accepted.class,
+            instance.deliver(waitDelivery, new DeliveryAttempt(1000)).toCompletableFuture().get(5, TimeUnit.SECONDS));
+        assertTrue(waitRes.receiptRef().startsWith("wl-out-run_"));
+
+        var outbound1 = transport.calls.stream().filter(c -> "outbound.emit".equals(c.getKey())).toList().getLast().getValue();
+        String noticeText = outbound1.path("facts").toString();
+        assertTrue(noticeText.contains("[本地] Cowork · 研发助手 / 登录页重构"), noticeText);
+        assertTrue(noticeText.contains("主任务 · 等待你的回复"), noticeText);
+        assertTrue(noticeText.contains("需要走 JWT 还是 Session？"), noticeText);
+        assertTrue(noticeText.contains("/switch"), noticeText);
+
+        // 2. Cached source label lets subsequent /switch display session name + [本地]
+        nextResult.set(new OperationResult.SessionSelect("scope-1", "target-wait-local", 3L, "sws-local"));
+        String switchedText = extractImmediateText(instance.handleProviderRequest("provider.runMessage", runInput("r-sw").put("text", "/switch")));
+        assertTrue(switchedText.contains("登录页重构 [本地]"), switchedText);
+
+        // 3. Another reminder for the now-selected session says already in session (no redundant /switch)
+        var waitDelivery2 = new ChannelDelivery("1", "del-wait-sub-2", waitPacket, base.routing(), waitPres, List.of());
+        assertInstanceOf(DeliveryReceipt.Accepted.class,
+            instance.deliver(waitDelivery2, new DeliveryAttempt(1000)).toCompletableFuture().get(5, TimeUnit.SECONDS));
+        var outbound2 = transport.calls.stream().filter(c -> "outbound.emit".equals(c.getKey())).toList().getLast().getValue();
+        assertTrue(outbound2.path("facts").toString().contains("当前已在此会话中，可直接回复继续"), outbound2.path("facts").toString());
+
+        // 4. Proactive subscription question card includes [云端] workspace / session header
+        var qPrompt = new InteractionPrompt.Questions(
+            List.of(),
+            List.of(new QuestionItem("q1",
+                List.of(new ContentPart.Text("qt", "选择发布环境？")),
+                true,
+                new QuestionItem.Input.ChoiceInput(false, false, List.of(new QuestionItem.ChoiceOption("o1", "生产", "prod", false))))),
+            Set.of(InteractionPrompt.AllowedResponse.ANSWER));
+        var cardPacket = new EventPacket("1", "ev-card-cloud", EventType.INTERACTION_REQUIRED, base.packet().createdAt(),
+            base.packet().correlation(), new PacketContext("t", "w", "target-cloud-1", null, "task-cloud"),
+            base.packet().producer(), base.packet().source(), base.packet().occurredAt(), null,
+            new EventPayload.InteractionRequired(new InteractionRequiredPayload("itx-cloud-1", 8L, null, qPrompt)));
+        var cardPres = new ChannelDelivery.Presentation("发布检查",
+            new ChannelDelivery.Source("sws-cloud", "云端工作空间 · 运维助手", "发布检查", null, "cloud", null), null);
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-card-cloud", cardPacket, base.routing(), cardPres, List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().get(5, TimeUnit.SECONDS));
+        var outbound3 = transport.calls.stream().filter(c -> "outbound.emit".equals(c.getKey())).toList().getLast().getValue();
+        String cardFacts = outbound3.path("facts").toString();
+        assertTrue(cardFacts.contains("question.ask"), cardFacts);
+        assertTrue(cardFacts.contains("[云端] 云端工作空间 · 运维助手 / 发布检查"), cardFacts);
     }
 
     private static String extractImmediateText(JsonNode response) {

@@ -2,6 +2,7 @@ package com.netlivecowork.channel.l1.render;
 
 import com.netlivecowork.channel.contract.ChannelDelivery;
 import com.netlivecowork.channel.contract.ChannelLocale;
+import com.netlivecowork.channel.contract.ChannelMessages;
 import com.netlivecowork.channel.contract.ContentPart;
 import com.netlivecowork.channel.contract.EventPacket;
 import com.netlivecowork.channel.contract.EventPayload;
@@ -44,6 +45,8 @@ public final class PlainTextRenderer {
             case "task_subscription" -> en ? "From task subscription" : "来自任务订阅";
             default -> en ? "From session reply" : "来自会话回复";
         });
+        addField(lines, en ? "Environment" : "来源环境",
+            ChannelMessages.locationLabel(locale, receipt.location(), receipt.hostLabel()), en);
         addField(lines, en ? "Workspace" : "工作空间", receipt.workspaceLabel(), en);
         addField(lines, en ? "Session" : "会话", receipt.sessionLabel(), en);
         addField(lines, en ? "Task type" : "任务类型", receipt.taskScopeLabel(locale), en);

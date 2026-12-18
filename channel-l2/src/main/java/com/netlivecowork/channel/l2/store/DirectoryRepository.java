@@ -90,7 +90,7 @@ public final class DirectoryRepository {
         return db.tx(connection -> {
             IdentityBinding existing = identity(entryRef, epoch, subjectKind, subjectKey);
             if (existing != null && !existing.callerRef().equals(callerRef)) {
-                revokeWorkForBinding(entryRef, subjectKind, subjectKey);
+                revokeWorkForBinding(entryRef, subjectKind, subjectKey, existing.callerRef());
             }
             return upsertBinding(entryRef, epoch, subjectKind, subjectKey, callerRef);
         });
@@ -100,7 +100,7 @@ public final class DirectoryRepository {
      * 换绑后使原绑定的工作失效：只影响该绑定自身的个人目的地与范围绑定，不按 caller 批量撤销，
      * 也不影响共享 scope/destination（SM07 §9.3）。必须在调用方事务内执行。
      */
-    private void revokeWorkForBinding(String entryRef, String subjectKind, String subjectKey) {
+    private void revokeWorkForBinding(String entryRef, String subjectKind, String subjectKey, String priorCallerRef) {
         String now = clock.instant().toString();
         db.update("""
             UPDATE l2_destinations SET destination_revision=destination_revision+1, updated_at=?
@@ -111,6 +111,10 @@ public final class DirectoryRepository {
             WHERE kind='SCOPE_BIND' AND k2 IN (SELECT scope_ref FROM l2_scopes
               WHERE entry_ref=? AND identity_subject_kind=? AND identity_subject_key=? AND shared=0)
             """, entryRef, subjectKind, subjectKey);
+        if (priorCallerRef != null && !priorCallerRef.isBlank()) {
+            db.update("DELETE FROM l2_kv_store WHERE kind='RECENT_NOTICES' AND k1=? AND k2=? AND k3=''",
+                entryRef, priorCallerRef);
+        }
     }
 
     /** 换绑账号或身份绑定代次后，旧代次映射全部失效（INV-12、INV-55）。 */
@@ -207,18 +211,52 @@ public final class DirectoryRepository {
         });
     }
 
-    public List<String> navigationList(String scope,String kind) {
-        String json=db.queryOne("SELECT payload FROM l2_kv_store WHERE kind='NAV_LIST' AND k1=? AND k2=? AND k3=''",r->r.getString(1),scope,kind);
-        if(json==null)return List.of();
-        var result=new java.util.ArrayList<String>(); for(var value:Json.read(json))result.add(value.asText());
-        return List.copyOf(result);
+    public List<String> navigationList(String scope, String kind) {
+        return readStringList("NAV_LIST", scope, kind);
     }
 
     public void rememberNavigationList(String scope, String kind, List<String> refs) {
+        writeStringList("NAV_LIST", scope, kind, refs);
+    }
+
+    public List<String> recentNotices(String entryRef, String callerRef) {
+        if (entryRef == null || entryRef.isBlank() || callerRef == null || callerRef.isBlank()) {
+            return List.of();
+        }
+        return readStringList("RECENT_NOTICES", entryRef, callerRef);
+    }
+
+    public void rememberRecentNotice(String entryRef, String callerRef, String targetRef) {
+        if (entryRef == null || entryRef.isBlank() || callerRef == null || callerRef.isBlank()
+                || targetRef == null || targetRef.isBlank()) {
+            return;
+        }
+        var updated = new java.util.ArrayList<String>();
+        updated.add(targetRef);
+        for (String existing : recentNotices(entryRef, callerRef)) {
+            if (!targetRef.equals(existing) && updated.size() < 5) {
+                updated.add(existing);
+            }
+        }
+        writeStringList("RECENT_NOTICES", entryRef, callerRef, updated);
+    }
+
+    private List<String> readStringList(String kind, String k1, String k2) {
+        String json = db.queryOne("SELECT payload FROM l2_kv_store WHERE kind=? AND k1=? AND k2=? AND k3=''",
+            r -> r.getString(1), kind, k1, k2);
+        if (json == null) return List.of();
+        var result = new java.util.ArrayList<String>();
+        for (var value : Json.read(json)) {
+            if (value.isTextual() && !value.asText().isBlank()) result.add(value.asText());
+        }
+        return List.copyOf(result);
+    }
+
+    private void writeStringList(String kind, String k1, String k2, List<String> values) {
         db.update("""
-            INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES('NAV_LIST',?,?,'',0,NULL,?,NULL)
+            INSERT INTO l2_kv_store(kind,k1,k2,k3,num_val,meta,payload,expires_at) VALUES(?,?,?,'',0,NULL,?,NULL)
             ON CONFLICT(kind,k1,k2,k3) DO UPDATE SET payload=excluded.payload
-            """, scope, kind, Json.write(Json.mapper().valueToTree(refs)));
+            """, kind, k1, k2, Json.write(Json.mapper().valueToTree(values)));
     }
 
     // ---- execution targets -----------------------------------------------------------

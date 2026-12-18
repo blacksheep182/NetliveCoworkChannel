@@ -63,7 +63,7 @@ public final class CommandInterpreter {
         if (operation instanceof ChannelOperation.InputSubmit input) {
             if (input.interpretation() != ChannelOperation.Interpretation.COMMAND_AWARE) return false;
             return switch (commandText(input).split(WS_SPLIT, 2)[0]) {
-                case "/list", "/workspaces", "/workspace", "/status", "/new", "/use" -> true;
+                case "/list", "/workspaces", "/workspace", "/status", "/new", "/use", "/switch" -> true;
                 default -> false;
             };
         }
@@ -124,6 +124,8 @@ public final class CommandInterpreter {
             case "/workspace" -> new Interpreted(workspace(tenantRef, workspaceRef, scopeRef, first, locale), text);
             case "/list" -> new Interpreted(new ChannelOperation.SessionList(null, null), text);
             case "/use" -> new Interpreted(select(tenantRef, workspaceRef, scopeRef, first, locale), text);
+            case "/switch" -> new Interpreted(switchRecentNotice(tenantRef, workspaceRef, scopeRef,
+                request.identity().callerRef(), first, rest, locale), text);
             case "/status" -> new Interpreted(status(tenantRef, workspaceRef, scopeRef, locale), text);
             case "/resume" -> {
                 if (!first.isBlank()) {
@@ -195,6 +197,48 @@ public final class CommandInterpreter {
         }
         long revision = binding == null ? 0L : binding.revision();
         return new ChannelOperation.SessionSelect(targetRef, revision);
+    }
+
+    private ChannelOperation switchRecentNotice(String tenantRef, String workspaceRef, String scopeRef,
+                                                String callerRef, String argument, String extra, ChannelLocale locale) {
+        if (scopeRef == null) {
+            throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                ChannelMessages.boundScopeRequired(locale, "/switch"));
+        }
+        if (!extra.isBlank()) {
+            throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                ChannelMessages.switchUsage(locale));
+        }
+        var scopeInfo = directory.scope(tenantRef, workspaceRef, scopeRef);
+        if (scopeInfo == null) {
+            throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                ChannelMessages.boundScopeRequired(locale, "/switch"));
+        }
+        if (scopeInfo.shared()) {
+            throw new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED,
+                ChannelMessages.groupNavigationUnsupported(locale));
+        }
+        List<String> notices = directory.recentNotices(scopeInfo.entryRef(), callerRef);
+        if (notices.isEmpty()) {
+            throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                ChannelMessages.noRecentNoticeToSwitch(locale));
+        }
+        int index = 1;
+        if (!argument.isBlank()) {
+            try {
+                index = Integer.parseInt(argument);
+            } catch (NumberFormatException ignored) {
+                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                    ChannelMessages.switchUsage(locale));
+            }
+            if (index < 1 || index > notices.size()) {
+                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                    ChannelMessages.switchIndexInvalid(locale, notices.size()));
+            }
+        }
+        DirectoryRepository.BindingRow binding = directory.binding(tenantRef, workspaceRef, scopeRef);
+        long revision = binding == null ? 0L : binding.revision();
+        return new ChannelOperation.SessionSelect(notices.get(index - 1), revision, true);
     }
 
     private ChannelOperation workspace(String tenant, String deployment, String scope,

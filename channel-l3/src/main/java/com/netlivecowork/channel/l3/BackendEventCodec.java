@@ -62,7 +62,7 @@ final class BackendEventCodec {
                 case "task.started" -> Json.onlyFields(payload,"revision");
                 case "task.cancelled" -> Json.onlyFields(payload,"revision","completion");
                 case "task.waiting" -> {
-                    Json.onlyFields(payload,"revision","reason");
+                    Json.onlyFields(payload,"revision","reason","completion");
                     if(!java.util.Set.of("interaction_required","external_dependency").contains(Json.text(payload,"reason")))
                         throw Json.invalid("invalid waiting reason");
                 }

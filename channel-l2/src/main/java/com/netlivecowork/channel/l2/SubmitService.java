@@ -297,7 +297,8 @@ public final class SubmitService {
             .orElseThrow(()->new ChannelContractException(ChannelErrorCode.PERMISSION_DENIED, ChannelMessages.targetNotAuthorized(locale)));
         var prior=directory.binding(tenant,workspace,scopeRef);
         String sessionWorkspace=item.workspace()==null?null:item.workspace().sessionWorkspaceRef();
-        if(prior!=null && prior.sessionWorkspaceRef()!=null && !prior.sessionWorkspaceRef().equals(sessionWorkspace))
+        if(!select.allowWorkspaceChange() && prior!=null && prior.sessionWorkspaceRef()!=null
+                && !prior.sessionWorkspaceRef().equals(sessionWorkspace))
             throw new ChannelContractException(ChannelErrorCode.BINDING_CONFLICT, ChannelMessages.crossWorkspaceSession(locale));
         boolean updated = directory.compareAndSetSelection(tenant, workspace, scopeRef, sessionWorkspace,target.targetRef(),
             select.expectedBindingRevision(), admission.callerRef());

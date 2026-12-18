@@ -99,13 +99,15 @@ final class WebController {
         var web=adapter(entryRef);
         if(web==null)return ResponseEntity.status(503).body(Json.obj().put("status","rejected"));
         try {
-            Json.onlyFields(body,"requestId","viewId","sessionWorkspaceRef","targetRef","expectedBindingRevision");
+            Json.onlyFields(body,"requestId","viewId","sessionWorkspaceRef","targetRef","expectedBindingRevision","allowWorkspaceChange");
             String token=pageToken(entryRef,authorization,null),request=Json.text(body,"requestId"),view=Json.text(body,"viewId");
             var result=switch(action) {
                 case "getSelection" -> web.getSelection(token,request,view);
                 case "listWorkspaces" -> web.listWorkspaces(token,request,view);
                 case "selectWorkspace" -> web.selectWorkspace(token,request,view,Json.text(body,"sessionWorkspaceRef"),Json.reqLong(body,"expectedBindingRevision"));
-                case "selectSession" -> web.selectSession(token,request,view,Json.text(body,"targetRef"),Json.reqLong(body,"expectedBindingRevision"));
+                case "selectSession" -> body.path("allowWorkspaceChange").asBoolean(false)
+                    ? web.selectSession(token,request,view,Json.text(body,"targetRef"),Json.reqLong(body,"expectedBindingRevision"),true)
+                    : web.selectSession(token,request,view,Json.text(body,"targetRef"),Json.reqLong(body,"expectedBindingRevision"));
                 default -> throw new IllegalArgumentException("Unknown navigation action");
             };
             return ResponseEntity.ok(PacketJson.enc(result));

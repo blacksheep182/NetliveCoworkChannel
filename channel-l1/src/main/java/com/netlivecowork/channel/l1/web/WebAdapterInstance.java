@@ -175,6 +175,9 @@ public final class WebAdapterInstance implements AdapterInstance, DeliveryPort, 
     public ChannelResponse selectSession(String token,String requestId,String viewId,String target,long revision) {
         return submitOperation(token,requestId,viewId,new ChannelOperation.SessionSelect(target,revision));
     }
+    public ChannelResponse selectSession(String token,String requestId,String viewId,String target,long revision,boolean allowWorkspaceChange) {
+        return submitOperation(token,requestId,viewId,new ChannelOperation.SessionSelect(target,revision,allowWorkspaceChange));
+    }
     public ChannelResponse listSessions(String token,String requestId,String cursor,Integer limit,String viewId,String workspace) {
         return submitOperation(token,requestId,viewId,new ChannelOperation.SessionList(null,new com.netlivecowork.channel.contract.PageRequest(cursor,limit),workspace));
     }
@@ -369,7 +372,7 @@ public final class WebAdapterInstance implements AdapterInstance, DeliveryPort, 
         if (item.readAt() != null) message.put("readAt", item.readAt());
         if (packet.payload() instanceof EventPayload.MessageReady ready)
             message.put("messageRef", ready.message().messageRef());
-        if (packet.type().wire().startsWith("interaction.") || packet.type().terminalTaskStatus() != null)
+        if (packet.type().wire().startsWith("interaction.") || packet.type().terminalTaskStatus() != null || receipt != null)
             message.set("packet", PacketJson.enc(packet));
         return message;
     }

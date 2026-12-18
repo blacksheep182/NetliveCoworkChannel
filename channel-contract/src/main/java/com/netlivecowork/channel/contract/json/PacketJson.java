@@ -177,7 +177,7 @@ public final class PacketJson {
             case EventPayload.MessageReady r -> node.set("message", ContentJson.encode(r.message()));
             case EventPayload.TaskStarted s -> node.put("revision", s.revision());
             case EventPayload.TaskProgress p -> Json.putOpt(Json.putOpt(node.put("revision", p.revision()), "summary", p.summary()), "progress", p.progress());
-            case EventPayload.TaskWaiting w -> Json.putOpt(node.put("revision", w.revision()), "reason", w.reason());
+            case EventPayload.TaskWaiting w -> { Json.putOpt(node.put("revision", w.revision()), "reason", w.reason()); putCompletion(node, w.completion()); }
             case EventPayload.TaskCompleted c -> { node.put("revision", c.revision()).set("resultMessageRefs", Json.strArray(c.resultMessageRefs())); node.set("fileRefs", Json.strArray(c.fileRefs())); putCompletion(node, c.completion()); }
             case EventPayload.TaskFailed f -> { node.put("revision", f.revision()).set("error", enc(f.error())); node.set("resultMessageRefs", Json.strArray(f.resultMessageRefs())); putCompletion(node, f.completion()); }
             case EventPayload.TaskCancelled c -> { Json.putOpt(node.put("revision", c.revision()), "reason", c.reason()); putCompletion(node, c.completion()); }
@@ -199,7 +199,7 @@ public final class PacketJson {
             case MESSAGE_READY -> { Json.onlyFields(node, "message"); yield new EventPayload.MessageReady(ContentJson.decodeMessage(Json.obj(node, "message"))); }
             case TASK_STARTED -> { Json.onlyFields(node, "revision"); yield new EventPayload.TaskStarted(Json.reqLong(node, "revision")); }
             case TASK_PROGRESS -> { Json.onlyFields(node, "revision", "summary", "progress"); yield new EventPayload.TaskProgress(Json.reqLong(node, "revision"), Json.optText(node, "summary"), Json.optDouble(node, "progress")); }
-            case TASK_WAITING -> { Json.onlyFields(node, "revision", "reason"); yield new EventPayload.TaskWaiting(Json.reqLong(node, "revision"), Json.optText(node, "reason")); }
+            case TASK_WAITING -> { Json.onlyFields(node, "revision", "reason", "completion"); yield new EventPayload.TaskWaiting(Json.reqLong(node, "revision"), Json.optText(node, "reason"), completion(node)); }
             case TASK_COMPLETED -> { Json.onlyFields(node, "revision", "resultMessageRefs", "fileRefs", "completion"); yield new EventPayload.TaskCompleted(Json.reqLong(node, "revision"), strings(node, "resultMessageRefs"), strings(node, "fileRefs"), completion(node)); }
             case TASK_FAILED -> { Json.onlyFields(node, "revision", "error", "resultMessageRefs", "completion"); yield new EventPayload.TaskFailed(Json.reqLong(node, "revision"), decError(Json.obj(node, "error")), strings(node, "resultMessageRefs"), completion(node)); }
             case TASK_CANCELLED -> { Json.onlyFields(node, "revision", "reason", "completion"); yield new EventPayload.TaskCancelled(Json.reqLong(node, "revision"), Json.optText(node, "reason"), completion(node)); }
@@ -424,7 +424,7 @@ public final class PacketJson {
             case AgentEventPayload.MessageReady r -> { node.set("content", Json.mapArray(r.content(), ContentJson::encode)); Json.putOpt(node.put("backendMessageId", r.backendMessageId()), "replyToBackendMessageId", r.replyToBackendMessageId()); }
             case AgentEventPayload.TaskStarted s -> node.put("backendTaskId", s.backendTaskId()).put("revision", s.revision());
             case AgentEventPayload.TaskProgress p -> Json.putOpt(Json.putOpt(node.put("backendTaskId", p.backendTaskId()).put("revision", p.revision()), "summary", p.summary()), "progress", p.progress());
-            case AgentEventPayload.TaskWaiting w -> Json.putOpt(node.put("backendTaskId", w.backendTaskId()).put("revision", w.revision()), "reason", w.reason());
+            case AgentEventPayload.TaskWaiting w -> { Json.putOpt(node.put("backendTaskId", w.backendTaskId()).put("revision", w.revision()), "reason", w.reason()); putCompletion(node, w.completion()); }
             case AgentEventPayload.TaskCompleted c -> { node.put("backendTaskId", c.backendTaskId()).put("revision", c.revision()).set("backendResultMessageIds", Json.strArray(c.backendResultMessageIds())); node.set("files", Json.mapArray(c.files(), ContentJson::encode)); putCompletion(node, c.completion()); }
             case AgentEventPayload.TaskFailed f -> { node.put("backendTaskId", f.backendTaskId()).put("revision", f.revision()).set("error", enc(f.error())); node.set("backendResultMessageIds", Json.strArray(f.backendResultMessageIds())); putCompletion(node, f.completion()); }
             case AgentEventPayload.TaskCancelled c -> { Json.putOpt(node.put("backendTaskId", c.backendTaskId()).put("revision", c.revision()), "reason", c.reason()); putCompletion(node, c.completion()); }
@@ -451,7 +451,7 @@ public final class PacketJson {
             case MESSAGE_READY -> { Json.onlyFields(node, "content", "backendMessageId", "replyToBackendMessageId"); yield new AgentEventPayload.MessageReady(ContentJson.decodeNormalizedContent(node.get("content")), Json.text(node, "backendMessageId"), Json.optText(node, "replyToBackendMessageId")); }
             case TASK_STARTED -> { Json.onlyFields(node, "backendTaskId", "revision"); yield new AgentEventPayload.TaskStarted(Json.text(node, "backendTaskId"), Json.reqLong(node, "revision")); }
             case TASK_PROGRESS -> { Json.onlyFields(node, "backendTaskId", "revision", "summary", "progress"); yield new AgentEventPayload.TaskProgress(Json.text(node, "backendTaskId"), Json.reqLong(node, "revision"), Json.optText(node, "summary"), Json.optDouble(node, "progress")); }
-            case TASK_WAITING -> { Json.onlyFields(node, "backendTaskId", "revision", "reason"); yield new AgentEventPayload.TaskWaiting(Json.text(node, "backendTaskId"), Json.reqLong(node, "revision"), Json.optText(node, "reason")); }
+            case TASK_WAITING -> { Json.onlyFields(node, "backendTaskId", "revision", "reason", "completion"); yield new AgentEventPayload.TaskWaiting(Json.text(node, "backendTaskId"), Json.reqLong(node, "revision"), Json.optText(node, "reason"), completion(node)); }
             case TASK_COMPLETED -> { Json.onlyFields(node, "backendTaskId", "revision", "backendResultMessageIds", "files", "completion"); yield new AgentEventPayload.TaskCompleted(Json.text(node, "backendTaskId"), Json.reqLong(node, "revision"), strings(node, "backendResultMessageIds"), decFiles(node), completion(node)); }
             case TASK_FAILED -> { Json.onlyFields(node, "backendTaskId", "revision", "error", "backendResultMessageIds", "completion"); yield new AgentEventPayload.TaskFailed(Json.text(node, "backendTaskId"), Json.reqLong(node, "revision"), decError(Json.obj(node, "error")), strings(node, "backendResultMessageIds"), completion(node)); }
             case TASK_CANCELLED -> { Json.onlyFields(node, "backendTaskId", "revision", "reason", "completion"); yield new AgentEventPayload.TaskCancelled(Json.text(node, "backendTaskId"), Json.reqLong(node, "revision"), Json.optText(node, "reason"), completion(node)); }
@@ -508,7 +508,10 @@ public final class PacketJson {
                 Json.putOpt(node, "replyToMessageRef", s.replyToMessageRef());
             }
             case ChannelOperation.SessionList l -> { Json.putOpt(node, "agentRef", l.agentRef()).set("page", enc(l.page())); Json.putOpt(node, "sessionWorkspaceRef", l.sessionWorkspaceRef()); }
-            case ChannelOperation.SessionSelect s -> node.put("targetRef", s.targetRef()).put("expectedBindingRevision", s.expectedBindingRevision());
+            case ChannelOperation.SessionSelect s -> {
+                node.put("targetRef", s.targetRef()).put("expectedBindingRevision", s.expectedBindingRevision());
+                if (s.allowWorkspaceChange()) node.put("allowWorkspaceChange", true);
+            }
             case ChannelOperation.SessionCreate c -> node.put("sessionWorkspaceRef", c.sessionWorkspaceRef()).put("userPrompt", c.userPrompt()).put("expectedBindingRevision", c.expectedBindingRevision());
             case ChannelOperation.SelectionGet ignored -> {}
             case ChannelOperation.WorkspaceList ignored -> {}
@@ -528,7 +531,11 @@ public final class PacketJson {
         return switch (type) {
             case "input.submit" -> { Json.onlyFields(node, "targetRef", "interpretation", "content", "replyToMessageRef", "type", "expectedBindingRevision"); yield new ChannelOperation.InputSubmit(Json.optText(node, "targetRef"), interpretation(Json.optText(node, "interpretation")), ContentJson.decodeContent(node.get("content")), Json.optText(node, "replyToMessageRef"), node.has("expectedBindingRevision") ? Json.reqLong(node, "expectedBindingRevision") : null); }
             case "session.list" -> { Json.onlyFields(node, "agentRef", "page", "type", "sessionWorkspaceRef"); JsonNode page = Json.optObj(node, "page"); yield new ChannelOperation.SessionList(Json.optText(node, "agentRef"), page == null ? PageRequest.first() : decPage(page), Json.optText(node, "sessionWorkspaceRef")); }
-            case "session.select" -> { Json.onlyFields(node, "targetRef", "expectedBindingRevision", "type"); yield new ChannelOperation.SessionSelect(Json.text(node, "targetRef"), Json.reqLong(node, "expectedBindingRevision")); }
+            case "session.select" -> {
+                Json.onlyFields(node, "targetRef", "expectedBindingRevision", "allowWorkspaceChange", "type");
+                yield new ChannelOperation.SessionSelect(Json.text(node, "targetRef"), Json.reqLong(node, "expectedBindingRevision"),
+                    node.path("allowWorkspaceChange").asBoolean(false));
+            }
             case "session.create" -> { Json.onlyFields(node, "sessionWorkspaceRef", "userPrompt", "expectedBindingRevision"); yield new ChannelOperation.SessionCreate(Json.text(node, "sessionWorkspaceRef"), Json.text(node, "userPrompt"), Json.reqLong(node, "expectedBindingRevision")); }
             case "selection.get" -> { Json.onlyFields(node); yield new ChannelOperation.SelectionGet(); }
             case "workspace.list" -> { Json.onlyFields(node); yield new ChannelOperation.WorkspaceList(); }

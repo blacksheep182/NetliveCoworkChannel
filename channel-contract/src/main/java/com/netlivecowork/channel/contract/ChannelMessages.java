@@ -29,6 +29,7 @@ public final class ChannelMessages {
                 5. /new <first message> — Create a new session in the current workspace
 
                 Other commands:
+                • /switch [number] — Switch to the session from the latest reminder (e.g. /switch or /switch 2)
                 • /status — Show the current workspace and session status
                 • /resume — Resume the interrupted session
                 • /approve — Approve a pending request (use /approve #1 if multiple)
@@ -46,6 +47,7 @@ public final class ChannelMessages {
             5. /new 首条消息 — 在当前工作区新建会话并发送首条消息
 
             其他常用命令：
+            • /switch [序号] — 一键切换到最近提醒对应的会话（如 /switch 或 /switch 2）
             • /status — 查看当前工作区与会话状态
             • /resume — 恢复当前中断的会话
             • /approve — 同意待处理审批（多条时用 /approve #1）
@@ -373,6 +375,7 @@ public final class ChannelMessages {
                 new SlashCommand("/workspace", "Step 2: Select a workspace by number, e.g. /workspace 1"),
                 new SlashCommand("/list", "Step 3: List sessions in the current workspace"),
                 new SlashCommand("/use", "Step 4: Switch to a session by number, e.g. /use 1"),
+                new SlashCommand("/switch", "Switch to the latest reminder session (or /switch 2)"),
                 new SlashCommand("/new", "Create a session in the current workspace, e.g. /new <first message>"),
                 new SlashCommand("/status", "View current workspace and session status"),
                 new SlashCommand("/resume", "Resume the current interrupted session"),
@@ -388,6 +391,7 @@ public final class ChannelMessages {
             new SlashCommand("/workspace", "第2步：按序号选择工作区，例如 /workspace 1"),
             new SlashCommand("/list", "第3步：查看当前工作区的会话列表"),
             new SlashCommand("/use", "第4步：按序号切换目标会话，例如 /use 1"),
+            new SlashCommand("/switch", "一键切换到最近提醒对应的会话（如 /switch 或 /switch 2）"),
             new SlashCommand("/new", "在当前工作区新建会话，例如 /new 你的第一条消息"),
             new SlashCommand("/status", "查看当前工作区与会话状态"),
             new SlashCommand("/resume", "恢复当前中断的会话"),
@@ -629,13 +633,88 @@ public final class ChannelMessages {
     }
 
     public static String proactiveReceiptHeader(ChannelLocale locale, String sessionLabel, String taskScopeLabel, String statusLabel) {
-        String session = (sessionLabel == null || sessionLabel.isBlank()) ? "CoWork" : sessionLabel;
+        return proactiveReceiptHeader(locale, null, null, null, sessionLabel, taskScopeLabel, statusLabel);
+    }
+
+    public static String sourceContextLine(ChannelLocale locale, String location, String hostLabel,
+                                           String workspaceLabel, String sessionLabel) {
+        String envTag = locationBadge(locale, location, hostLabel);
+        String ws = (workspaceLabel == null || workspaceLabel.isBlank()) ? null : workspaceLabel.trim();
+        String session = (sessionLabel == null || sessionLabel.isBlank()) ? "CoWork" : sessionLabel.trim();
+        StringBuilder sb = new StringBuilder();
+        if (!envTag.isBlank()) {
+            sb.append(envTag).append(' ');
+        }
+        if (ws != null) {
+            sb.append(ws).append(" / ").append(session);
+        } else {
+            sb.append(session);
+        }
+        return sb.toString();
+    }
+
+    public static String locationLabel(ChannelLocale locale, String location, String hostLabel) {
+        String host = (hostLabel == null || hostLabel.isBlank()) ? null : hostLabel.trim();
+        if (location == null || location.isBlank()) {
+            return host == null ? "" : host;
+        }
+        boolean cloud = "cloud".equalsIgnoreCase(location.trim());
+        String base = cloud ? (en(locale) ? "Cloud" : "云端") : (en(locale) ? "Local" : "本地");
+        return host != null && !cloud ? base + " · " + host : base;
+    }
+
+    public static String locationBadge(ChannelLocale locale, String location, String hostLabel) {
+        String label = locationLabel(locale, location, hostLabel);
+        return label.isBlank() ? "" : "[" + label + "]";
+    }
+
+    public static String proactiveReceiptHeader(ChannelLocale locale, String location, String hostLabel,
+                                                String workspaceLabel, String sessionLabel,
+                                                String taskScopeLabel, String statusLabel) {
+        String context = sourceContextLine(locale, location, hostLabel, workspaceLabel, sessionLabel);
         String task = (taskScopeLabel == null || taskScopeLabel.isBlank())
             ? (en(locale) ? "Task" : "任务")
             : taskScopeLabel;
-        if (en(locale)) {
-            return "[" + session + "] " + task + " " + statusLabel;
+        if (workspaceLabel != null && !workspaceLabel.isBlank()
+                || (location != null && !location.isBlank())
+                || (hostLabel != null && !hostLabel.isBlank())) {
+            return context + "\n" + task + " · " + statusLabel;
         }
-        return "[" + session + "] " + task + statusLabel;
+        if (en(locale)) {
+            return "[" + context + "] " + task + " " + statusLabel;
+        }
+        return "[" + context + "] " + task + statusLabel;
+    }
+
+    public static String switchHint(ChannelLocale locale, boolean alreadySelected) {
+        if (alreadySelected) {
+            return en(locale)
+                ? "You are already in this session. Reply directly to continue."
+                : "当前已在此会话中，可直接回复继续。";
+        }
+        return en(locale)
+            ? "Current session unchanged. Send /switch to switch to this session and continue."
+            : "当前会话未切换。发送 /switch 可一键切换到此会话继续对话。";
+    }
+
+    public static String switchUsage(ChannelLocale locale) {
+        if (en(locale)) {
+            return "Send /switch to switch to the latest reminder session, or /switch <number> (e.g. /switch 2).";
+        }
+        return "发送 /switch 切换到最近一条提醒对应的会话，或发送 /switch 序号（如 /switch 2）。";
+    }
+
+    public static String noRecentNoticeToSwitch(ChannelLocale locale) {
+        if (en(locale)) {
+            return "No recent reminder session is available to switch to. Use /workspaces and /list to choose a session.";
+        }
+        return "暂无可一键切换的最近提醒会话。可发送 /workspaces 和 /list 选择会话。";
+    }
+
+    public static String switchIndexInvalid(ChannelLocale locale, int max) {
+        if (en(locale)) {
+            return "Invalid reminder number (available: 1.." + max + "). Send /switch to open the latest one.";
+        }
+        return "提醒序号无效（可选范围：1.." + max + "）。直接发送 /switch 可切换到最近一条提醒会话。";
     }
 }

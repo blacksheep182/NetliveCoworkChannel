@@ -8,6 +8,28 @@ public sealed interface EventPayload permits EventPayload.MessageReady, EventPay
     EventPayload.TaskCancelled, EventPayload.TaskArtifact, EventPayload.InteractionRequired,
     EventPayload.InteractionResolved, EventPayload.InteractionExpired, EventPayload.InteractionCancelled {
 
+    /** 通知状态标识（completed / failed / cancelled / waiting），非通知事件返回 null。 */
+    default String noticeStatus() {
+        return switch (this) {
+            case TaskCompleted ignored -> "completed";
+            case TaskFailed ignored -> "failed";
+            case TaskCancelled ignored -> "cancelled";
+            case TaskWaiting w -> w.completion() != null ? "waiting" : null;
+            default -> null;
+        };
+    }
+
+    /** 通知摘要载荷（仅终态或等待回复通知携带）。 */
+    default TaskCompletion completionDetails() {
+        return switch (this) {
+            case TaskCompleted c -> c.completion();
+            case TaskFailed f -> f.completion();
+            case TaskCancelled c -> c.completion();
+            case TaskWaiting w -> w.completion();
+            default -> null;
+        };
+    }
+
     /** 一条完整可展示消息。不等于任务终态，也不等于平台已受理。 */
     record MessageReady(ChannelMessage message) implements EventPayload {
         public MessageReady {
@@ -30,7 +52,8 @@ public sealed interface EventPayload permits EventPayload.MessageReady, EventPay
         }
     }
 
-    record TaskWaiting(long revision, String reason) implements EventPayload {
+    record TaskWaiting(long revision, String reason, TaskCompletion completion) implements EventPayload {
+        public TaskWaiting(long revision, String reason) { this(revision, reason, null); }
     }
 
     /** Text captured from this task's input and terminal event. */
