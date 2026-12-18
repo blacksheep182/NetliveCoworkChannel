@@ -594,6 +594,75 @@ final class BridgeRuntimeAdapterTest {
     }
 
     @Test
+    void longDirectReplyAndProactiveOutboundSegmentCleanlyAcrossUtf8AndNewlines() {
+        var transport = new FakeTransport();
+        var config = new AdapterInstanceConfig("t", "w", "welink-1", 1, 1L, 1L, "welink:welink-1",
+            Json.obj().put("groupTextSegmentBytes", 16), List.of());
+        var instance = new BridgeRuntimeAdapterInstance(config,
+            stubHost(new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>()),
+            ignored -> transport);
+        instance.activate().toCompletableFuture().join();
+        instance.handleProviderRequest("provider.runMessage", runInput("dm-long").put("toolSessionId", "ses_dm_long"));
+
+        // 1. Direct chat live reply prefers newline boundaries and preserves full UTF-8 content
+        String directText = "第一行\n第二行\n超长无换行内容🙂结尾";
+        var envelope = reply("op-1", "task-1", false);
+        var base = envelope.packet();
+        var event = new EventPacket(base.version(), base.packetId(), base.type(), base.createdAt(),
+            base.correlation(), base.context(), base.producer(), base.source(), base.occurredAt(), base.order(),
+            new EventPayload.MessageReady(new ChannelMessage("dm-msg", List.of(new ContentPart.Text("p", directText)), null)));
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", envelope.deliveryId(), event, envelope.routing(), envelope.presentation(), List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().join());
+
+        ObjectNode push = transport.calls.getLast().getValue();
+        assertEquals("dm-long", push.path("runId").asText());
+        JsonNode facts = push.path("facts");
+        assertTrue(facts.size() >= 6, facts.toString());
+        var combined = new StringBuilder();
+        List<String> segments = new ArrayList<>();
+        for (int index = 0; index < facts.size(); index += 3) {
+            assertEquals("message.start", facts.get(index).path("type").asText());
+            assertEquals("text.done", facts.get(index + 1).path("type").asText());
+            assertEquals("message.done", facts.get(index + 2).path("type").asText());
+            String seg = facts.get(index + 1).path("content").asText();
+            assertTrue(seg.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 16, seg);
+            assertFalse(Character.isHighSurrogate(seg.charAt(seg.length() - 1)));
+            segments.add(seg);
+            combined.append(seg);
+        }
+        assertEquals(directText, combined.toString());
+        assertEquals("第一行\n", segments.get(0));
+
+        // 2. Proactive outbound notice also segments cleanly and keeps TEXT_MSG on every segment
+        var noticeBase = reply(null, "task-out", true);
+        var donePacket = new EventPacket("1", "ev-out-long", EventType.TASK_COMPLETED, noticeBase.packet().createdAt(),
+            noticeBase.packet().correlation(), noticeBase.packet().context(), noticeBase.packet().producer(),
+            noticeBase.packet().source(), noticeBase.packet().occurredAt(), null,
+            new EventPayload.TaskCompleted(2L, List.of(), List.of(),
+                new EventPayload.TaskCompletion("长任务", "段落一\n段落二\n段落三很长的内容", "main")));
+        var pres = new ChannelDelivery.Presentation("长会话",
+            new ChannelDelivery.Source("sws-1", "Cowork · 助手", "长会话", "长任务"),
+            new ChannelDelivery.Notification("task_completed", "session_subscription", new ChannelDelivery.Navigation("open_source_session")));
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-out-long", donePacket, noticeBase.routing(), pres, List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().join());
+
+        ObjectNode outbound = transport.calls.stream().filter(c -> "outbound.emit".equals(c.getKey())).toList().getLast().getValue();
+        JsonNode outFacts = outbound.path("facts");
+        assertTrue(outFacts.size() >= 6, outFacts.toString());
+        var outCombined = new StringBuilder();
+        for (int index = 0; index < outFacts.size(); index += 3) {
+            JsonNode textFact = outFacts.get(index + 1);
+            String seg = textFact.path("content").asText();
+            assertTrue(seg.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 16, seg);
+            assertEquals("TEXT_MSG", textFact.path("extParameters").path("businessExtParam").path("messageType").asText());
+            outCombined.append(seg);
+        }
+        assertTrue(outCombined.toString().contains("段落一\n段落二\n段落三很长的内容"), outCombined.toString());
+    }
+
+    @Test
     void subsequentGroupInputDoesNotChangeTheDestinationOrTheOriginalReply() {
         var transport = new FakeTransport();
         var ingress = new AtomicReference<VerifiedIngress>();

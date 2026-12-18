@@ -1423,20 +1423,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         String tsId = knownRoute == null ? "ses_" + UUID.randomUUID() : toolSessionId;
         String runId = "run_" + UUID.randomUUID();
         ArrayNode facts = Json.arr();
-        String msgId = nextMsgId();
-        String partId = nextPartId();
-        facts.add(Json.obj().put("type", "message.start").put("messageId", msgId));
-        ObjectNode textDone = Json.obj()
-            .put("type", "text.done")
-            .put("messageId", msgId)
-            .put("partId", partId)
-            .put("content", text);
-        ObjectNode bizExt = buildUpstreamBizExt(quoteMessageId, atList);
-        if (bizExt != null) {
-            textDone.putObject("extParameters").set("businessExtParam", bizExt);
-        }
-        facts.add(textDone);
-        facts.add(Json.obj().put("type", "message.done").put("messageId", msgId));
+        appendSegmentedTextFacts(facts, text == null ? "" : text, quoteMessageId, atList, false);
 
         ObjectNode req = Json.obj()
             .put("toolSessionId", tsId)
@@ -1703,26 +1690,14 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
     }
 
     private void appendRunText(ArrayNode facts, ActiveRun run, String text) {
-        if (!run.group) {
-            appendTextMessageFacts(facts, text, null, null);
-            return;
-        }
-        int limit = Math.max(4, config.settings().path(BridgeRuntimeAdapterFactory.SETTING_GROUP_TEXT_SEGMENT_BYTES)
+        String quoteId = run.group ? run.businessMessageId : null;
+        String atUser = run.group ? run.sendUserAccount : null;
+        appendTextMessageFacts(facts, text, quoteId, atUser);
+    }
+
+    private int textSegmentByteLimit() {
+        return Math.max(4, config.settings().path(BridgeRuntimeAdapterFactory.SETTING_GROUP_TEXT_SEGMENT_BYTES)
             .asInt(BridgeRuntimeAdapterFactory.DEFAULT_GROUP_TEXT_SEGMENT_BYTES));
-        int start = 0;
-        int bytes = 0;
-        for (int index = 0; index < text.length();) {
-            int codePoint = text.codePointAt(index);
-            int width = utf8Width(codePoint);
-            if (bytes > limit - width) {
-                appendTextMessageFacts(facts, text.substring(start, index), run.businessMessageId, run.sendUserAccount);
-                start = index;
-                bytes = 0;
-            }
-            bytes += width;
-            index += Character.charCount(codePoint);
-        }
-        appendTextMessageFacts(facts, text.substring(start), run.businessMessageId, run.sendUserAccount);
     }
 
     private static int utf8Width(int codePoint) {
@@ -1741,6 +1716,61 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
 
     private void appendTextMessageFacts(ArrayNode facts, String text, String quoteMessageId, String atUser,
                                         boolean activePush) {
+        List<String> atList = (atUser != null && !atUser.isBlank()) ? List.of(atUser) : List.of();
+        appendSegmentedTextFacts(facts, text, quoteMessageId, atList, activePush);
+    }
+
+    private void appendSegmentedTextFacts(ArrayNode facts, String text, String quoteMessageId,
+                                          List<String> atList, boolean activePush) {
+        if (text == null || text.isEmpty()) {
+            appendSingleTextMessageFacts(facts, "", quoteMessageId, atList, activePush);
+            return;
+        }
+        int limit = textSegmentByteLimit();
+        int start = 0;
+        int bytes = 0;
+        int lastNewlineEnd = -1;
+        int bytesAfterNewline = 0;
+        for (int index = 0; index < text.length();) {
+            int codePoint = text.codePointAt(index);
+            int width = utf8Width(codePoint);
+            if (bytes > limit - width) {
+                if (lastNewlineEnd > start) {
+                    appendSingleTextMessageFacts(facts, text.substring(start, lastNewlineEnd),
+                        quoteMessageId, atList, activePush);
+                    start = lastNewlineEnd;
+                    bytes = bytesAfterNewline;
+                    lastNewlineEnd = -1;
+                    bytesAfterNewline = 0;
+                    if (bytes > limit - width) {
+                        appendSingleTextMessageFacts(facts, text.substring(start, index),
+                            quoteMessageId, atList, activePush);
+                        start = index;
+                        bytes = 0;
+                    }
+                } else {
+                    appendSingleTextMessageFacts(facts, text.substring(start, index),
+                        quoteMessageId, atList, activePush);
+                    start = index;
+                    bytes = 0;
+                }
+            }
+            bytes += width;
+            index += Character.charCount(codePoint);
+            if (codePoint == '\n') {
+                lastNewlineEnd = index;
+                bytesAfterNewline = 0;
+            } else if (lastNewlineEnd > start) {
+                bytesAfterNewline += width;
+            }
+        }
+        if (start < text.length()) {
+            appendSingleTextMessageFacts(facts, text.substring(start), quoteMessageId, atList, activePush);
+        }
+    }
+
+    private void appendSingleTextMessageFacts(ArrayNode facts, String text, String quoteMessageId,
+                                              List<String> atList, boolean activePush) {
         String msgId = nextMsgId();
         String partId = nextPartId();
         facts.add(Json.obj().put("type", "message.start").put("messageId", msgId));
@@ -1749,7 +1779,6 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             .put("messageId", msgId)
             .put("partId", partId)
             .put("content", text);
-        List<String> atList = (atUser != null && !atUser.isBlank()) ? List.of(atUser) : List.of();
         ObjectNode bizExt = buildUpstreamBizExt(quoteMessageId, atList);
         if (activePush) {
             if (bizExt == null) bizExt = Json.obj();
