@@ -18,6 +18,10 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Single-user local L3-lite client coexisting with legacy L3 v1 path.
@@ -30,6 +34,8 @@ public final class L3LiteClient {
     public static final String MODE_V1_ROLLED_BACK = "L3_V1_ROLLED_BACK";
     public static final String MODE_LITE_V2 = "L3_LITE_V2";
     static final String LITE_FEATURE = "l3-lite-v2";
+    private static final Logger log = LoggerFactory.getLogger(L3LiteClient.class);
+    private final Set<String> loggedMissingWebSources = ConcurrentHashMap.newKeySet();
 
     public record AllowedWorkspace(
         String workspaceId,
@@ -81,8 +87,18 @@ public final class L3LiteClient {
         boolean interactionResponse,
         boolean sessionResume,
         boolean eventsPaginated,
-        boolean receiptsLookup
+        boolean receiptsLookup,
+        boolean webSources
     ) {
+        public Capabilities(
+            String backendId, String deploymentMode, boolean sessionRead, boolean sessionCreate,
+            boolean messageSubmit, boolean interactionResponse, boolean sessionResume,
+            boolean eventsPaginated, boolean receiptsLookup
+        ) {
+            this(backendId, deploymentMode, sessionRead, sessionCreate, messageSubmit,
+                interactionResponse, sessionResume, eventsPaginated, receiptsLookup, false);
+        }
+
         public boolean isCloudMultiUser() {
             return "cloud-multi-user".equals(deploymentMode);
         }
@@ -203,7 +219,9 @@ public final class L3LiteClient {
             }
         }
         var reply = transport.exchange(service, "GET", path, null, headers);
-        return parseCapabilities(requireOk(reply, "L3-lite capabilities request failed"));
+        Capabilities caps = parseCapabilities(requireOk(reply, "L3-lite capabilities request failed"));
+        noteWebSourcesCapability(service.serviceRef(), caps.webSources());
+        return caps;
     }
 
     public Capabilities parseCapabilities(JsonNode body) {
@@ -222,8 +240,29 @@ public final class L3LiteClient {
             ops.path("interaction_response").asBoolean(false),
             ops.path("session_resume").asBoolean(false),
             ops.path("events_paginated").asBoolean(false),
-            ops.path("receipts_lookup").asBoolean(false)
+            ops.path("receipts_lookup").asBoolean(false),
+            ops.path("web_sources").asBoolean(false)
         );
+    }
+
+    void noteWebSourcesCapability(String serviceRef, boolean supported) {
+        if (serviceRef == null || serviceRef.isBlank()) return;
+        if (supported) {
+            loggedMissingWebSources.remove(serviceRef);
+        } else if (loggedMissingWebSources.add(serviceRef)) {
+            log.info("Host serviceRef={} does not advertise operations.web_sources; web source links will be omitted", serviceRef);
+        }
+    }
+
+    private static int sourcesCount(AgentEvent event) {
+        return switch (event.payload()) {
+            case com.netlivecowork.channel.contract.AgentEventPayload.MessageReady r -> r.sources().size();
+            case com.netlivecowork.channel.contract.AgentEventPayload.TaskCompleted c ->
+                c.completion() == null ? 0 : c.completion().sources().size();
+            case com.netlivecowork.channel.contract.AgentEventPayload.TaskWaiting w ->
+                w.completion() == null ? 0 : w.completion().sources().size();
+            default -> 0;
+        };
     }
 
     boolean isCloudLite(BackendService service) {
@@ -470,7 +509,7 @@ public final class L3LiteClient {
             throws IOException, InterruptedException {
         String basePath = BackendProtocol.sessionPath(target.sessionId()) + "/history";
         StringBuilder path = new StringBuilder(basePath)
-            .append("?messages_only=true&limit=").append(limit);
+            .append("?messages_only=true&include_sources=true&limit=").append(limit);
         if (before != null && !before.isBlank()) {
             path.append("&before=").append(encode(before));
         }
@@ -525,7 +564,7 @@ public final class L3LiteClient {
             BackendService service, TargetRegistration target, String cursor, TrustedCall call)
             throws IOException, InterruptedException {
         String basePath = BackendProtocol.PREFIX + "/sessions/" + encode(target.sessionId()) + "/events";
-        String path = basePath + "?completion_only=true&include_task_scope=true&limit=100&after="
+        String path = basePath + "?completion_only=true&include_task_scope=true&include_sources=true&limit=100&after="
             + (cursor == null ? "head" : encode(cursor));
         var reply = transport.exchange(service, "GET", path, null,
             liteHeaders(service, ownerCallForTarget(service, target, call), "events.read", "GET", basePath,
@@ -554,8 +593,16 @@ public final class L3LiteClient {
             var wire = ((ObjectNode) item).deepCopy();
             wire.remove("cursor");
             var event = BackendEventCodec.decodeSnapshot(Json.write(wire));
+            int count = sourcesCount(event);
+            if (count > 0 && log.isDebugEnabled()) {
+                log.debug("Parsed completion web sources serviceRef={} sessionId={} eventType={} sourcesCount={}",
+                    service.serviceRef(), target.sessionId(), event.type(), count);
+            }
             if (event.payload().noticeStatus() == null
-                    && event.eventType() != com.netlivecowork.channel.contract.EventType.INTERACTION_REQUIRED)
+                    && event.eventType() != com.netlivecowork.channel.contract.EventType.INTERACTION_REQUIRED
+                    && event.eventType() != com.netlivecowork.channel.contract.EventType.INTERACTION_RESOLVED
+                    && event.eventType() != com.netlivecowork.channel.contract.EventType.INTERACTION_CANCELLED
+                    && event.eventType() != com.netlivecowork.channel.contract.EventType.INTERACTION_EXPIRED)
                 throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Unexpected completion event type");
             verified.add(ingest.verifyPulledEvent(target, event));
             previous = position;
@@ -570,7 +617,8 @@ public final class L3LiteClient {
             throws IOException, InterruptedException {
         var cursorState = cursors.load(service.serviceRef(), target.sessionId(), target.resourceEpoch());
         String basePath = BackendProtocol.PREFIX + "/sessions/" + encode(target.sessionId()) + "/events";
-        String path = basePath + "?after=" + encode(cursorState.committedCursor()) + "&limit=" + Math.max(1, Math.min(limit, 200));
+        String path = basePath + "?after=" + encode(cursorState.committedCursor())
+            + "&limit=" + Math.max(1, Math.min(limit, 200)) + "&include_sources=true";
         var reply = transport.exchange(service, "GET", path, null,
             liteHeaders(service, ownerCallForTarget(service, target, null), "events.read", "GET", basePath,
                 target.resourceEpoch(), target.sessionId(), null));
@@ -600,6 +648,11 @@ public final class L3LiteClient {
                 ((ObjectNode) cleaned.get("resource")).remove("taskId");
             }
             AgentEvent event = BackendEventCodec.decodeSnapshot(Json.write(cleaned));
+            int count = sourcesCount(event);
+            if (count > 0 && log.isDebugEnabled()) {
+                log.debug("Parsed event web sources serviceRef={} sessionId={} eventType={} sourcesCount={}",
+                    service.serviceRef(), target.sessionId(), event.type(), count);
+            }
             IngestResult result = ingest.ingestPaginatedEvent(target, event, evCursor, hasActiveSubscription);
             if (!result.accepted()) {
                 throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "Paginated event intake failed");

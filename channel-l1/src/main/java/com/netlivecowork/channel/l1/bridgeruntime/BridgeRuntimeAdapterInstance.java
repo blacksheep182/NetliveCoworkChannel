@@ -28,6 +28,7 @@ import com.netlivecowork.channel.contract.SecretValue;
 import com.netlivecowork.channel.contract.SessionSummary;
 import com.netlivecowork.channel.contract.SessionWorkspace;
 import com.netlivecowork.channel.contract.VerifiedIngress;
+import com.netlivecowork.channel.contract.WebSource;
 import com.netlivecowork.channel.contract.adapter.ActivationResult;
 import com.netlivecowork.channel.contract.adapter.AdapterInstance;
 import com.netlivecowork.channel.contract.adapter.AdapterInstanceConfig;
@@ -799,7 +800,8 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         String questionId = data.path("questionId").asText("");
         PendingInteraction pending = pendingCard(pendingQuestions, questionId);
         if (pending == null) {
-            throw new BridgeRuntimeSidecarClient.SidecarRpcException("not_found", "unknown questionId: " + questionId);
+            throw new BridgeRuntimeSidecarClient.SidecarRpcException("not_found",
+                ChannelMessages.interactionAlreadyHandled(resolveLocale(data.path("context").path("sendUserAccount").textValue()), true));
         }
         if (!(pending.prompt() instanceof InteractionPrompt.Questions qPrompt)) {
             throw new BridgeRuntimeSidecarClient.SidecarRpcException("invalid_input", "interaction is not a question");
@@ -853,7 +855,8 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         String reply = data.path("reply").asText("reject");
         PendingInteraction pending = pendingCard(pendingPermissions, permissionId);
         if (pending == null) {
-            throw new BridgeRuntimeSidecarClient.SidecarRpcException("not_found", "unknown permissionId: " + permissionId);
+            throw new BridgeRuntimeSidecarClient.SidecarRpcException("not_found",
+                ChannelMessages.interactionAlreadyHandled(resolveLocale(data.path("context").path("sendUserAccount").textValue()), false));
         }
         if (pending.route() != null && pending.route().isGroup() && !java.util.Set.of("once", "reject").contains(reply))
             throw new BridgeRuntimeSidecarClient.SidecarRpcException("permission_denied", "Group approval must be a single approve or reject");
@@ -928,7 +931,8 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         );
         synchronized (pending) {
             if (cards.get(cardId) != pending)
-                throw new BridgeRuntimeSidecarClient.SidecarRpcException("not_found", "Interaction already handled");
+                throw new BridgeRuntimeSidecarClient.SidecarRpcException("not_found",
+                    ChannelMessages.interactionAlreadyHandled(resolveLocale(sender), cards == pendingQuestions));
             var result = host.ingress().submit(res.admissionRef(), req).toCompletableFuture().join();
             if (isGroup) {
                 long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
@@ -943,12 +947,17 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
                 }
                 if (result instanceof ChannelResponse.Completed completed
                     && completed.result() instanceof com.netlivecowork.channel.contract.OperationResult.InteractionRespond decision
-                    && pending.interactionRef().equals(decision.interactionRef())) return;
+                    && pending.interactionRef().equals(decision.interactionRef())) {
+                    removeCard(cards, cardId, pending);
+                    return;
+                }
             }
             if (result instanceof ChannelResponse.Rejected rejected) {
-                if (!isGroup && rejected.error() != null
+                if (rejected.error() != null
                     && rejected.error().errorCode() == ChannelErrorCode.INTERACTION_STALE) {
                     removeCard(cards, cardId, pending);
+                    throw new BridgeRuntimeSidecarClient.SidecarRpcException("rejected",
+                        ChannelMessages.interactionAlreadyHandled(resolveLocale(sender), cards == pendingQuestions));
                 }
                 throw new BridgeRuntimeSidecarClient.SidecarRpcException("rejected", rejected.error().message());
             }
@@ -1048,10 +1057,29 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         }
     }
 
-    private void clearCardsForInteraction(String interactionRef) {
-        if (interactionRef == null || interactionRef.isBlank()) return;
-        clearCardsFrom(pendingQuestions, interactionRef);
-        clearCardsFrom(pendingPermissions, interactionRef);
+    private record ClearedCard(String cardId, boolean permission, PendingInteraction pending) {}
+
+    private List<ClearedCard> findCardsForInteraction(String interactionRef) {
+        if (interactionRef == null || interactionRef.isBlank()) return List.of();
+        List<ClearedCard> matched = new ArrayList<>();
+        findCardsFrom(pendingQuestions, interactionRef, false, matched);
+        findCardsFrom(pendingPermissions, interactionRef, true, matched);
+        return matched;
+    }
+
+    private void findCardsFrom(Map<String, PendingInteraction> cards, String interactionRef,
+                               boolean permission, List<ClearedCard> matched) {
+        cards.forEach((id, pending) -> {
+            if (interactionRef.equals(pending.interactionRef())) {
+                matched.add(new ClearedCard(id, permission, pending));
+            }
+        });
+    }
+
+    private void removeClearedCards(List<ClearedCard> cleared) {
+        for (ClearedCard card : cleared) {
+            removeCard(card.permission() ? pendingPermissions : pendingQuestions, card.cardId(), card.pending());
+        }
     }
 
     private boolean hasPendingCardForRun(String runId) {
@@ -1065,16 +1093,51 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         return false;
     }
 
-    private void clearCardsFrom(Map<String, PendingInteraction> cards, String interactionRef) {
-        var matchedIds = new ArrayList<String>();
-        cards.forEach((id, pending) -> {
-            if (interactionRef.equals(pending.interactionRef())) {
-                matchedIds.add(id);
+    private static String interactionTerminalRef(EventPayload payload) {
+        if (payload instanceof EventPayload.InteractionResolved r) return r.interactionRef();
+        if (payload instanceof EventPayload.InteractionCancelled c) return c.interactionRef();
+        if (payload instanceof EventPayload.InteractionExpired e) return e.interactionRef();
+        return null;
+    }
+
+    private static String interactionTerminalKind(EventPayload payload) {
+        if (payload instanceof EventPayload.InteractionCancelled) return "cancelled";
+        if (payload instanceof EventPayload.InteractionExpired) return "expired";
+        return "resolved";
+    }
+
+    private void appendClearedInteractionFacts(ArrayNode facts, List<ClearedCard> cleared, EventPayload payload,
+                                               ActiveRun run, String sourceContext,
+                                               String quoteId, String atUser, ChannelLocale locale) {
+        String reasonKind = interactionTerminalKind(payload);
+        boolean noticedQuestion = false;
+        for (ClearedCard card : cleared) {
+            if (card.permission()) {
+                String reply = (payload instanceof EventPayload.InteractionResolved resolved
+                        && resolved.outcome() == EventPayload.Outcome.APPROVED)
+                    ? "once" : "reject";
+                ObjectNode permReply = Json.obj()
+                    .put("type", "permission.reply")
+                    .put("permissionId", card.cardId())
+                    .put("response", reply);
+                if (card.pending().prompt() instanceof InteractionPrompt.Approval appr
+                        && appr.operation() != null && appr.operation().name() != null
+                        && !appr.operation().name().isBlank()) {
+                    permReply.put("permType", appr.operation().name());
+                }
+                facts.add(permReply);
+            } else if (!noticedQuestion) {
+                noticedQuestion = true;
+                String notice = ChannelMessages.interactionClosedElsewhere(locale, true, reasonKind);
+                if (run == null && sourceContext != null && !sourceContext.isBlank()) {
+                    notice = sourceContext + "\n" + notice;
+                }
+                if (run != null) {
+                    appendRunText(facts, run, notice);
+                } else {
+                    appendOutboundTextMessageFacts(facts, notice, quoteId, atUser);
+                }
             }
-        });
-        for (String id : matchedIds) {
-            cards.remove(id);
-            removeCardState(id);
         }
     }
 
@@ -1226,9 +1289,11 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
         ArrayNode facts = Json.arr();
         ObjectNode endNode = null;
         boolean includesText = false;
+        List<ClearedCard> clearedTerminalCards = List.of();
 
         if (payload instanceof EventPayload.MessageReady ready) {
-            String text = renderText(ready.message().content());
+            String text = appendSourcesText(renderText(ready.message().content()), ready.message().sources(),
+                resolveLocale(run.sendUserAccount), 10, delivery.deliveryId());
             if (!text.isBlank()) {
                 appendRunText(facts, run, text);
                 includesText = true;
@@ -1246,23 +1311,25 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             String sourceLabel = delivery.presentation() == null ? null : delivery.presentation().sourceLabel();
             appendInteractionFacts(facts, req.payload(), run.toolSessionId, run.route, run.runId,
                 sourceLabel, run.sendUserAccount, resolveLocale(run.sendUserAccount));
-        } else if (payload instanceof EventPayload.InteractionResolved resolved) {
-            clearCardsForInteraction(resolved.interactionRef());
-            return CompletableFuture.completedFuture(
-                new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-noop-" + delivery.deliveryId()));
-        } else if (payload instanceof EventPayload.InteractionCancelled cancelled) {
-            clearCardsForInteraction(cancelled.interactionRef());
-            return CompletableFuture.completedFuture(
-                new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-noop-" + delivery.deliveryId()));
-        } else if (payload instanceof EventPayload.InteractionExpired expired) {
-            clearCardsForInteraction(expired.interactionRef());
-            return CompletableFuture.completedFuture(
-                new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-noop-" + delivery.deliveryId()));
+        } else if (payload instanceof EventPayload.InteractionResolved
+                || payload instanceof EventPayload.InteractionCancelled
+                || payload instanceof EventPayload.InteractionExpired) {
+            clearedTerminalCards = findCardsForInteraction(interactionTerminalRef(payload));
+            if (clearedTerminalCards.isEmpty()) {
+                return CompletableFuture.completedFuture(
+                    new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-noop-" + delivery.deliveryId()));
+            }
+            // System sync notices do not count as assistant reply text (must not flip run.emittedText).
+            appendClearedInteractionFacts(facts, clearedTerminalCards, payload, run, null, null, null,
+                resolveLocale(run.sendUserAccount));
         } else if (payload instanceof EventPayload.TaskCompleted completed) {
-            if (!run.emittedText && completed.completion() != null
-                    && completed.completion().result() != null && !completed.completion().result().isBlank()) {
-                appendRunText(facts, run, completed.completion().result());
-                includesText = true;
+            if (!run.emittedText && completed.completion() != null) {
+                String fallback = appendSourcesText(completed.completion().result(), completed.completion().sources(),
+                    resolveLocale(run.sendUserAccount), 10, delivery.deliveryId());
+                if (!fallback.isBlank()) {
+                    appendRunText(facts, run, fallback);
+                    includesText = true;
+                }
             }
             endNode = Json.obj().put("outcome", "completed");
         } else if (payload instanceof EventPayload.TaskFailed failed) {
@@ -1304,9 +1371,11 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
 
         boolean terminal = endNode != null;
         boolean sentText = includesText;
+        final List<ClearedCard> cardsToClear = clearedTerminalCards;
         return sidecar.request("run.push", pushReq, Math.max(attempt.timeoutMs(), 10_000))
             .handle((res, err) -> {
                 if (err == null) {
+                    removeClearedCards(cardsToClear);
                     if (sentText) run.emittedText = true;
                     if (terminal) closeRun(run);
                     return (DeliveryReceipt) new DeliveryReceipt.Accepted(delivery.deliveryId(),
@@ -1318,6 +1387,7 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
                     closeRun(run);
                     if (run.group) return new DeliveryReceipt.Unknown(delivery.deliveryId(),
                         ChannelErrorCode.OUTCOME_UNKNOWN.error("The original WeLink group run has closed"));
+                    removeClearedCards(cardsToClear);
                     return new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-closed-" + run.runId);
                 }
                 if (run.group) return new DeliveryReceipt.Unknown(delivery.deliveryId(),
@@ -1336,20 +1406,15 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             return CompletableFuture.completedFuture(
                 new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-out-progress-" + delivery.deliveryId()));
         }
-        if (delivery.packet().payload() instanceof EventPayload.InteractionResolved resolved) {
-            clearCardsForInteraction(resolved.interactionRef());
-            return CompletableFuture.completedFuture(
-                new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-out-noop-" + delivery.deliveryId()));
-        }
-        if (delivery.packet().payload() instanceof EventPayload.InteractionCancelled cancelled) {
-            clearCardsForInteraction(cancelled.interactionRef());
-            return CompletableFuture.completedFuture(
-                new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-out-noop-" + delivery.deliveryId()));
-        }
-        if (delivery.packet().payload() instanceof EventPayload.InteractionExpired expired) {
-            clearCardsForInteraction(expired.interactionRef());
-            return CompletableFuture.completedFuture(
-                new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-out-noop-" + delivery.deliveryId()));
+        List<ClearedCard> clearedTerminalCards = List.of();
+        if (delivery.packet().payload() instanceof EventPayload.InteractionResolved
+                || delivery.packet().payload() instanceof EventPayload.InteractionCancelled
+                || delivery.packet().payload() instanceof EventPayload.InteractionExpired) {
+            clearedTerminalCards = findCardsForInteraction(interactionTerminalRef(delivery.packet().payload()));
+            if (clearedTerminalCards.isEmpty()) {
+                return CompletableFuture.completedFuture(
+                    new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-out-noop-" + delivery.deliveryId()));
+            }
         }
         ArrayNode facts = Json.arr();
         ChannelDelivery.CompletionReceipt receipt = delivery.completionReceipt();
@@ -1369,6 +1434,10 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             if (receipt.result() != null && !receipt.result().isBlank()) {
                 sb.append("\n").append(receipt.result());
             }
+            String sourcesBlock = formatSourcesBlock(receipt.sources(), locale, 5, delivery.deliveryId());
+            if (!sourcesBlock.isEmpty()) {
+                sb.append("\n\n").append(sourcesBlock);
+            }
             if (!isGroup && ("session_subscription".equals(receipt.origin())
                     || "task_subscription".equals(receipt.origin()))) {
                 boolean alreadySelected = isSelectedTarget(userAccount, receipt.targetRef());
@@ -1376,13 +1445,18 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             }
             appendOutboundTextMessageFacts(facts, sb.toString(), quoteId, atUser);
         } else if (delivery.packet().payload() instanceof EventPayload.MessageReady ready) {
-            String text = renderText(ready.message().content());
+            String text = appendSourcesText(renderText(ready.message().content()), ready.message().sources(),
+                locale, 10, delivery.deliveryId());
             if (!text.isBlank()) appendOutboundTextMessageFacts(facts, text, quoteId, atUser);
         } else if (delivery.packet().payload() instanceof EventPayload.InteractionRequired req) {
             cacheSourceLabels(userAccount, delivery.packet().context().targetRef(), delivery.presentation());
             String sourceContext = interactionSourceContext(delivery.presentation(), locale);
             appendInteractionFacts(facts, req.payload(), toolSessionId, parseProtocolRoute(toolSessionId, proto),
                 null, sourceContext, userAccount, locale);
+        } else if (!clearedTerminalCards.isEmpty()) {
+            String sourceContext = interactionSourceContext(delivery.presentation(), locale);
+            appendClearedInteractionFacts(facts, clearedTerminalCards, delivery.packet().payload(), null,
+                sourceContext, quoteId, atUser, locale);
         } else {
             String fallback = PlainTextRenderer.body(delivery, locale);
             if (fallback != null && !fallback.isBlank()) {
@@ -1413,9 +1487,11 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
                 .put("businessId", businessId);
         }
 
+        final List<ClearedCard> cardsToClear = clearedTerminalCards;
         return sidecar.request("outbound.emit", outReq, Math.max(attempt.timeoutMs(), 10_000))
             .handle((res, err) -> {
                 if (err == null) {
+                    removeClearedCards(cardsToClear);
                     return (DeliveryReceipt) new DeliveryReceipt.Accepted(delivery.deliveryId(), "wl-out-" + outRunId);
                 }
                 Throwable cause = unwrap(err);
@@ -1919,6 +1995,42 @@ public final class BridgeRuntimeAdapterInstance implements AdapterInstance, Conn
             atList.forEach(arr::add);
         }
         return bizExt;
+    }
+
+    private static String appendSourcesText(String baseText, List<WebSource> sources, ChannelLocale locale,
+                                            int maxItems, String deliveryId) {
+        String body = baseText == null ? "" : baseText;
+        String block = formatSourcesBlock(sources, locale, maxItems, deliveryId);
+        if (block.isEmpty()) return body;
+        return body.isBlank() ? block : body + "\n\n" + block;
+    }
+
+    static String formatSourcesBlock(List<WebSource> sources, ChannelLocale locale, int maxItems, String deliveryId) {
+        if (sources == null || sources.isEmpty() || maxItems <= 0) return "";
+        int total = sources.size();
+        int shown = Math.min(total, maxItems);
+        boolean truncated = total > shown;
+        StringBuilder sb = new StringBuilder(ChannelMessages.sourcesHeader(locale));
+        for (int i = 0; i < shown; i++) {
+            WebSource s = sources.get(i);
+            String safeTitle = escapeMarkdownLinkText(s.title());
+            String safeUrl = s.url().replace("(", "%28").replace(")", "%29");
+            sb.append("\n- [").append(safeTitle).append("](").append(safeUrl).append(")");
+        }
+        if (truncated) {
+            sb.append("\n").append(ChannelMessages.sourcesMore(locale, total - shown));
+        }
+        if (log.isDebugEnabled()) {
+            log.debug("Rendered WeLink web sources deliveryId={} totalSources={} renderedSources={} truncated={}",
+                deliveryId, total, shown, truncated);
+        }
+        return sb.toString();
+    }
+
+    private static String escapeMarkdownLinkText(String title) {
+        if (title == null) return "";
+        return title.replace("\r", " ").replace("\n", " ")
+            .replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]").trim();
     }
 
     private static String renderText(List<ContentPart> parts) {

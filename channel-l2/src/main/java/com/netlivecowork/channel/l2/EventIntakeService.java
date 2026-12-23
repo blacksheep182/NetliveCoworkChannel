@@ -136,8 +136,16 @@ public final class EventIntakeService implements ApplicationIntakePort {
         return event.payload().noticeStatus() != null;
     }
 
+    private static boolean isInteractionTerminal(EventType type) {
+        return type == EventType.INTERACTION_RESOLVED
+            || type == EventType.INTERACTION_CANCELLED
+            || type == EventType.INTERACTION_EXPIRED;
+    }
+
     private static boolean isSubscriptionObservable(VerifiedBackendEvent event) {
-        return isNoticeEvent(event) || event.type() == EventType.INTERACTION_REQUIRED;
+        return isNoticeEvent(event)
+            || event.type() == EventType.INTERACTION_REQUIRED
+            || isInteractionTerminal(event.type());
     }
 
     IntakeAck receiveCompletion(VerifiedBackendEvent observed, HostSubscriptionDeliveries.Basis basis) {
@@ -352,6 +360,11 @@ public final class EventIntakeService implements ApplicationIntakePort {
 
         EventPayload payload = buildPayload(event, tenant, workspace, targetRef, flowId, taskRef, afterCommit);
         if (payload == null) {
+            if (isInteractionTerminal(event.type())) {
+                events.markState(event.source().resourceRef(), event.source().sourceEventId(),
+                    EventRepository.EventState.SKIPPED_STALE, current.packetId(), current.packetJson(),
+                    "stale or unknown interaction");
+            }
             return false;
         }
         if (observed == null && event.type().isTaskEvent() && taskRef != null
@@ -462,7 +475,7 @@ public final class EventIntakeService implements ApplicationIntakePort {
                     Json.write(Json.mapper().valueToTree(parts)));
                 String replyTo = ready.replyToBackendMessageId() == null ? null
                     : requests.ensureMessage(targetRef, flowId, ready.replyToBackendMessageId(), taskRef, "[]");
-                yield new EventPayload.MessageReady(new ChannelMessage(messageRef, parts, replyTo));
+                yield new EventPayload.MessageReady(new ChannelMessage(messageRef, parts, replyTo, ready.sources()));
             }
             case AgentEventPayload.TaskStarted value -> new EventPayload.TaskStarted(value.revision());
             case AgentEventPayload.TaskProgress value -> new EventPayload.TaskProgress(value.revision(),
@@ -494,29 +507,36 @@ public final class EventIntakeService implements ApplicationIntakePort {
                     row.revision(), row.expiresAt(), interaction.prompt()));
             }
             case AgentEventPayload.InteractionResolved value -> {
-                RequestRepository.InteractionRow row = resolveInteraction(targetRef, value.ref());
+                String expectedStatus = statusFor(value.outcome());
+                RequestRepository.InteractionRow row = resolveInteraction(targetRef, value.ref(), expectedStatus);
                 if (row == null) {
                     yield null;
                 }
-                requests.finishInteraction(row.interactionRef(), statusFor(value.outcome()), value.ref().revision());
+                if (!RequestRepository.isTerminalInteraction(row.status())) {
+                    requests.finishInteraction(row.interactionRef(), expectedStatus, value.ref().revision());
+                }
                 yield new EventPayload.InteractionResolved(row.interactionRef(), value.ref().revision(),
                     value.outcome());
             }
             case AgentEventPayload.InteractionExpired value -> {
-                RequestRepository.InteractionRow row = resolveInteraction(targetRef, value.ref());
+                RequestRepository.InteractionRow row = resolveInteraction(targetRef, value.ref(), "EXPIRED");
                 if (row == null) {
                     yield null;
                 }
-                requests.finishInteraction(row.interactionRef(), "EXPIRED", value.ref().revision());
+                if (!RequestRepository.isTerminalInteraction(row.status())) {
+                    requests.finishInteraction(row.interactionRef(), "EXPIRED", value.ref().revision());
+                }
                 yield new EventPayload.InteractionExpired(row.interactionRef(), value.ref().revision(),
                     value.reason());
             }
             case AgentEventPayload.InteractionCancelled value -> {
-                RequestRepository.InteractionRow row = resolveInteraction(targetRef, value.ref());
+                RequestRepository.InteractionRow row = resolveInteraction(targetRef, value.ref(), "CANCELLED");
                 if (row == null) {
                     yield null;
                 }
-                requests.finishInteraction(row.interactionRef(), "CANCELLED", value.ref().revision());
+                if (!RequestRepository.isTerminalInteraction(row.status())) {
+                    requests.finishInteraction(row.interactionRef(), "CANCELLED", value.ref().revision());
+                }
                 yield new EventPayload.InteractionCancelled(row.interactionRef(), value.ref().revision(),
                     value.reason());
             }
@@ -531,11 +551,17 @@ public final class EventIntakeService implements ApplicationIntakePort {
         };
     }
 
-    private RequestRepository.InteractionRow resolveInteraction(String targetRef, BackendInteractionRef ref) {
+    private RequestRepository.InteractionRow resolveInteraction(String targetRef, BackendInteractionRef ref,
+                                                                String expectedStatus) {
         RequestRepository.InteractionRow row = requests.interactionByBackend(targetRef, ref.backendInteractionId());
-        if (row == null || ref.revision() < row.revision()
-            || RequestRepository.isTerminalInteraction(row.status())) {
-            // 旧版本或已终态的事项事件：只登记不投递，不复活旧事项。
+        if (row == null || ref.revision() < row.revision()) {
+            return null;
+        }
+        if (RequestRepository.isTerminalInteraction(row.status())) {
+            // Allow sibling live/subscription projection of the exact same terminal revision without reviving state.
+            if (row.revision() == ref.revision() && expectedStatus.equals(row.status())) {
+                return row;
+            }
             return null;
         }
         return row;

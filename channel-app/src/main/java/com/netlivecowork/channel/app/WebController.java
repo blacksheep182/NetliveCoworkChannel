@@ -244,8 +244,12 @@ final class WebController {
             var page=web.queryHistory(pageToken(entryRef,authorization,null),selected?null:Json.text(body,"targetRef"),Json.optText(body,"cursor"),limit);
             var result=Json.obj().put("targetRef",page.targetRef());
             var items=Json.arr();
-            for(var item:page.items())items.add(Json.obj().put("messageRef",item.messageRef()).put("role",item.role())
-                .put("text",item.text()).put("unsupportedContent",item.unsupportedContent()).put("createdAt",item.createdAt().toString()));
+            for(var item:page.items()){
+                var node=Json.obj().put("messageRef",item.messageRef()).put("role",item.role())
+                    .put("text",item.text()).put("unsupportedContent",item.unsupportedContent()).put("createdAt",item.createdAt().toString());
+                com.netlivecowork.channel.contract.json.ContentJson.putSources(node,item.sources());
+                items.add(node);
+            }
             result.set("items",items);if(page.nextCursor()!=null)result.put("nextCursor",page.nextCursor());
             return ResponseEntity.ok(result);
         } catch(SecurityException e) { return unauthorized(); }

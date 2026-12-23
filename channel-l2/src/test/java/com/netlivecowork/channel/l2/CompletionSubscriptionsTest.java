@@ -449,6 +449,65 @@ class CompletionSubscriptionsTest {
         }
     }
 
+    @Test void subscriptionForwardsInteractionResolvedForCrossClientCardSync() throws Exception {
+        TestModule test = new TestModule();
+        try {
+            test.createEntry();
+            test.module.management().syncTargets();
+            var now = test.clock.instant();
+            var basis = new HostSubscriptionDeliveries.Basis("svc", HostSubscriptionDeliveries.LOCAL_SINK,
+                "sub-sync-1", 1L, "", TestModule.ENTRY, "dest-sync", 1L, "owner", "target-1", "perm-sync-1", 1L, 1L, 1L, 1L);
+            test.module.directory().upsertDestination(new DirectoryRepository.DestinationRow(
+                "dest-sync", TestModule.TENANT, TestModule.WORKSPACE, TestModule.ENTRY,
+                1L, "owner", "USER", "u-owner", "PERSONAL", 1L, Json.obj()));
+
+            var qPrompt = new InteractionPrompt.Questions(List.of(), List.of(
+                new QuestionItem("q-1", List.of(new ContentPart.Text("t", "选哪个环境？")), true,
+                    new QuestionItem.Input.ChoiceInput(false, false, List.of(QuestionItem.ChoiceOption.of("o-1", "prod"))))),
+                java.util.Set.of(InteractionPrompt.AllowedResponse.ANSWER));
+            var opened = new VerifiedBackendEvent("cowork-hitl-open", new EventSource("svc/ses/1", "cowork-hitl-open"),
+                null, "target-1", null, EventType.INTERACTION_REQUIRED, now, null,
+                new AgentEventPayload.InteractionRequired(new BackendInteraction("hitl-sync-1", 10L, null, qPrompt, "t-1")));
+            assertTrue(test.module.intake().receiveCompletion(opened, basis).accepted());
+
+            var resolved = new VerifiedBackendEvent("cowork-hitl-res", new EventSource("svc/ses/1", "cowork-hitl-res"),
+                null, "target-1", null, EventType.INTERACTION_RESOLVED, now.plusSeconds(2), null,
+                new AgentEventPayload.InteractionResolved(new BackendInteractionRef("hitl-sync-1", 11L), EventPayload.Outcome.ANSWERED));
+            assertTrue(test.module.intake().receiveCompletion(resolved, basis).accepted());
+
+            var interaction = test.module.requests().interactionByBackend("target-1", "hitl-sync-1");
+            assertEquals("RESOLVED", interaction.status());
+            assertEquals(11L, interaction.revision());
+
+            List<ChannelDelivery> deliveries = test.db.query("SELECT delivery_json FROM l2_outbox ORDER BY created_at",
+                r -> PacketJson.decDelivery(r.getString(1)));
+            assertEquals(2, deliveries.size());
+            assertEquals(EventType.INTERACTION_REQUIRED, deliveries.get(0).packet().type());
+            assertEquals(EventType.INTERACTION_RESOLVED, deliveries.get(1).packet().type());
+            assertEquals(interaction.interactionRef(),
+                ((EventPayload.InteractionResolved) deliveries.get(1).packet().payload()).interactionRef());
+
+            // Sibling live event with the exact same terminal revision is accepted cleanly without reviving state.
+            var liveResolved = new VerifiedBackendEvent("api-hitl-res", new EventSource("svc/ses/1", "api-hitl-res"),
+                null, "target-1", null, EventType.INTERACTION_RESOLVED, now.plusSeconds(2), null,
+                new AgentEventPayload.InteractionResolved(new BackendInteractionRef("hitl-sync-1", 11L), EventPayload.Outcome.ANSWERED));
+            assertTrue(test.module.intake().receiveEvent(liveResolved).toCompletableFuture().join().accepted());
+            assertEquals("RESOLVED", test.module.requests().interactionByBackend("target-1", "hitl-sync-1").status());
+
+            // Orphan InteractionResolved (e.g. panel opened & answered on Desktop between polls) is SKIPPED_STALE,
+            // never stuck in PENDING_RELATION starving reprocessPending().
+            var orphanResolved = new VerifiedBackendEvent("cowork-hitl-orphan", new EventSource("svc/ses/1", "cowork-hitl-orphan"),
+                null, "target-1", null, EventType.INTERACTION_RESOLVED, now.plusSeconds(3), null,
+                new AgentEventPayload.InteractionResolved(new BackendInteractionRef("hitl-unknown-desktop", 20L), EventPayload.Outcome.ANSWERED));
+            assertTrue(test.module.intake().receiveCompletion(orphanResolved, basis).accepted());
+            assertEquals(com.netlivecowork.channel.l2.store.EventRepository.EventState.SKIPPED_STALE,
+                test.module.events().find("svc/ses/1", "cowork-hitl-orphan").state());
+            assertEquals(0, test.module.intake().reprocessPending(10));
+        } finally {
+            test.module.close();
+        }
+    }
+
     private static void await(BooleanSupplier condition) throws InterruptedException {
         long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
         while (!condition.getAsBoolean()) {

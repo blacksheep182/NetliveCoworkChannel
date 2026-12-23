@@ -15,16 +15,36 @@ public final class SessionHistory {
         }
     }
     public record Message(String messageRef, String role, String text, boolean unsupportedContent,
-                          Instant createdAt) {}
+                          Instant createdAt, List<WebSource> sources) {
+        public Message(String messageRef, String role, String text, boolean unsupportedContent, Instant createdAt) {
+            this(messageRef, role, text, unsupportedContent, createdAt, List.of());
+        }
+        public Message {
+            sources = sources == null ? List.of() : List.copyOf(sources);
+            if (sources.size() > WebSource.MAX_COUNT) {
+                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                    "history.sources exceeds max count " + WebSource.MAX_COUNT);
+            }
+        }
+    }
     public record Page(String targetRef, List<Message> items, String nextCursor) {
         public Page { items = List.copyOf(items); }
     }
     public record BackendMessage(String backendMessageId, String role, String text,
-                                 boolean unsupportedContent, Instant createdAt) {
+                                 boolean unsupportedContent, Instant createdAt, List<WebSource> sources) {
+        public BackendMessage(String backendMessageId, String role, String text,
+                              boolean unsupportedContent, Instant createdAt) {
+            this(backendMessageId, role, text, unsupportedContent, createdAt, List.of());
+        }
         public BackendMessage {
             Producer.requireText(backendMessageId, "history.backendMessageId");
             if (!("user".equals(role) || "assistant".equals(role)) || text == null || createdAt == null)
                 throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE, "invalid backend history message");
+            sources = sources == null ? List.of() : List.copyOf(sources);
+            if (sources.size() > WebSource.MAX_COUNT) {
+                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                    "history.sources exceeds max count " + WebSource.MAX_COUNT);
+            }
         }
     }
     public record BackendPage(List<BackendMessage> items, String nextCursor) {

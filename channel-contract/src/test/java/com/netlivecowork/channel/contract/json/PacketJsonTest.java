@@ -1,6 +1,7 @@
 package com.netlivecowork.channel.contract.json;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -27,6 +28,7 @@ import com.netlivecowork.channel.contract.PacketContext;
 import com.netlivecowork.channel.contract.Producer;
 import com.netlivecowork.channel.contract.QuestionItem;
 import com.netlivecowork.channel.contract.VerifiedBackendEvent;
+import com.netlivecowork.channel.contract.WebSource;
 import java.time.Instant;
 import java.util.List;
 import java.util.Set;
@@ -234,5 +236,43 @@ class PacketJsonTest {
         ChannelContractException ex = assertThrows(ChannelContractException.class,
             () -> ContentJson.decodeMetadata(floatMeta));
         assertEquals(ChannelErrorCode.INVALID_ARGUMENT, ex.code());
+    }
+
+    @Test
+    void webSourcesRoundTripAndOmitEmptyFieldForLegacyCompatibility() {
+        var sources = List.of(
+            new WebSource("https://arxiv.org/abs/2612.36344", "Paper One", "arxiv.org", "fetch"),
+            new WebSource("https://example.com/path%20with%20space?a=1%7C2&f%5B0%5D=100%25real&ok=%E4%B8%AD", "Tricky URL", "example.com", "search"),
+            new WebSource("https://arxiv.org/abs/2612.36294", "Paper Two", "arxiv.org", "search"));
+
+        // MessageReady with sources round-trips; without sources omits the "sources" key completely.
+        var msgWith = new ChannelMessage("msg-src", List.of(new ContentPart.Text("t", "body")), null, sources);
+        var msgJson = ContentJson.encode(msgWith);
+        assertEquals(3, msgJson.path("sources").size());
+        assertEquals(msgWith, ContentJson.decodeMessage(msgJson));
+
+        var msgWithout = new ChannelMessage("msg-plain", List.of(new ContentPart.Text("t", "body")), null);
+        var plainJson = ContentJson.encode(msgWithout);
+        assertFalse(plainJson.has("sources"));
+        assertEquals(List.of(), ContentJson.decodeMessage(plainJson).sources());
+
+        // TaskCompleted with completion.sources round-trips; legacy completion JSON without sources decodes to empty list.
+        var completed = new EventPacket("1", "ev-src", EventType.TASK_COMPLETED, NOW,
+            Correlation.of("flow-1"), new PacketContext("t", "w", "target-1", null, "task-1"), L2,
+            new EventSource("res", "src-1"), NOW, null,
+            new EventPayload.TaskCompleted(5L, List.of(), List.of(),
+                new EventPayload.TaskCompletion("q", "r", "main", sources)));
+        var completedNode = PacketJson.enc(completed);
+        assertEquals(3, completedNode.path("payload").path("completion").path("sources").size());
+        var decoded = PacketJson.decEvent(completedNode);
+        assertEquals(sources, ((EventPayload.TaskCompleted) decoded.payload()).completion().sources());
+
+        var legacyCompleted = PacketJson.enc(new EventPacket("1", "ev-old", EventType.TASK_COMPLETED, NOW,
+            Correlation.of("flow-1"), new PacketContext("t", "w", "target-1", null, "task-1"), L2,
+            new EventSource("res", "src-2"), NOW, null,
+            new EventPayload.TaskCompleted(6L, List.of(), List.of(),
+                new EventPayload.TaskCompletion("q", "r", "main"))));
+        assertFalse(legacyCompleted.path("payload").path("completion").has("sources"));
+        assertEquals(List.of(), ((EventPayload.TaskCompleted) PacketJson.decEvent(legacyCompleted).payload()).completion().sources());
     }
 }

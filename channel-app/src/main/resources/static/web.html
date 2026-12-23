@@ -67,6 +67,13 @@
     dialog h2 { font-size:18px; } dialog label { display:block; margin:16px 0 5px; } .secret { display:flex; gap:8px; }
     .secret button { flex-shrink:0; } .dialog-actions { display:flex; justify-content:flex-end; margin-top:20px; } #connection-feedback { min-height:22px; margin-top:10px; font-size:12px; }
     details { border-top:1px solid var(--border); margin-top:20px; padding-top:14px; font-size:12px; color:var(--t2); } summary { cursor:pointer; } details p { margin-top:8px; }
+    .message-sources { border-top:1px solid var(--border); margin-top:10px; padding-top:8px; font-size:12px; color:var(--t2); }
+    .message-sources summary { font-weight:500; user-select:none; }
+    .source-list { list-style:none; margin:6px 0 0; padding:0; display:flex; flex-direction:column; gap:4px; }
+    .source-list li { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px; }
+    .source-list a { color:var(--blue); text-decoration:none; overflow-wrap:anywhere; }
+    .source-list a:hover { text-decoration:underline; }
+    .source-domain { color:var(--t2); font-size:11px; }
     ::-webkit-scrollbar { width:10px; height:10px; } ::-webkit-scrollbar-track { background:var(--track); }
     ::-webkit-scrollbar-thumb { background:var(--thumb); border:3px solid var(--bg1); border-radius:8px; }
     @media (prefers-color-scheme:dark) { :root { --bg0:#101827; --bg1:#172238; --bg2:#1b2942; --bg3:#233552; --border:#30435f;

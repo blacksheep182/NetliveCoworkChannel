@@ -3,11 +3,17 @@ package com.netlivecowork.channel.l3;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.netlivecowork.channel.contract.AgentEvent;
+import com.netlivecowork.channel.contract.ChannelContractException;
+import com.netlivecowork.channel.contract.json.ContentJson;
 import com.netlivecowork.channel.contract.json.Json;
 import com.netlivecowork.channel.contract.json.PacketJson;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Strict personal-text-v1 wire DTOs normalized into the common internal event model. */
 final class BackendEventCodec {
+    private static final Logger log = LoggerFactory.getLogger(BackendEventCodec.class);
+
     static AgentEvent decode(String body) { return decode(body,false); }
     static AgentEvent decodeSnapshot(String body) { return decode(body,true); }
     private static AgentEvent decode(String body,boolean snapshot) {
@@ -15,10 +21,10 @@ final class BackendEventCodec {
         if(!parsed.isObject())throw Json.invalid("event object is required");
         ObjectNode node=(ObjectNode)parsed;
         Json.onlyFields(node,"version","eventId","type","occurredAt","resource","correlation","order","payload");
-        id(Json.text(node,"eventId"));
+        String eventId=id(Json.text(node,"eventId"));
         JsonNode resource=Json.obj(node,"resource");
         Json.onlyFields(resource,"sessionId","taskId","runId");
-        id(Json.text(resource,"sessionId"));
+        String sessionId=id(Json.text(resource,"sessionId"));
         if(resource.has("runId"))id(Json.text(resource,"runId"));
         if(resource.has("taskId"))id(Json.text(resource,"taskId"));
         if(!snapshot || node.has("correlation")){JsonNode correlation=Json.obj(node,"correlation");id(Json.text(correlation,"requestKey"));}
@@ -45,7 +51,7 @@ final class BackendEventCodec {
         long revision=Json.reqLong(payload,"revision");
         if(revision<1 || revision>9007199254740991L)throw Json.invalid("invalid event revision");
         if(type.equals("message.ready")) {
-            Json.onlyFields(payload,"backendMessageId","revision","content");
+            Json.onlyFields(payload,"backendMessageId","revision","content","sources");
             if(revision!=1)throw Json.invalid("message revision must be 1");
             id(Json.text(payload,"backendMessageId"));
             for(JsonNode part:Json.array(payload,"content")) {
@@ -54,6 +60,15 @@ final class BackendEventCodec {
                 if(!"text".equals(Json.text(part,"type")) || !"plain".equals(Json.text(part,"format")))
                     throw Json.invalid("personal-text-v1 requires plain text parts");
                 Json.text(part,"text");
+            }
+            if(payload.has("sources")) {
+                try {
+                    ContentJson.decodeSources(payload.get("sources"));
+                } catch (ChannelContractException e) {
+                    log.warn("Invalid web sources in message.ready eventId={} sessionId={} reason={}",
+                        eventId, sessionId, e.getMessage());
+                    throw e;
+                }
             }
             payload.remove("revision");
         } else {
@@ -84,7 +99,15 @@ final class BackendEventCodec {
             }
             payload.put("backendTaskId",task);
         }
-        return PacketJson.decAgentEvent(Json.write(node));
+        try {
+            return PacketJson.decAgentEvent(Json.write(node));
+        } catch (ChannelContractException e) {
+            if (payload.path("completion").has("sources")) {
+                log.warn("Invalid web sources in {} eventId={} sessionId={} reason={}",
+                    type, eventId, sessionId, e.getMessage());
+            }
+            throw e;
+        }
     }
     private static String id(String value) {
         if(!value.matches("[A-Za-z0-9._~-]{1,128}"))throw Json.invalid("invalid protocol identifier");

@@ -313,15 +313,21 @@ public final class PacketJson {
     public static ObjectNode enc(DeliveryAttempt attempt) { return Json.toNode(attempt); }
 
     private static void putCompletion(ObjectNode node, EventPayload.TaskCompletion completion) {
-        if (completion != null) node.set("completion", Json.toNode(completion));
+        if (completion == null) return;
+        ObjectNode c = Json.obj();
+        Json.putOpt(c, "query", completion.query());
+        Json.putOpt(c, "result", completion.result());
+        Json.putOpt(c, "taskScope", completion.taskScope());
+        ContentJson.putSources(c, completion.sources());
+        node.set("completion", c);
     }
 
     private static EventPayload.TaskCompletion completion(JsonNode node) {
         if (!node.has("completion")) return null;
         JsonNode value = Json.obj(node, "completion");
-        Json.onlyFields(value, "query", "result", "taskScope");
+        Json.onlyFields(value, "query", "result", "taskScope", "sources");
         return new EventPayload.TaskCompletion(Json.optText(value, "query"), Json.optText(value, "result"),
-            Json.optText(value, "taskScope"));
+            Json.optText(value, "taskScope"), ContentJson.decodeSources(value.get("sources")));
     }
 
     // ---- delivery --------------------------------------------------------------------
@@ -421,7 +427,7 @@ public final class PacketJson {
     private static ObjectNode enc(EventType type, AgentEventPayload payload) {
         ObjectNode node = Json.obj();
         switch (payload) {
-            case AgentEventPayload.MessageReady r -> { node.set("content", Json.mapArray(r.content(), ContentJson::encode)); Json.putOpt(node.put("backendMessageId", r.backendMessageId()), "replyToBackendMessageId", r.replyToBackendMessageId()); }
+            case AgentEventPayload.MessageReady r -> { node.set("content", Json.mapArray(r.content(), ContentJson::encode)); Json.putOpt(node.put("backendMessageId", r.backendMessageId()), "replyToBackendMessageId", r.replyToBackendMessageId()); ContentJson.putSources(node, r.sources()); }
             case AgentEventPayload.TaskStarted s -> node.put("backendTaskId", s.backendTaskId()).put("revision", s.revision());
             case AgentEventPayload.TaskProgress p -> Json.putOpt(Json.putOpt(node.put("backendTaskId", p.backendTaskId()).put("revision", p.revision()), "summary", p.summary()), "progress", p.progress());
             case AgentEventPayload.TaskWaiting w -> { Json.putOpt(node.put("backendTaskId", w.backendTaskId()).put("revision", w.revision()), "reason", w.reason()); putCompletion(node, w.completion()); }
@@ -448,7 +454,7 @@ public final class PacketJson {
 
     private static AgentEventPayload decAgentPayload(EventType type, JsonNode node) {
         return switch (type) {
-            case MESSAGE_READY -> { Json.onlyFields(node, "content", "backendMessageId", "replyToBackendMessageId"); yield new AgentEventPayload.MessageReady(ContentJson.decodeNormalizedContent(node.get("content")), Json.text(node, "backendMessageId"), Json.optText(node, "replyToBackendMessageId")); }
+            case MESSAGE_READY -> { Json.onlyFields(node, "content", "backendMessageId", "replyToBackendMessageId", "sources"); yield new AgentEventPayload.MessageReady(ContentJson.decodeNormalizedContent(node.get("content")), Json.text(node, "backendMessageId"), Json.optText(node, "replyToBackendMessageId"), ContentJson.decodeSources(node.get("sources"))); }
             case TASK_STARTED -> { Json.onlyFields(node, "backendTaskId", "revision"); yield new AgentEventPayload.TaskStarted(Json.text(node, "backendTaskId"), Json.reqLong(node, "revision")); }
             case TASK_PROGRESS -> { Json.onlyFields(node, "backendTaskId", "revision", "summary", "progress"); yield new AgentEventPayload.TaskProgress(Json.text(node, "backendTaskId"), Json.reqLong(node, "revision"), Json.optText(node, "summary"), Json.optDouble(node, "progress")); }
             case TASK_WAITING -> { Json.onlyFields(node, "backendTaskId", "revision", "reason", "completion"); yield new AgentEventPayload.TaskWaiting(Json.text(node, "backendTaskId"), Json.reqLong(node, "revision"), Json.optText(node, "reason"), completion(node)); }

@@ -31,12 +31,30 @@ public record ChannelDelivery(String version, String deliveryId, EventPacket pac
     public record CompletionReceipt(String origin, String sessionWorkspaceRef, String workspaceLabel,
                                     String targetRef, String sessionLabel, String taskRef,
                                     String query, String status, String result, String taskScope,
-                                    String location, String hostLabel) {
+                                    String location, String hostLabel,
+                                    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
+                                    List<WebSource> sources) {
         public CompletionReceipt(String origin, String sessionWorkspaceRef, String workspaceLabel,
                                  String targetRef, String sessionLabel, String taskRef,
                                  String query, String status, String result, String taskScope) {
             this(origin, sessionWorkspaceRef, workspaceLabel, targetRef, sessionLabel, taskRef,
-                query, status, result, taskScope, null, null);
+                query, status, result, taskScope, null, null, List.of());
+        }
+
+        public CompletionReceipt(String origin, String sessionWorkspaceRef, String workspaceLabel,
+                                 String targetRef, String sessionLabel, String taskRef,
+                                 String query, String status, String result, String taskScope,
+                                 String location, String hostLabel) {
+            this(origin, sessionWorkspaceRef, workspaceLabel, targetRef, sessionLabel, taskRef,
+                query, status, result, taskScope, location, hostLabel, List.of());
+        }
+
+        public CompletionReceipt {
+            sources = sources == null ? List.of() : List.copyOf(sources);
+            if (sources.size() > WebSource.MAX_COUNT) {
+                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                    "receipt.sources exceeds max count " + WebSource.MAX_COUNT);
+            }
         }
 
         public String taskScopeLabel() {
@@ -83,7 +101,8 @@ public record ChannelDelivery(String version, String deliveryId, EventPacket pac
             packet.context().taskRef(), query, statusWire, result,
             details == null ? null : details.taskScope(),
             source == null ? null : source.location(),
-            source == null ? null : source.hostLabel());
+            source == null ? null : source.hostLabel(),
+            details == null ? List.of() : details.sources());
     }
 
     public record Routing(String entryRef, String destinationRef, long destinationRevision) {

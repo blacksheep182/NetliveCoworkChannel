@@ -75,7 +75,7 @@ final class SessionHistoryService {
             for(var item:page.items()) {
                 String ref=messages.ensureMessage(request.targetRef(),"history",item.backendMessageId(),null,
                     Json.write(Json.arr().add(Json.obj().put("type","text").put("partId","text").put("text",item.text()))));
-                items.add(new SessionHistory.Message(ref,item.role(),item.text(),item.unsupportedContent(),item.createdAt()));
+                items.add(new SessionHistory.Message(ref,item.role(),item.text(),item.unsupportedContent(),item.createdAt(),item.sources()));
             }
             String next=null;
             if(page.nextCursor()!=null) {

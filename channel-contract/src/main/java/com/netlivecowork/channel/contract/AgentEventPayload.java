@@ -25,7 +25,12 @@ public sealed interface AgentEventPayload permits AgentEventPayload.MessageReady
 
     /** 后端组装的完整可展示消息；backendMessageId 是后端消息身份。 */
     record MessageReady(List<NormalizedContentPart> content, String backendMessageId,
-                        String replyToBackendMessageId) implements AgentEventPayload {
+                        String replyToBackendMessageId, List<WebSource> sources) implements AgentEventPayload {
+        public MessageReady(List<NormalizedContentPart> content, String backendMessageId,
+                            String replyToBackendMessageId) {
+            this(content, backendMessageId, replyToBackendMessageId, List.of());
+        }
+
         public MessageReady {
             if (content == null || content.isEmpty()) {
                 throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
@@ -35,6 +40,11 @@ public sealed interface AgentEventPayload permits AgentEventPayload.MessageReady
             Producer.requireText(backendMessageId, "message.ready.backendMessageId");
             replyToBackendMessageId = replyToBackendMessageId == null || replyToBackendMessageId.isBlank()
                 ? null : replyToBackendMessageId;
+            sources = sources == null ? List.of() : List.copyOf(sources);
+            if (sources.size() > WebSource.MAX_COUNT) {
+                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                    "message.ready.sources exceeds max count " + WebSource.MAX_COUNT);
+            }
         }
     }
 

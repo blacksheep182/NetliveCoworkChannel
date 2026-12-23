@@ -516,13 +516,14 @@ final class BackendAccessService implements com.netlivecowork.channel.contract.p
                 var items=new java.util.ArrayList<com.netlivecowork.channel.contract.SessionHistory.BackendMessage>();
                 var seen=new java.util.HashSet<String>();
                 for(var item:result.path("items")) {
-                    Json.onlyFields(item,"message_id","role","text","unsupported_content","created_at");
+                    Json.onlyFields(item,"message_id","role","text","unsupported_content","created_at","sources");
                     String id=Json.text(item,"message_id");
                     if(!seen.add(id) || !item.path("unsupported_content").isBoolean())
                         throw new ChannelContractException(ChannelErrorCode.UNAVAILABLE,"Invalid history message identity");
+                    var sources=com.netlivecowork.channel.contract.json.ContentJson.decodeSources(item.get("sources"));
                     items.add(new com.netlivecowork.channel.contract.SessionHistory.BackendMessage(id,Json.text(item,"role"),
                         item.path("text").isTextual()?item.path("text").textValue():null,item.path("unsupported_content").asBoolean(),
-                        java.time.Instant.parse(Json.text(item,"created_at"))));
+                        java.time.Instant.parse(Json.text(item,"created_at")),sources));
                 }
                 return new com.netlivecowork.channel.contract.SessionHistory.BackendPage(items,Json.optText(result,"next_cursor"));
             } catch(ChannelContractException e) { throw e; }

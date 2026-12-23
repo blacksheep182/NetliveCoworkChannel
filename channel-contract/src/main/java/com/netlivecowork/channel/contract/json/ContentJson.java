@@ -68,15 +68,49 @@ public final class ContentJson {
         return Json.mapList(node, ContentJson::decodePart);
     }
 
+    public static ArrayNode encodeSources(List<WebSource> sources) {
+        ArrayNode arr = Json.arr();
+        if (sources == null) return arr;
+        for (WebSource s : sources) {
+            arr.add(Json.obj().put("url", s.url()).put("title", s.title())
+                .put("domain", s.domain()).put("kind", s.kind()));
+        }
+        return arr;
+    }
+
+    public static void putSources(ObjectNode node, List<WebSource> sources) {
+        if (sources != null && !sources.isEmpty()) {
+            node.set("sources", encodeSources(sources));
+        }
+    }
+
+    public static List<WebSource> decodeSources(JsonNode node) {
+        if (node == null || node.isNull()) return List.of();
+        if (!node.isArray()) throw Json.invalid("sources must be an array");
+        if (node.size() > WebSource.MAX_COUNT) {
+            throw Json.invalid("sources exceeds max count " + WebSource.MAX_COUNT);
+        }
+        List<WebSource> result = new ArrayList<>(node.size());
+        for (JsonNode item : node) {
+            if (!item.isObject()) throw Json.invalid("source item must be an object");
+            Json.onlyFields(item, "url", "title", "domain", "kind");
+            result.add(new WebSource(Json.text(item, "url"), Json.text(item, "title"),
+                Json.text(item, "domain"), Json.text(item, "kind")));
+        }
+        return List.copyOf(result);
+    }
+
     public static ObjectNode encode(ChannelMessage message) {
         ObjectNode node = Json.putOpt(Json.obj().put("messageRef", message.messageRef()), "replyToMessageRef", message.replyToMessageRef());
         node.set("content", Json.mapArray(message.content(), ContentJson::encode));
+        putSources(node, message.sources());
         return node;
     }
 
     public static ChannelMessage decodeMessage(JsonNode node) {
-        Json.onlyFields(node, "messageRef", "content", "replyToMessageRef");
-        return new ChannelMessage(Json.text(node, "messageRef"), decodeContent(node.get("content")), Json.optText(node, "replyToMessageRef"));
+        Json.onlyFields(node, "messageRef", "content", "replyToMessageRef", "sources");
+        return new ChannelMessage(Json.text(node, "messageRef"), decodeContent(node.get("content")),
+            Json.optText(node, "replyToMessageRef"), decodeSources(node.get("sources")));
     }
 
     public static ObjectNode encode(NormalizedContentPart part) {

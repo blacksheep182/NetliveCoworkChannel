@@ -63,6 +63,10 @@ final class BackendProtocol {
         }
         JsonNode fresh = successful(client.exchange(service, "GET", capPath, null, headers));
         capsCache.put(cacheKey, new CachedCaps(fresh, now.plusSeconds(30)));
+        if (lite != null && L3LiteClient.isLiteCapabilities(fresh)) {
+            lite.noteWebSourcesCapability(service.serviceRef(),
+                fresh.path("operations").path("web_sources").asBoolean(false));
+        }
         return fresh;
     }
     boolean isLite(BackendService service, JsonNode rawCaps) {

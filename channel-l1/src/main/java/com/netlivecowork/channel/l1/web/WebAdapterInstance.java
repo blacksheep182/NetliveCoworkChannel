@@ -370,8 +370,10 @@ public final class WebAdapterInstance implements AdapterInstance, DeliveryPort, 
         var receipt = delivery.completionReceipt();
         if (receipt != null) message.set("receipt", Json.mapper().valueToTree(receipt));
         if (item.readAt() != null) message.put("readAt", item.readAt());
-        if (packet.payload() instanceof EventPayload.MessageReady ready)
+        if (packet.payload() instanceof EventPayload.MessageReady ready) {
             message.put("messageRef", ready.message().messageRef());
+            com.netlivecowork.channel.contract.json.ContentJson.putSources(message, ready.message().sources());
+        }
         if (packet.type().wire().startsWith("interaction.") || packet.type().terminalTaskStatus() != null || receipt != null)
             message.set("packet", PacketJson.enc(packet));
         return message;

@@ -23,6 +23,7 @@ final class BridgeRuntimeAdapterTest {
         volatile boolean running;
         BridgeRuntimeAdapterInstance owner;
         final AtomicReference<CompletableFuture<JsonNode>> nextPushResponse = new AtomicReference<>();
+        final AtomicReference<CompletableFuture<JsonNode>> nextOutboundResponse = new AtomicReference<>();
 
         @Override
         public void start() {
@@ -61,6 +62,8 @@ final class BridgeRuntimeAdapterTest {
                 return CompletableFuture.completedFuture(Json.obj().put("ackedSeq", payload.path("seq").asLong()));
             }
             if ("outbound.emit".equals(method)) {
+                var response = nextOutboundResponse.getAndSet(null);
+                if (response != null) return response;
                 return CompletableFuture.completedFuture(Json.obj());
             }
             return CompletableFuture.completedFuture(Json.obj());
@@ -1508,6 +1511,226 @@ final class BridgeRuntimeAdapterTest {
         String cardFacts = outbound3.path("facts").toString();
         assertTrue(cardFacts.contains("question.ask"), cardFacts);
         assertTrue(cardFacts.contains("[云端] 云端工作空间 · 运维助手 / 发布检查"), cardFacts);
+
+        // 5. Resolving the proactive question card on Desktop emits a lightweight notice, clears cache,
+        //    and clicking the stale card returns a clear message instead of unknown questionId.
+        String staleQuestionId = outbound3.path("facts").get(1).path("questionId").asText();
+        var qResolvedPacket = new EventPacket("1", "ev-card-cloud-res", EventType.INTERACTION_RESOLVED, base.packet().createdAt(),
+            base.packet().correlation(), cardPacket.context(),
+            base.packet().producer(), new EventSource("be", "be-card-cloud-res"), base.packet().occurredAt(), null,
+            new EventPayload.InteractionResolved("itx-cloud-1", 9L, EventPayload.Outcome.ANSWERED));
+        var qResReceipt = assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-card-cloud-res", qResolvedPacket, base.routing(), cardPres, List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().get(5, TimeUnit.SECONDS));
+        assertTrue(qResReceipt.receiptRef().startsWith("wl-out-run_"));
+        var outboundNotice = transport.calls.stream().filter(c -> "outbound.emit".equals(c.getKey())).toList().getLast().getValue();
+        String closedNotice = outboundNotice.path("facts").toString();
+        assertTrue(closedNotice.contains("[云端] 云端工作空间 · 运维助手 / 发布检查"), closedNotice);
+        assertTrue(closedNotice.contains("该提问已在其他端处理，无需重复选择。"), closedNotice);
+
+        var staleReplyErr = assertThrows(BridgeRuntimeSidecarClient.SidecarRpcException.class, () ->
+            instance.handleProviderRequest("provider.replyQuestion", Json.obj()
+                .put("questionId", staleQuestionId)
+                .set("answers", Json.arr().add(Json.arr().add("生产")))));
+        assertEquals("not_found", staleReplyErr.rpcCode());
+        assertTrue(staleReplyErr.getMessage().contains("该提问已在其他端处理或已失效"), staleReplyErr.getMessage());
+
+        // 6. Duplicate/self-handled InteractionResolved after cache cleared is a silent noop (no extra outbound).
+        int outboundBeforeNoop = (int) transport.calls.stream().filter(c -> "outbound.emit".equals(c.getKey())).count();
+        var noopRes = assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-card-cloud-res-2", qResolvedPacket, base.routing(), cardPres, List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().get(5, TimeUnit.SECONDS));
+        assertTrue(noopRes.receiptRef().startsWith("wl-out-noop-"));
+        assertEquals(outboundBeforeNoop, transport.calls.stream().filter(c -> "outbound.emit".equals(c.getKey())).count());
+
+        // 7. Proactive approval card resolved elsewhere emits permission.reply to close the card.
+        var aPrompt = new InteractionPrompt.Approval(
+            List.of(new ContentPart.Text("ap", "允许写入 config.yml？")),
+            new InteractionPrompt.Approval.Operation("fs:write_file", Json.obj().put("path", "config.yml"), null),
+            Set.of(InteractionPrompt.AllowedResponse.APPROVE, InteractionPrompt.AllowedResponse.REJECT));
+        var permOpenPacket = new EventPacket("1", "ev-perm-cloud", EventType.INTERACTION_REQUIRED, base.packet().createdAt(),
+            base.packet().correlation(), cardPacket.context(),
+            base.packet().producer(), new EventSource("be", "be-perm-cloud"), base.packet().occurredAt(), null,
+            new EventPayload.InteractionRequired(new InteractionRequiredPayload("itx-perm-1", 10L, null, aPrompt)));
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-perm-cloud", permOpenPacket, base.routing(), cardPres, List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().get(5, TimeUnit.SECONDS));
+        var permOpenOut = transport.calls.stream().filter(c -> "outbound.emit".equals(c.getKey())).toList().getLast().getValue();
+        String permId = permOpenOut.path("facts").get(0).path("permissionId").asText();
+        assertTrue(permId.startsWith("perm_"));
+
+        var permResPacket = new EventPacket("1", "ev-perm-cloud-res", EventType.INTERACTION_RESOLVED, base.packet().createdAt(),
+            base.packet().correlation(), cardPacket.context(),
+            base.packet().producer(), new EventSource("be", "be-perm-cloud-res"), base.packet().occurredAt(), null,
+            new EventPayload.InteractionResolved("itx-perm-1", 11L, EventPayload.Outcome.APPROVED));
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-perm-cloud-res", permResPacket, base.routing(), cardPres, List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().get(5, TimeUnit.SECONDS));
+        var permReplyOut = transport.calls.stream().filter(c -> "outbound.emit".equals(c.getKey())).toList().getLast().getValue();
+        JsonNode permReplyFact = permReplyOut.path("facts").get(0);
+        assertEquals("permission.reply", permReplyFact.path("type").asText());
+        assertEquals(permId, permReplyFact.path("permissionId").asText());
+        assertEquals("once", permReplyFact.path("response").asText());
+        assertEquals("fs:write_file", permReplyFact.path("permType").asText());
+    }
+
+    @Test
+    void interactionClosedElsewherePreservesRunTextSemanticsAndRetriesOnTransientFailure() throws Exception {
+        var transport = new FakeTransport();
+        var opRef = "op-sync-run";
+        var cfg = new AdapterInstanceConfig("t", "w", "welink-1", 1, 1L, 1L, "welink:welink-1", Json.obj(), List.of());
+        var instance = new BridgeRuntimeAdapterInstance(cfg,
+            stubHost(new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(),
+                req -> CompletableFuture.completedFuture(new ChannelResponse.Accepted(req.requestId(), opRef, "task-sync-1"))),
+            ignored -> transport);
+        instance.activate().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        // 1. Active direct run: open a question card, resolve it elsewhere -> notice emitted,
+        //    but run.emittedText stays false so TaskWaiting does NOT close the run and TaskCompleted result IS emitted.
+        instance.handleProviderRequest("provider.runMessage", runInput("r-sync-1").put("toolSessionId", "ses_sync_1"));
+        var base = reply(opRef, "task-sync-1", true);
+        var qPrompt = new InteractionPrompt.Questions(
+            List.of(),
+            List.of(new QuestionItem("q1", List.of(new ContentPart.Text("qt", "选环境？")), true,
+                new QuestionItem.Input.ChoiceInput(false, false, List.of(QuestionItem.ChoiceOption.of("o1", "prod"))))),
+            Set.of(InteractionPrompt.AllowedResponse.ANSWER));
+        var openPkt = new EventPacket("1", "ev-q-open", EventType.INTERACTION_REQUIRED, base.packet().createdAt(),
+            base.packet().correlation(), base.packet().context(), base.packet().producer(),
+            new EventSource("be", "be-q-open"), base.packet().occurredAt(), null,
+            new EventPayload.InteractionRequired(new InteractionRequiredPayload("itx-run-q", 1L, null, qPrompt)));
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-q-open", openPkt, base.routing(), base.presentation(), List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().get(5, TimeUnit.SECONDS));
+
+        var resPkt = new EventPacket("1", "ev-q-res", EventType.INTERACTION_RESOLVED, base.packet().createdAt(),
+            base.packet().correlation(), base.packet().context(), base.packet().producer(),
+            new EventSource("be", "be-q-res"), base.packet().occurredAt(), null,
+            new EventPayload.InteractionResolved("itx-run-q", 2L, EventPayload.Outcome.ANSWERED));
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-q-res", resPkt, base.routing(), base.presentation(), List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().get(5, TimeUnit.SECONDS));
+
+        // Subsequent TaskWaiting must NOT close the active run because only the system sync notice was sent.
+        var waitPkt = new EventPacket("1", "ev-w-after", EventType.TASK_WAITING, base.packet().createdAt(),
+            base.packet().correlation(), base.packet().context(), base.packet().producer(),
+            new EventSource("be", "be-w-after"), base.packet().occurredAt(), null,
+            new EventPayload.TaskWaiting(3L, "interaction_required", null));
+        var waitAck = assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-w-after", waitPkt, base.routing(), base.presentation(), List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().get(5, TimeUnit.SECONDS));
+        assertTrue(waitAck.receiptRef().startsWith("wl-noop-"), waitAck.receiptRef());
+
+        // Final TaskCompleted fallback result IS delivered because run.emittedText remained false.
+        var donePkt = new EventPacket("1", "ev-done-after", EventType.TASK_COMPLETED, base.packet().createdAt(),
+            base.packet().correlation(), base.packet().context(), base.packet().producer(),
+            new EventSource("be", "be-done-after"), base.packet().occurredAt(), null,
+            new EventPayload.TaskCompleted(4L, List.of(), List.of(), new EventPayload.TaskCompletion("q", "最终答案在此", "main")));
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-done-after", donePkt, base.routing(), base.presentation(), List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().get(5, TimeUnit.SECONDS));
+        var donePush = transport.calls.stream().filter(c -> "run.push".equals(c.getKey())).toList().getLast().getValue();
+        assertTrue(donePush.path("facts").toString().contains("最终答案在此"), donePush.toString());
+        assertEquals("completed", donePush.path("end").path("outcome").asText());
+
+        // 2. Transient outbound.emit failure on InteractionResolved preserves the cached card so retry succeeds.
+        var aPrompt = new InteractionPrompt.Approval(
+            List.of(new ContentPart.Text("ap", "允许写入 retry.yml？")),
+            new InteractionPrompt.Approval.Operation("fs:write_file", Json.obj().put("path", "retry.yml"), null),
+            Set.of(InteractionPrompt.AllowedResponse.APPROVE, InteractionPrompt.AllowedResponse.REJECT));
+        var permOpenPkt = new EventPacket("1", "ev-retry-open", EventType.INTERACTION_REQUIRED, base.packet().createdAt(),
+            base.packet().correlation(), new PacketContext("t", "w", "target-retry", null, "task-retry"),
+            base.packet().producer(), new EventSource("be", "be-retry-open"), base.packet().occurredAt(), null,
+            new EventPayload.InteractionRequired(new InteractionRequiredPayload("itx-retry-1", 10L, null, aPrompt)));
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-retry-open", permOpenPkt, base.routing(), base.presentation(), List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().get(5, TimeUnit.SECONDS));
+        String retryPermId = transport.calls.stream().filter(c -> "outbound.emit".equals(c.getKey())).toList()
+            .getLast().getValue().path("facts").get(0).path("permissionId").asText();
+
+        var permResPkt = new EventPacket("1", "ev-retry-res", EventType.INTERACTION_RESOLVED, base.packet().createdAt(),
+            base.packet().correlation(), permOpenPkt.context(), base.packet().producer(),
+            new EventSource("be", "be-retry-res"), base.packet().occurredAt(), null,
+            new EventPayload.InteractionResolved("itx-retry-1", 11L, EventPayload.Outcome.APPROVED));
+        var permResDelivery = new ChannelDelivery("1", "del-retry-res", permResPkt, base.routing(), base.presentation(), List.of());
+
+        transport.nextOutboundResponse.set(
+            CompletableFuture.failedFuture(new RuntimeException("transient sidecar disconnect")));
+        assertInstanceOf(DeliveryReceipt.Failed.class,
+            instance.deliver(permResDelivery, new DeliveryAttempt(1000)).toCompletableFuture().get(5, TimeUnit.SECONDS));
+
+        // Retry now succeeds and emits permission.reply, then clears the card.
+        var retryAccepted = assertInstanceOf(DeliveryReceipt.Accepted.class,
+            instance.deliver(permResDelivery, new DeliveryAttempt(1000)).toCompletableFuture().get(5, TimeUnit.SECONDS));
+        assertTrue(retryAccepted.receiptRef().startsWith("wl-out-run_"));
+        var permReplyOut = transport.calls.stream().filter(c -> "outbound.emit".equals(c.getKey())).toList().getLast().getValue();
+        assertEquals("permission.reply", permReplyOut.path("facts").get(0).path("type").asText());
+        assertEquals(retryPermId, permReplyOut.path("facts").get(0).path("permissionId").asText());
+
+        // Subsequent duplicate delivery is now a noop.
+        var dupNoop = assertInstanceOf(DeliveryReceipt.Accepted.class,
+            instance.deliver(permResDelivery, new DeliveryAttempt(1000)).toCompletableFuture().get(5, TimeUnit.SECONDS));
+        assertTrue(dupNoop.receiptRef().startsWith("wl-out-noop-"));
+    }
+
+    @Test
+    void welinkRendersWebSourcesForLiveReplyAndProactiveReceiptWithLocaleTruncationAndEscaping() throws Exception {
+        var transport = new FakeTransport();
+        var opRef = "op-web-src";
+        var cfg = new AdapterInstanceConfig("t", "w", "welink-1", 1, 1L, 1L, "welink:welink-1", Json.obj(), List.of());
+        var instance = new BridgeRuntimeAdapterInstance(cfg,
+            stubHost(new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(), new AtomicReference<>(),
+                req -> CompletableFuture.completedFuture(new ChannelResponse.Accepted(req.requestId(), opRef, "task-src"))),
+            ignored -> transport);
+        instance.activate().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        // 1. Live reply appends Markdown sources with escaped brackets and respects max 10 items
+        instance.handleProviderRequest("provider.runMessage", runInput("r-src-1").put("toolSessionId", "ses_src_1"));
+        var base = reply(opRef, "task-src", true);
+        var twelve = new java.util.ArrayList<com.netlivecowork.channel.contract.WebSource>();
+        twelve.add(new com.netlivecowork.channel.contract.WebSource(
+            "https://arxiv.org/abs/2612.36344", "Paper [1] (Certifiable)", "arxiv.org", "fetch"));
+        for (int i = 2; i <= 12; i++) {
+            twelve.add(new com.netlivecowork.channel.contract.WebSource(
+                "https://example.org/p" + i, "Source " + i, "example.org", "search"));
+        }
+        var msgPkt = new EventPacket("1", "ev-msg-src", EventType.MESSAGE_READY, base.packet().createdAt(),
+            base.packet().correlation(), base.packet().context(), base.packet().producer(),
+            new EventSource("be", "be-msg-src"), base.packet().occurredAt(), null,
+            new EventPayload.MessageReady(new ChannelMessage("m-src-1",
+                List.of(new ContentPart.Text("t", "调研结论如下")), null, twelve)));
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-msg-src", msgPkt, base.routing(), base.presentation(), List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().get(5, TimeUnit.SECONDS));
+        var pushText = transport.calls.stream().filter(c -> "run.push".equals(c.getKey())).toList()
+            .getLast().getValue().path("facts").get(1).path("content").asText();
+        assertTrue(pushText.contains("调研结论如下"), pushText);
+        assertTrue(pushText.contains("参考来源："), pushText);
+        assertTrue(pushText.contains("[Paper \\[1\\] (Certifiable)](https://arxiv.org/abs/2612.36344)"), pushText);
+        assertTrue(pushText.contains("其余 2 条请在 CoWork 查看"), pushText);
+
+        // 2. Proactive subscription receipt appends max 5 sources before /switch hint
+        var seven = twelve.subList(0, 7);
+        var donePkt = new EventPacket("1", "ev-sub-src", EventType.TASK_COMPLETED, base.packet().createdAt(),
+            base.packet().correlation(), new PacketContext("t", "w", "target-sub-src", null, "task-sub-src"),
+            base.packet().producer(), new EventSource("be", "be-sub-src"), base.packet().occurredAt(), null,
+            new EventPayload.TaskCompleted(10L, List.of(), List.of(),
+                new EventPayload.TaskCompletion("调研论文", "已完成两篇调研", "main", seven)));
+        var subPres = new ChannelDelivery.Presentation("论文调研",
+            new ChannelDelivery.Source("sws-1", "研发助手", "论文调研", "调研论文", "local", null),
+            new ChannelDelivery.Notification("task_completed", "session_subscription", new ChannelDelivery.Navigation("open_source_session")));
+        assertInstanceOf(DeliveryReceipt.Accepted.class, instance.deliver(
+            new ChannelDelivery("1", "del-sub-src", donePkt, base.routing(), subPres, List.of()),
+            new DeliveryAttempt(1000)).toCompletableFuture().get(5, TimeUnit.SECONDS));
+        var outText = transport.calls.stream().filter(c -> "outbound.emit".equals(c.getKey())).toList()
+            .getLast().getValue().path("facts").toString();
+        assertTrue(outText.contains("参考来源："), outText);
+        assertTrue(outText.contains("其余 2 条请在 CoWork 查看"), outText);
+        assertTrue(outText.indexOf("参考来源：") < outText.indexOf("/switch"), outText);
+
+        // 3. English formatting uses Sources: and English truncation suffix
+        String enBlock = BridgeRuntimeAdapterInstance.formatSourcesBlock(seven, ChannelLocale.EN, 5, "d-en");
+        assertTrue(enBlock.startsWith("Sources:\n"), enBlock);
+        assertTrue(enBlock.contains("… and 2 more in CoWork"), enBlock);
     }
 
     private static String extractImmediateText(JsonNode response) {

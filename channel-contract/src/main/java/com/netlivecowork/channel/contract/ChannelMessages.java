@@ -717,4 +717,43 @@ public final class ChannelMessages {
         }
         return "提醒序号无效（可选范围：1.." + max + "）。直接发送 /switch 可切换到最近一条提醒会话。";
     }
+
+    public static String interactionClosedElsewhere(ChannelLocale locale, boolean question, String reasonKind) {
+        String kind = reasonKind == null ? "resolved" : reasonKind;
+        if (en(locale)) {
+            String subject = question ? "This question" : "This approval";
+            return switch (kind) {
+                case "cancelled" -> subject + " was cancelled; no further action is needed.";
+                case "expired" -> subject + " has expired; no further action is needed.";
+                default -> subject + " was already handled on another client; no further action is needed.";
+            };
+        }
+        String subject = question ? "该提问" : "该审批";
+        return switch (kind) {
+            case "cancelled" -> subject + "已取消，无需重复操作。";
+            case "expired" -> subject + "已过期，无需重复操作。";
+            default -> subject + "已在其他端处理，无需重复选择。";
+        };
+    }
+
+    public static String interactionAlreadyHandled(ChannelLocale locale, boolean question) {
+        if (en(locale)) {
+            return question
+                ? "This question was already handled on another client or is no longer active."
+                : "This approval was already handled on another client or is no longer active.";
+        }
+        return question
+            ? "该提问已在其他端处理或已失效，无需重复提交。"
+            : "该审批已在其他端处理或已失效，无需重复操作。";
+    }
+
+    public static String sourcesHeader(ChannelLocale locale) {
+        return en(locale) ? "Sources:" : "参考来源：";
+    }
+
+    public static String sourcesMore(ChannelLocale locale, int remaining) {
+        return en(locale)
+            ? "… and " + remaining + " more in CoWork"
+            : "… 其余 " + remaining + " 条请在 CoWork 查看";
+    }
 }

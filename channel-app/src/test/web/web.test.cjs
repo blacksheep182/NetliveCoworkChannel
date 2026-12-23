@@ -611,3 +611,45 @@ test('reload restores an uncertain interaction request and only looks up its ori
     assert.equal(await f.page.getByRole('button',{name:'同意',exact:true}).isDisabled(),true);
   }finally{await f.context.close();}
 });
+
+test('web renders collapsible web sources for live, history, and notification cards while blocking javascript URLs',async()=>{
+  let ready=false;
+  const mixedSources=[
+    {url:'https://arxiv.org/abs/2612.36344',title:'Paper One',domain:'arxiv.org',kind:'fetch'},
+    {url:'javascript:alert(1)',title:'Evil',domain:'evil',kind:'search'},
+    {url:'https://arxiv.org/abs/2612.36294',title:'Paper Two',domain:'arxiv.org',kind:'search'},
+  ];
+  const liveMsg={sequence:'1',deliveryId:'live-src-1',messageRef:'m-live-1',targetRef:first.targetRef,type:'message.ready',
+    text:'实时回答正文',sources:mixedSources};
+  const noticeMsg={sequence:'2',deliveryId:'notice-src-1',targetRef:second.targetRef,type:'task.completed',text:'任务已完成。',
+    receipt:{taskScope:'main',result:'后台调研已完成',sources:[mixedSources[0],mixedSources[1]]},
+    presentation:{source:{workspaceLabel:workspace.label,sessionLabel:second.label},notification:{kind:'task_completed'}},
+    packet:{type:'task.completed',payload:{resultMessageRefs:[]}}};
+  const f=await setup({
+    history:async(_route,body,reply)=>reply({targetRef:body.targetRef,items:[
+      {messageRef:'m-hist-1',role:'assistant',text:'历史回答正文',unsupportedContent:false,createdAt:'2026-12-23T01:00:00Z',sources:mixedSources},
+    ]}),
+    poll:()=>({status:'page',consumerRef:'consumer-src',nextCursor:'c-src',messages:ready?[liveMsg,noticeMsg]:[]}),
+  });
+  try{
+    await f.choose();
+    // 1. History message has collapsed details with 2 valid sources (javascript: filtered out)
+    const histDetails=f.page.locator('#log .item details.message-sources').first();
+    await histDetails.waitFor();
+    assert.equal(await histDetails.getAttribute('open'),null);
+    assert.equal(await histDetails.locator('summary').innerText(),'网页来源（2）');
+    assert.equal(await histDetails.locator('a').count(),2);
+    assert.equal(await histDetails.locator('a').first().getAttribute('target'),'_blank');
+    assert.equal(await histDetails.locator('a').first().getAttribute('rel'),'noopener noreferrer');
+    assert.equal(await histDetails.locator('a[href^="javascript:"]').count(),0);
+
+    // 2. Live message and background completion notification both render collapsible sources
+    ready=true;
+    await f.page.getByText('实时回答正文',{exact:true}).waitFor();
+    assert.equal(await f.page.locator('#log .item details.message-sources').count(),2);
+    const noticeDetails=f.page.locator('#task-notifications details.message-sources');
+    await noticeDetails.waitFor();
+    assert.equal(await noticeDetails.locator('summary').innerText(),'网页来源（1）');
+    assert.equal(await noticeDetails.locator('a').first().getAttribute('href'),'https://arxiv.org/abs/2612.36344');
+  }finally{await f.context.close();}
+});

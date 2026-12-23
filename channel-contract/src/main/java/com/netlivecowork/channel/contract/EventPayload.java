@@ -57,12 +57,18 @@ public sealed interface EventPayload permits EventPayload.MessageReady, EventPay
     }
 
     /** Text captured from this task's input and terminal event. */
-    record TaskCompletion(String query, String result, String taskScope) {
-        public TaskCompletion(String query, String result) { this(query, result, null); }
+    record TaskCompletion(String query, String result, String taskScope, java.util.List<WebSource> sources) {
+        public TaskCompletion(String query, String result) { this(query, result, null, java.util.List.of()); }
+        public TaskCompletion(String query, String result, String taskScope) { this(query, result, taskScope, java.util.List.of()); }
 
         public TaskCompletion {
             if (taskScope != null && !taskScope.equals("main") && !taskScope.equals("child")) {
                 throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT, "Invalid completion task scope");
+            }
+            sources = sources == null ? java.util.List.of() : java.util.List.copyOf(sources);
+            if (sources.size() > WebSource.MAX_COUNT) {
+                throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                    "completion.sources exceeds max count " + WebSource.MAX_COUNT);
             }
         }
     }

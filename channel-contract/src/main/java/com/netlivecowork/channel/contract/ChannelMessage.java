@@ -8,7 +8,12 @@ import java.util.Set;
 /**
  * 一条可展示消息。messageRef 由 L2 签发；replyToMessageRef 表达回复关系，与 message_reference 独立。
  */
-public record ChannelMessage(String messageRef, List<ContentPart> content, String replyToMessageRef) {
+public record ChannelMessage(String messageRef, List<ContentPart> content, String replyToMessageRef,
+                             List<WebSource> sources) {
+
+    public ChannelMessage(String messageRef, List<ContentPart> content, String replyToMessageRef) {
+        this(messageRef, content, replyToMessageRef, List.of());
+    }
 
     public ChannelMessage {
         Producer.requireText(messageRef, "message.messageRef");
@@ -24,6 +29,11 @@ public record ChannelMessage(String messageRef, List<ContentPart> content, Strin
             }
         }
         replyToMessageRef = replyToMessageRef == null || replyToMessageRef.isBlank() ? null : replyToMessageRef;
+        sources = sources == null ? List.of() : List.copyOf(sources);
+        if (sources.size() > WebSource.MAX_COUNT) {
+            throw new ChannelContractException(ChannelErrorCode.INVALID_ARGUMENT,
+                "message.sources exceeds max count " + WebSource.MAX_COUNT);
+        }
     }
 
     public static ChannelMessage of(String messageRef, ContentPart... parts) {

@@ -141,10 +141,36 @@
       '请在 CoWork 的“设置 → Channel 接入”中授权会话，然后刷新。':`从${sessionLocation}选择已授权的真实会话，消息将发送到该会话。`);
     $('text').value=current?.draft||'';show('status',mobileShell?'':'消息发送到当前选择的会话。');renderSessions();renderHistory();
   }
-  function item(ref,metaText,text,user=false,messageRef=null,quiet=false) {
+  function renderSources(sources) {
+    if(!Array.isArray(sources)||!sources.length)return null;
+    const valid=[];
+    for(const entry of sources){
+      if(!entry||typeof entry.url!=='string')continue;
+      try{
+        const parsed=new URL(entry.url);
+        if(parsed.protocol!=='http:'&&parsed.protocol!=='https:')continue;
+        valid.push({href:parsed.href,title:(typeof entry.title==='string'&&entry.title.trim())||entry.domain||parsed.hostname,
+          domain:(typeof entry.domain==='string'&&entry.domain.trim())||parsed.hostname});
+      }catch(_){}
+    }
+    if(!valid.length)return null;
+    const details=document.createElement('details');details.className='message-sources';
+    const summary=document.createElement('summary');summary.textContent=`网页来源（${valid.length}）`;
+    const list=document.createElement('ul');list.className='source-list';
+    for(const s of valid){
+      const li=document.createElement('li');
+      const link=document.createElement('a');link.href=s.href;link.target='_blank';link.rel='noopener noreferrer';link.textContent=s.title;
+      const domain=document.createElement('span');domain.className='source-domain';domain.textContent=s.domain;
+      li.append(link,domain);list.append(li);
+    }
+    details.append(summary,list);
+    return details;
+  }
+  function item(ref,metaText,text,user=false,messageRef=null,quiet=false,sources=null) {
     const box=document.createElement('article');box.className='item'+(user?' user':'');
     const meta=document.createElement('div');meta.className='meta';meta.textContent=metaText;
     const body=document.createElement('div');body.className='body';body.textContent=text;box.append(meta,body);
+    const sourcesBlock=renderSources(sources);if(sourcesBlock)box.append(sourcesBlock);
     const card={box,meta,body,messageRef},view=conversation(ref);view.cards.push(card);
 
     if(ref===state.selected){$('empty').hidden=true;$('log').append(box);}
@@ -181,7 +207,7 @@
         known.add(message.messageRef);
         const caption=(message.role==='user'?'你':'CoWork')+' · '+new Date(message.createdAt).toLocaleString('zh-CN');
         added.push(item(ref,caption,message.text+
-          (message.unsupportedContent?'\n[此消息包含图片或其他内容，请在 CoWork 查看。]':''),message.role==='user',message.messageRef,true));
+          (message.unsupportedContent?'\n[此消息包含图片或其他内容，请在 CoWork 查看。]':''),message.role==='user',message.messageRef,true,message.sources));
       }
       view.cards=older||!alreadyLoaded?[...added,...previous]:[...previous,...added];
       view.historyCursor=result.nextCursor||null;view.historyDenied=false;
@@ -339,13 +365,15 @@
     const terminal=terminalTaskLabel(message);
     if(terminal&&message.deliveryId) {
       const caption=terminal;
-      if(!state.completions.has(message.deliveryId))state.completions.set(message.deliveryId,{message,card:item(message.targetRef,caption,message.text)});
+      const terminalSources=message.receipt?.sources||message.packet?.payload?.completion?.sources;
+      if(!state.completions.has(message.deliveryId))state.completions.set(message.deliveryId,{message,card:item(message.targetRef,caption,message.text,false,null,false,terminalSources)});
       refreshCompletions();renderSessions();return;
     }
     const caption=message.type==='message.ready'?'CoWork':message.type==='task.failed'?'执行失败':'会话动态';
     const body=message.type==='task.waiting'?'本轮已暂停，请查看会话状态继续。':message.text;
+    const msgSources=message.sources||message.receipt?.sources||message.packet?.payload?.completion?.sources;
     if(!message.messageRef||!conversation(message.targetRef).cards.some(c=>c.messageRef===message.messageRef))
-      item(message.targetRef,caption,body,false,message.messageRef);
+      item(message.targetRef,caption,body,false,message.messageRef,false,msgSources);
     refreshCompletions();renderSessions();
     if(message.targetRef===state.selected)state.lastStatusCheck=0;
   }
@@ -397,7 +425,8 @@
         const completion=state.completions.get(message.deliveryId);completion?.card.box.scrollIntoView({block:'center'});
       }));
       close.addEventListener('click',()=>{state.notifications.delete(message.deliveryId);state.noticeReadPending.delete(message.deliveryId);renderNotifications();if(message.deliveryId)void markRead([message.deliveryId]).catch(()=>{});});
-      box.append(label,open,close);region.append(box);
+      const noticeSources=renderSources(r?.sources||message.packet?.payload?.completion?.sources);
+      box.append(label);if(noticeSources)box.append(noticeSources);box.append(open,close);region.append(box);
     }
   }
 

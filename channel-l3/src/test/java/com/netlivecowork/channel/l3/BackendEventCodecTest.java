@@ -56,4 +56,44 @@ class BackendEventCodecTest {
         var raw=(com.fasterxml.jackson.databind.node.ObjectNode)nativeEvent.path("payload").path("interaction");raw.put("backendTaskId","spoofed");
         assertThrows(ChannelContractException.class,()->BackendEventCodec.decodeSnapshot(Json.write(nativeEvent)));
     }
+
+    @Test void webSourcesValidateStrictlyAcrossMessageAndCompletionPayloads() {
+        String validSources="[{\"url\":\"https://arxiv.org/abs/2612.36344\",\"title\":\"Paper One\",\"domain\":\"arxiv.org\",\"kind\":\"fetch\"}]";
+        var msg=BackendEventCodec.decode(event("message.ready","{\"backendMessageId\":\"m-src\",\"revision\":1,"
+            +"\"content\":[{\"partId\":\"text\",\"type\":\"text\",\"text\":\"答案\",\"format\":\"plain\"}],\"sources\":"+validSources+"}"));
+        assertEquals(1,assertInstanceOf(AgentEventPayload.MessageReady.class,msg.payload()).sources().size());
+
+        var done=BackendEventCodec.decodeSnapshot(event("task.completed","{\"revision\":3,\"resultMessageIds\":[],"
+            +"\"completion\":{\"query\":\"q\",\"result\":\"r\",\"taskScope\":\"main\",\"sources\":"+validSources+"}}"));
+        assertEquals("arxiv.org",assertInstanceOf(AgentEventPayload.TaskCompleted.class,done.payload()).completion().sources().get(0).domain());
+
+        var waiting=BackendEventCodec.decodeSnapshot(event("task.waiting","{\"revision\":4,\"reason\":\"interaction_required\","
+            +"\"completion\":{\"query\":\"q\",\"result\":\"clarify?\",\"taskScope\":\"main\",\"sources\":"+validSources+"}}"));
+        assertEquals(1,assertInstanceOf(AgentEventPayload.TaskWaiting.class,waiting.payload()).completion().sources().size());
+
+        // Reject javascript:, invalid kind, extra field, >20 items, and >2048 url
+        assertEquals(ChannelErrorCode.INVALID_ARGUMENT,assertThrows(ChannelContractException.class,()->
+            BackendEventCodec.decode(event("message.ready","{\"backendMessageId\":\"m-bad1\",\"revision\":1,"
+                +"\"content\":[{\"partId\":\"text\",\"type\":\"text\",\"text\":\"x\",\"format\":\"plain\"}],"
+                +"\"sources\":[{\"url\":\"javascript:alert(1)\",\"title\":\"x\",\"domain\":\"x\",\"kind\":\"fetch\"}]}"))).code());
+        assertEquals(ChannelErrorCode.INVALID_ARGUMENT,assertThrows(ChannelContractException.class,()->
+            BackendEventCodec.decode(event("message.ready","{\"backendMessageId\":\"m-bad2\",\"revision\":1,"
+                +"\"content\":[{\"partId\":\"text\",\"type\":\"text\",\"text\":\"x\",\"format\":\"plain\"}],"
+                +"\"sources\":[{\"url\":\"https://a.com/1\",\"title\":\"x\",\"domain\":\"a.com\",\"kind\":\"other\"}]}"))).code());
+        assertEquals(ChannelErrorCode.INVALID_ARGUMENT,assertThrows(ChannelContractException.class,()->
+            BackendEventCodec.decode(event("message.ready","{\"backendMessageId\":\"m-bad3\",\"revision\":1,"
+                +"\"content\":[{\"partId\":\"text\",\"type\":\"text\",\"text\":\"x\",\"format\":\"plain\"}],"
+                +"\"sources\":[{\"url\":\"https://a.com/1\",\"title\":\"x\",\"domain\":\"a.com\",\"kind\":\"fetch\",\"rank\":1}]}"))).code());
+        StringBuilder tooMany=new StringBuilder("[");
+        for(int i=0;i<21;i++){if(i>0)tooMany.append(',');tooMany.append("{\"url\":\"https://a.com/").append(i).append("\",\"title\":\"t\",\"domain\":\"a.com\",\"kind\":\"search\"}");}
+        tooMany.append(']');
+        assertEquals(ChannelErrorCode.INVALID_ARGUMENT,assertThrows(ChannelContractException.class,()->
+            BackendEventCodec.decode(event("message.ready","{\"backendMessageId\":\"m-bad4\",\"revision\":1,"
+                +"\"content\":[{\"partId\":\"text\",\"type\":\"text\",\"text\":\"x\",\"format\":\"plain\"}],\"sources\":"+tooMany+"}"))).code());
+        String longUrl="https://a.com/"+"x".repeat(2050);
+        assertEquals(ChannelErrorCode.INVALID_ARGUMENT,assertThrows(ChannelContractException.class,()->
+            BackendEventCodec.decode(event("message.ready","{\"backendMessageId\":\"m-bad5\",\"revision\":1,"
+                +"\"content\":[{\"partId\":\"text\",\"type\":\"text\",\"text\":\"x\",\"format\":\"plain\"}],"
+                +"\"sources\":[{\"url\":\""+longUrl+"\",\"title\":\"x\",\"domain\":\"a.com\",\"kind\":\"fetch\"}]}"))).code());
+    }
 }
